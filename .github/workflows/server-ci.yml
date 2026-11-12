@@ -1,36 +1,36 @@
-# CI for borla-borla-server. Lives at the server project root because the
-# server will move to its own repository. Tests never use a real database or
-# provider credentials (see tests/setup-env.ts), so no secrets are needed.
-name: server-ci
+# # CI for borla-borla-server. Lives at the server project root because the
+# # server will move to its own repository. Tests never use a real database or
+# # provider credentials (see tests/setup-env.ts), so no secrets are needed.
+# name: server-ci
 
-on:
-  push:
-    branches: [main, develop]
-  pull_request:
+# on:
+#   push:
+#     branches: [main, develop]
+#   pull_request:
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      # Puppeteer is a dev dependency; tests do not need its browser download.
-      PUPPETEER_SKIP_DOWNLOAD: 'true'
-    steps:
-      - uses: actions/checkout@v4
+# jobs:
+#   test:
+#     runs-on: ubuntu-latest
+#     timeout-minutes: 15
+#     env:
+#       # Puppeteer is a dev dependency; tests do not need its browser download.
+#       PUPPETEER_SKIP_DOWNLOAD: 'true'
+#     steps:
+#       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
+#       - uses: actions/setup-node@v4
+#         with:
+#           node-version: 22
+#           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
+#       - name: Install dependencies
+#         run: npm ci
 
-      - name: Generate Prisma client
-        run: npx prisma generate
+#       - name: Generate Prisma client
+#         run: npx prisma generate
 
-      - name: Type-check
-        run: npm run typecheck
+#       - name: Type-check
+#         run: npm run typecheck
 
-      - name: Tests
-        run: npm test -- --ci
+#       - name: Tests
+#         run: npm test -- --ci

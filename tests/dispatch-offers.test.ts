@@ -1,0 +1,198 @@
+// P1-DSP-2: sequential offers (one rider at a time, nearest first), waiting
+// while an offer is live, decliners skipped, timed-out riders retried only
+// after the cool-down, idempotent expiry, and the accept guard.
+jest.mock('@app/shared/prisma', () => {
+  const db: any = {
+    user: { findMany: jest.fn() },
+    booking: { findMany: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
+    wallet: { findMany: jest.fn() },
+    systemSetting: { findMany: jest.fn() },
+    jobOffer: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), updateMany: jest.fn() },
+    jobEvent: { create: jest.fn() },
+    $transaction: jest.fn(),
+  };
+  return { __esModule: true, default: db };
+});
+jest.mock('@app/modules/dispatch/offerTimers', () => ({
+  scheduleOfferTimeout: jest.fn(async () => undefined),
+  registerOfferTimeoutHandler: jest.fn(),
+}));
+jest.mock('@app/modules/notifications/notification.service', () => ({
+  notificationService: { createNotificationForUsers: jest.fn(async () => undefined) },
+}));
+
+import prisma from '@app/shared/prisma';
+import {
+  acceptOfferInTransaction,
+  createOffersForJob,
+  expireOffer,
+  RE_OFFER_COOLDOWN_MS,
+} from '@app/modules/dispatch/dispatch.offers.service';
+import { scheduleOfferTimeout } from '@app/modules/dispatch/offerTimers';
+import { clearSettingsCache } from '@app/modules/settings/settings.service';
+
+const db = prisma as any;
+const ZONE = '64b7f0c2a1b2c3d4e5f60900';
+const BOOKING = '64b7f0c2a1b2c3d4e5f60742';
+const boundary = {
+  type: 'Polygon',
+  coordinates: [[[-0.3, 5.5], [-0.1, 5.5], [-0.1, 5.7], [-0.3, 5.7], [-0.3, 5.5]]],
+};
+const point = (lng: number, lat: number) => ({ type: 'Point', coordinates: [lng, lat] });
+const id = (n: number) => `64b7f0c2a1b2c3d4e5f607${String(n).padStart(2, '0')}`;
+const rider = (n: number, lng: number) => ({
+  id: id(n),
+  name: `R${n}`,
+  status: 'active',
+  isDeleted: false,
+  riderVerified: true,
+  zoneId: ZONE,
+  onlineStatus: 'online',
+  riderAvailability: 'available',
+  location: point(lng, 5.6),
+  zone: { id: ZONE, name: 'Accra', isDeleted: false, boundary },
+});
+const job = {
+  id: BOOKING,
+  jobNumber: 'BB-261112-0007',
+  pickupLocation: point(-0.2, 5.6),
+  bagCount: 1,
+  riderSearchCycle: 1,
+  notifiedRiderIds: [] as string[],
+};
+const NOW = new Date('2026-11-12T10:00:00Z');
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  clearSettingsCache();
+  db.$transaction.mockImplementation((fn: (tx: unknown) => unknown) => fn(db));
+  db.systemSetting.findMany.mockResolvedValue([]);
+  db.booking.findMany.mockResolvedValue([]);
+  db.booking.updateMany.mockResolvedValue({ count: 1 });
+  db.booking.update.mockResolvedValue({ eventSeq: 1, jobNumber: job.jobNumber });
+  db.jobEvent.create.mockResolvedValue({});
+  db.jobOffer.create.mockImplementation(async ({ data }: any) => ({
+    id: `offer-${data.riderId.slice(-2)}`,
+    riderId: data.riderId,
+    expiresAt: data.expiresAt,
+  }));
+  // Nearest to the pickup (-0.2): rider 2, then 1, then 3.
+  db.user.findMany.mockResolvedValue([rider(1, -0.22), rider(2, -0.201), rider(3, -0.28)]);
+});
+
+// createOffersForJob reads offers twice: overdue pending, then this cycle's.
+const offersInDb = (prior: unknown[]) =>
+  db.jobOffer.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce(prior);
+
+describe('createOffersForJob', () => {
+  it('offers the job to the single nearest eligible rider for 30 s and schedules the timeout', async () => {
+    offersInDb([]);
+    const out = await createOffersForJob(job, { bookingId: BOOKING }, NOW);
+    expect(out.status).toBe('offered');
+    expect(db.jobOffer.create).toHaveBeenCalledTimes(1);
+    const data = db.jobOffer.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ riderId: id(2), rank: 1, wave: 1, status: 'pending', timeoutSeconds: 30 });
+    expect(data.expiresAt.getTime() - NOW.getTime()).toBe(30_000);
+    expect(data.eligibility).toMatchObject({ considered: 3, eligible: 3 });
+    expect(db.jobEvent.create.mock.calls[0][0].data).toMatchObject({ type: 'job.offer_created' });
+    expect(scheduleOfferTimeout).toHaveBeenCalledWith('offer-02', expect.any(Number));
+  });
+
+  it('waits while an offer is still live (no second offer)', async () => {
+    offersInDb([
+      { riderId: id(2), status: 'pending', offeredAt: NOW, expiresAt: new Date(NOW.getTime() + 20_000), wave: 1 },
+    ]);
+    const out = await createOffersForJob(job, {}, NOW);
+    expect(out.status).toBe('waiting');
+    expect(db.jobOffer.create).not.toHaveBeenCalled();
+  });
+
+  it('skips riders who declined; a timed-out rider comes back only after the cool-down and after fresh riders', async () => {
+    const earlier = new Date(NOW.getTime() - 60_000);
+    offersInDb([
+      { riderId: id(2), status: 'declined', offeredAt: earlier, expiresAt: earlier, wave: 2 },
+      { riderId: id(1), status: 'expired', offeredAt: earlier, expiresAt: earlier, wave: 1 },
+    ]);
+    await createOffersForJob(job, {}, NOW);
+    expect(db.jobOffer.create.mock.calls[0][0].data).toMatchObject({ riderId: id(3), wave: 3 });
+
+    // Only the timed-out rider left, still inside the cool-down: nobody.
+    db.user.findMany.mockResolvedValue([rider(1, -0.22), rider(2, -0.201)]);
+    offersInDb([
+      { riderId: id(2), status: 'declined', offeredAt: earlier, expiresAt: earlier, wave: 2 },
+      { riderId: id(1), status: 'expired', offeredAt: earlier, expiresAt: earlier, wave: 1 },
+    ]);
+    expect((await createOffersForJob(job, {}, NOW)).status).toBe('no_candidates');
+
+    // After the cool-down the timed-out rider is offered again.
+    const later = new Date(earlier.getTime() + RE_OFFER_COOLDOWN_MS + 1);
+    offersInDb([
+      { riderId: id(2), status: 'declined', offeredAt: earlier, expiresAt: earlier, wave: 2 },
+      { riderId: id(1), status: 'expired', offeredAt: earlier, expiresAt: earlier, wave: 1 },
+    ]);
+    await createOffersForJob(job, {}, later);
+    expect(db.jobOffer.create.mock.calls.at(-1)[0].data).toMatchObject({ riderId: id(1) });
+  });
+
+  it('no eligible rider: retries in 60 s', async () => {
+    db.user.findMany.mockResolvedValue([{ ...rider(1, -0.2), riderAvailability: 'paused' }]);
+    offersInDb([]);
+    const out = await createOffersForJob(job, {}, NOW);
+    expect(out).toEqual({ status: 'no_candidates', nextCheckAt: new Date(NOW.getTime() + 60_000) });
+  });
+
+  it('aborts without offering when the job was taken meanwhile', async () => {
+    offersInDb([]);
+    db.booking.updateMany.mockResolvedValueOnce({ count: 0 });
+    expect((await createOffersForJob(job, {}, NOW)).status).toBe('aborted');
+    expect(db.jobOffer.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('expireOffer', () => {
+  const offer = {
+    id: 'offer-02',
+    bookingId: BOOKING,
+    riderId: id(2),
+    status: 'pending',
+    wave: 1,
+    expiresAt: new Date(NOW.getTime() - 5_000),
+  };
+
+  it('expires a due pending offer once and records the event', async () => {
+    db.jobOffer.findUnique.mockResolvedValue(offer);
+    db.jobOffer.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    await expect(expireOffer('offer-02', NOW)).resolves.toBe(BOOKING);
+    expect(db.jobEvent.create.mock.calls[0][0].data).toMatchObject({ type: 'job.offer_expired' });
+    await expect(expireOffer('offer-02', NOW)).resolves.toBeNull();
+  });
+
+  it('does nothing before the time is up (accept grace)', async () => {
+    db.jobOffer.findUnique.mockResolvedValue({ ...offer, expiresAt: new Date(NOW.getTime() - 1_000) });
+    await expect(expireOffer('offer-02', NOW)).resolves.toBeNull();
+    expect(db.jobOffer.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('acceptOfferInTransaction', () => {
+  it('refuses a rider without a live offer', async () => {
+    db.jobOffer.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(acceptOfferInTransaction(db, BOOKING, id(1), NOW)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('accepts the live offer and cancels the other pending offers', async () => {
+    db.jobOffer.updateMany.mockResolvedValue({ count: 1 });
+    db.jobOffer.findMany.mockResolvedValueOnce([{ id: 'offer-03', riderId: id(3) }]);
+    await expect(acceptOfferInTransaction(db, BOOKING, id(2), NOW)).resolves.toEqual([
+      { id: 'offer-03', riderId: id(3) },
+    ]);
+    expect(db.jobOffer.updateMany.mock.calls[0][0]).toMatchObject({
+      where: { bookingId: BOOKING, riderId: id(2), status: 'pending' },
+      data: { status: 'accepted' },
+    });
+    expect(db.jobOffer.updateMany.mock.calls[1][0]).toMatchObject({
+      where: { bookingId: BOOKING, status: 'pending' },
+      data: { status: 'cancelled', reason: 'taken' },
+    });
+  });
+});
