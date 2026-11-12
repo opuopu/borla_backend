@@ -35,6 +35,24 @@ const ZONES = [
       ],
     },
   },
+  {
+    // Adenta Municipal area around Adenta town (OSM 5.7042, -0.1691): Frafraha and
+    // Ashaley Botwe (east) to Pantang (west, includes the Zoomlion Pantang
+    // station); south edge above Madina. No overlap with Spintex.
+    name: 'Adenta',
+    boundary: {
+      type: 'Polygon',
+      coordinates: [
+        [
+          [-0.205, 5.685],
+          [-0.13, 5.685],
+          [-0.13, 5.74],
+          [-0.205, 5.74],
+          [-0.205, 5.685],
+        ],
+      ],
+    },
+  },
 ];
 
 async function main() {
