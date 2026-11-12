@@ -1,0 +1,822 @@
+import httpStatus from 'http-status';
+import prisma from '../../shared/prisma';
+import AppError from '../../error/AppError';
+import { getSetting } from '../settings/settings.service';
+import { emitToRooms, emitToUser, REALTIME_MONITOR_ADMINS_ROOM } from '../../utils/socket';
+import { notificationService } from '../notifications/notification.service';
+import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
+import {
+  recordJobEvent,
+  transactionWithRetry,
+} from '../jobEvents/jobEvent.service';
+import { ADMIN_ROLES } from '../users/user.constants';
+import type { Role } from '../../../generated/prisma';
+import { onJobExpiredUnassigned, runHook } from './dispatch.hooks';
+import { scheduleLateRiderTimer } from './lateRiderTimers';
+
+// P1-DSP-3: late rider (CD-38), EXPIRED_UNASSIGNED (CD-12) and the pause
+// after repeated drops (CD-57). See jobs-and-dispatch.md "Round 2 rules".
+//
+// EXPIRED_UNASSIGNED maps to riderSearchStatus 'expired' (booking stays
+// `pending`, no new enum value, so the Flutter app and the dashboard keep
+// working); `expiredUnassignedAt` and the job event mark it. A re-request
+// creates a NEW job linked by previousJobId. The pause after repeated drops
+// is riderSearchStatus 'paused_review': every dispatch query already
+// requires 'active', so nothing re-offers the job until staff resume it.
+
+export const SEARCH_PAUSED = 'paused_review';
+/** Claim held while a re-request creates the new job (never matched by sweeps). */
+export const SEARCH_REREQUESTING = 'rerequesting';
+
+/** A timer may fire this much early (clock skew between pods). */
+const TIMER_SLACK_MS = 1_500;
+const MIN = 60_000;
+
+const adminIds = async () =>
+  (
+    await prisma.user.findMany({
+      where: { role: { in: ADMIN_ROLES as Role[] }, isDeleted: false },
+      select: { id: true },
+      take: 50,
+    })
+  ).map(u => u.id);
+
+/** Realtime + stored notification to Operations (admin map room and admins). */
+const alertOperations = async (
+  event: string,
+  title: string,
+  message: string,
+  data: Record<string, unknown>,
+) => {
+  emitToRooms([REALTIME_MONITOR_ADMINS_ROOM], event, {
+    ...data,
+    message,
+    timestamp: new Date().toISOString(),
+  });
+  const ids = await adminIds();
+  if (ids.length === 0) return;
+  await notificationService
+    .createNotificationForUsers(ids, {
+      type: 'dispatch_alert',
+      title,
+      message,
+      data,
+    })
+    .catch(error =>
+      console.error('Operations alert failed:', (error as Error)?.name),
+    );
+};
+
+const notifyUser = (
+  userId: string,
+  type: string,
+  title: string,
+  message: string,
+  data: Record<string, unknown>,
+) =>
+  notificationService
+    .createNotificationForUser({ userId, type, title, message, data })
+    .catch(error =>
+      console.error('Notification failed:', (error as Error)?.name),
+    );
+
+// ---- late rider ----------------------------------------------------------
+
+const lateOffsets = async (zoneId?: string | null) => {
+  const [warn, reassign] = await Promise.all([
+    getSetting('dispatch.lateWarnAfterMinutes', zoneId ?? undefined),
+    getSetting('dispatch.lateReassignAfterMinutes', zoneId ?? undefined),
+  ]);
+  return { warnMs: Number(warn) * MIN, reassignMs: Number(reassign) * MIN };
+};
+
+const scheduleFor = async (
+  bookingId: string,
+  etaAt: Date,
+  zoneId?: string | null,
+  now = new Date(),
+) => {
+  const { warnMs, reassignMs } = await lateOffsets(zoneId);
+  const plan: ['eta' | 'warn' | 'reassign', number][] = [
+    ['eta', 0],
+    ['warn', warnMs],
+    ['reassign', reassignMs],
+  ];
+  for (const [kind, offset] of plan) {
+    await scheduleLateRiderTimer(
+      kind,
+      bookingId,
+      etaAt,
+      etaAt.getTime() + offset - now.getTime(),
+    ).catch(error =>
+      // The minute sweep still handles it.
+      console.error('Late-rider timer not scheduled:', (error as Error)?.name),
+    );
+  }
+};
+
+/**
+ * After a rider accepts: store the ETA (from the distance estimate, else
+ * `dispatch.defaultEtaMinutes`) and start the late-rider timers.
+ */
+export const onRiderAccepted = async (
+  bookingId: string,
+  riderId: string,
+  etaMinutes: number | null,
+) => {
+  const rider = await prisma.user.findUnique({
+    where: { id: riderId },
+    select: { zoneId: true },
+  });
+  const fallback = Number(
+    await getSetting('dispatch.defaultEtaMinutes', rider?.zoneId ?? undefined),
+  );
+  const minutes =
+    etaMinutes && Number.isFinite(etaMinutes) && etaMinutes > 0
+      ? Math.ceil(etaMinutes)
+      : fallback;
+  const now = new Date();
+  const etaAt = new Date(now.getTime() + minutes * MIN);
+  const set = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: { id: bookingId, status: 'accepted', riderId },
+      data: {
+        riderEtaAt: etaAt,
+        lateWarnedAt: null,
+        etaNotifiedAt: null,
+        proposedEtaAt: null,
+      },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.etaSet,
+      actor: { type: 'system' },
+      data: { etaAt: etaAt.toISOString(), minutes, riderId },
+    });
+    return true;
+  });
+  if (set) await scheduleFor(bookingId, etaAt, rider?.zoneId, now);
+  return set ? etaAt : null;
+};
+
+export type TLateResult = { rematchBookingId?: string };
+
+/**
+ * One late-rider step for an accepted job, decided by the clock: at ETA a
+ * reminder to rider and customer, at ETA + 5 min the warning (the rider can
+ * give a new ETA, which the customer must accept), at ETA + 10 min the rider
+ * is removed and the job is re-matched with the same Job ID. No-op unless the
+ * job is still `accepted` (arriving counts as verified progress) and, for a
+ * timer, its ETA is the one the timer was set for. Idempotent.
+ */
+export const processLateRider = async (
+  bookingId: string,
+  now = new Date(),
+  expectedEtaIso?: string,
+): Promise<TLateResult> => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      userId: true,
+      riderId: true,
+      status: true,
+      jobNumber: true,
+      riderEtaAt: true,
+      lateWarnedAt: true,
+      etaNotifiedAt: true,
+      rider: { select: { zoneId: true, name: true } },
+    },
+  });
+  if (
+    !booking ||
+    booking.status !== 'accepted' ||
+    !booking.riderId ||
+    !booking.riderEtaAt
+  ) {
+    return {};
+  }
+  if (
+    expectedEtaIso &&
+    new Date(expectedEtaIso).getTime() !== booking.riderEtaAt.getTime()
+  ) {
+    return {}; // the ETA changed; newer timers exist
+  }
+  const eta = booking.riderEtaAt.getTime();
+  const t = now.getTime() + TIMER_SLACK_MS;
+  const { warnMs, reassignMs } = await lateOffsets(booking.rider?.zoneId);
+  const riderId = booking.riderId;
+  const base = { bookingId: booking.id, jobNumber: booking.jobNumber };
+
+  if (t >= eta + reassignMs) {
+    // Lazy import: dispatch.offers.service imports this file (pause logic).
+    const { releaseRider } = await import('./dispatch.offers.service');
+    const released = await releaseRider({
+      bookingId: booking.id,
+      riderId,
+      actor: { type: 'system' },
+      reason: 'LATE_RIDER: no arrival within the allowed time after the ETA',
+    }).catch(error => {
+      if (error instanceof AppError && error.statusCode === httpStatus.CONFLICT) {
+        return null; // arrived or was released meanwhile
+      }
+      throw error;
+    });
+    if (!released) return {};
+    await transactionWithRetry(async tx => {
+      await recordJobEvent(tx, {
+        bookingId: booking.id,
+        type: JOB_EVENT.riderLateReassigned,
+        actor: { type: 'system' },
+        data: { riderId, etaAt: booking.riderEtaAt!.toISOString() },
+      });
+    });
+    emitToUser(riderId, 'booking:late-reassigned', {
+      ...base,
+      message: 'You were removed from this job because you did not arrive in time.',
+    });
+    await notifyUser(
+      riderId,
+      'rider_late_reassigned',
+      'Job Reassigned',
+      'You were removed from the job because you were late.',
+      base,
+    );
+    return released.searching ? { rematchBookingId: booking.id } : {};
+  }
+
+  if (t >= eta + warnMs && !booking.lateWarnedAt) {
+    const warned = await transactionWithRetry(async tx => {
+      const { count } = await tx.booking.updateMany({
+        where: { id: booking.id, status: 'accepted', riderId, lateWarnedAt: null },
+        data: { lateWarnedAt: now },
+      });
+      if (count !== 1) return false;
+      await recordJobEvent(tx, {
+        bookingId: booking.id,
+        type: JOB_EVENT.riderLateWarned,
+        actor: { type: 'system' },
+        data: { riderId, reassignAt: new Date(eta + reassignMs).toISOString() },
+      });
+      return true;
+    });
+    if (warned) {
+      const reassignAt = new Date(eta + reassignMs).toISOString();
+      emitToUser(riderId, 'booking:late-warning', {
+        ...base,
+        reassignAt,
+        message:
+          'You are late. Confirm progress or give a new ETA, or the job will be reassigned.',
+      });
+      await notifyUser(
+        riderId,
+        'rider_late_warning',
+        'You Are Late',
+        'Give a new ETA now or the job will be reassigned.',
+        { ...base, reassignAt },
+      );
+      emitToUser(booking.userId, 'booking:rider-late', {
+        ...base,
+        message: 'Your rider is running late. We are checking with them.',
+      });
+    }
+    return {};
+  }
+
+  if (t >= eta && !booking.etaNotifiedAt) {
+    const { count } = await prisma.booking.updateMany({
+      where: { id: booking.id, status: 'accepted', riderId, etaNotifiedAt: null },
+      data: { etaNotifiedAt: now },
+    });
+    if (count === 1) {
+      emitToUser(riderId, 'booking:eta-reached', {
+        ...base,
+        message: 'Your ETA has passed. Please arrive at the pickup.',
+      });
+      await notifyUser(
+        riderId,
+        'rider_eta_reached',
+        'ETA Reached',
+        'Your ETA for this pickup has passed.',
+        base,
+      );
+    }
+  }
+  return {};
+};
+
+/** Minute sweep: accepted jobs whose ETA has passed (lost timers). */
+export const dueLateRiderBookingIds = async (now = new Date()) =>
+  (
+    await prisma.booking.findMany({
+      where: { status: 'accepted', riderEtaAt: { lte: now } },
+      select: { id: true },
+      orderBy: { riderEtaAt: 'asc' },
+      take: 100,
+    })
+  ).map(b => b.id);
+
+// ---- ETA changes ---------------------------------------------------------
+
+/** Rider asks for a later arrival; the customer must accept it. */
+export const proposeEta = async (
+  bookingId: string,
+  riderId: string,
+  minutes: number,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      userId: true,
+      riderId: true,
+      status: true,
+      jobNumber: true,
+      riderEtaAt: true,
+      rider: { select: { zoneId: true } },
+    },
+  });
+  if (!booking || booking.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  if (booking.status !== 'accepted' || !booking.riderEtaAt) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'A new ETA can only be proposed before you arrive at the pickup',
+    );
+  }
+  const zoneId = booking.rider?.zoneId ?? undefined;
+  const max = Number(await getSetting('dispatch.maxEtaExtensionMinutes', zoneId));
+  if (minutes > max) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `The new ETA cannot be more than ${max} minutes from now`,
+    );
+  }
+  const { reassignMs } = await lateOffsets(zoneId);
+  const now = new Date();
+  if (now.getTime() >= booking.riderEtaAt.getTime() + reassignMs) {
+    throw new AppError(httpStatus.CONFLICT, 'The time to extend this job has passed');
+  }
+  const proposedAt = new Date(now.getTime() + minutes * MIN);
+  const changed = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: { id: bookingId, status: 'accepted', riderId },
+      data: { proposedEtaAt: proposedAt },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.etaProposed,
+      actor: { type: 'rider', id: riderId },
+      data: { proposedEtaAt: proposedAt.toISOString(), minutes },
+    });
+    return true;
+  });
+  if (!changed) throw new AppError(httpStatus.CONFLICT, 'The job changed; refresh');
+  const payload = {
+    bookingId,
+    jobNumber: booking.jobNumber,
+    proposedEtaAt: proposedAt.toISOString(),
+    minutes,
+  };
+  emitToUser(booking.userId, 'booking:eta-proposed', {
+    ...payload,
+    message: `Your rider asks for ${minutes} more minutes. Please accept or decline.`,
+  });
+  await notifyUser(
+    booking.userId,
+    'booking_eta_proposed',
+    'Rider Needs More Time',
+    `Your rider asks to arrive in ${minutes} minutes. Please accept or decline.`,
+    payload,
+  );
+  return { bookingId, proposedEtaAt: proposedAt };
+};
+
+const applyNewEta = async (
+  bookingId: string,
+  etaAt: Date,
+  actor: { type: 'customer' | 'staff'; id: string },
+  type: typeof JOB_EVENT.etaDecided | typeof JOB_EVENT.etaSet,
+  data: Record<string, unknown>,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { riderId: true, rider: { select: { zoneId: true } } },
+  });
+  const changed = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: { id: bookingId, status: 'accepted', riderId: booking?.riderId ?? '' },
+      data: {
+        riderEtaAt: etaAt,
+        proposedEtaAt: null,
+        lateWarnedAt: null,
+        etaNotifiedAt: null,
+      },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type,
+      actor,
+      data: { ...data, etaAt: etaAt.toISOString() },
+    });
+    return true;
+  });
+  if (!changed) throw new AppError(httpStatus.CONFLICT, 'The job changed; refresh');
+  await scheduleFor(bookingId, etaAt, booking?.rider?.zoneId);
+  if (booking?.riderId) {
+    emitToUser(booking.riderId, 'booking:eta-updated', {
+      bookingId,
+      etaAt: etaAt.toISOString(),
+    });
+  }
+};
+
+/** Customer accepts or declines the rider's proposed ETA. */
+export const decideEta = async (
+  bookingId: string,
+  customerId: string,
+  accept: boolean,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      userId: true,
+      riderId: true,
+      status: true,
+      proposedEtaAt: true,
+      riderEtaAt: true,
+      rider: { select: { zoneId: true } },
+    },
+  });
+  if (!booking || booking.userId !== customerId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  if (booking.status !== 'accepted' || !booking.proposedEtaAt) {
+    throw new AppError(httpStatus.CONFLICT, 'There is no new ETA waiting for you');
+  }
+  const { reassignMs } = await lateOffsets(booking.rider?.zoneId);
+  const now = Date.now();
+  if (
+    booking.riderEtaAt &&
+    now >= booking.riderEtaAt.getTime() + reassignMs
+  ) {
+    throw new AppError(httpStatus.CONFLICT, 'The time to extend this job has passed');
+  }
+  if (accept) {
+    // The proposed time is counted from the proposal; never earlier than now.
+    const etaAt =
+      booking.proposedEtaAt.getTime() > now
+        ? booking.proposedEtaAt
+        : new Date(now + MIN);
+    await applyNewEta(bookingId, etaAt, { type: 'customer', id: customerId }, JOB_EVENT.etaDecided, {
+      accepted: true,
+    });
+  } else {
+    await transactionWithRetry(async tx => {
+      const { count } = await tx.booking.updateMany({
+        where: { id: bookingId, status: 'accepted', proposedEtaAt: { not: null } },
+        data: { proposedEtaAt: null },
+      });
+      if (count !== 1) return;
+      await recordJobEvent(tx, {
+        bookingId,
+        type: JOB_EVENT.etaDecided,
+        actor: { type: 'customer', id: customerId },
+        data: { accepted: false },
+      });
+    });
+    if (booking.riderId) {
+      emitToUser(booking.riderId, 'booking:eta-declined', {
+        bookingId,
+        message: 'The customer did not accept your new ETA.',
+      });
+    }
+  }
+  return prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, riderEtaAt: true, proposedEtaAt: true, status: true },
+  });
+};
+
+/** Staff set a new ETA for the assigned rider (for example after a call). */
+export const extendEtaByStaff = async (
+  bookingId: string,
+  staffId: string,
+  minutes: number,
+  reason: string,
+) => {
+  const etaAt = new Date(Date.now() + minutes * MIN);
+  await applyNewEta(bookingId, etaAt, { type: 'staff', id: staffId }, JOB_EVENT.etaSet, {
+    minutes,
+    reason,
+    by: 'staff',
+  });
+  return prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, riderEtaAt: true, status: true },
+  });
+};
+
+// ---- expiry (EXPIRED_UNASSIGNED) ------------------------------------------
+
+/**
+ * A job's matching window ended with no rider (CD-12): mark it, alert
+ * Operations and call the refund hook (a paid job is refunded automatically,
+ * CD-40). Idempotent: only the first call does anything.
+ */
+export const afterJobExpiredUnassigned = async (bookingId: string) => {
+  const now = new Date();
+  const first = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: {
+        id: bookingId,
+        status: 'pending',
+        riderSearchStatus: 'expired',
+        expiredUnassignedAt: null,
+      },
+      data: { expiredUnassignedAt: now },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.expiredUnassigned,
+      fromStatus: 'pending',
+      toStatus: 'pending',
+      actor: { type: 'system' },
+      data: { riderSearchStatus: 'expired' },
+    });
+    return true;
+  });
+  if (!first) return false;
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { jobNumber: true, isPaid: true },
+  });
+  await alertOperations(
+    'dispatch:job-expired-unassigned',
+    'Job Expired Unassigned',
+    `Job ${booking?.jobNumber ?? bookingId} found no rider within the matching window.`,
+    { bookingId, jobNumber: booking?.jobNumber, paid: !!booking?.isPaid },
+  );
+  await runHook('onJobExpiredUnassigned', () =>
+    onJobExpiredUnassigned(bookingId, 'expired'),
+  );
+  return true;
+};
+
+// ---- re-request creates a new job -------------------------------------------
+
+/**
+ * Re-request of an expired job (CD-12): validates and claims the old job so
+ * two taps create one new job, and returns the data for the new booking.
+ */
+export const claimReRequest = async (bookingId: string, userId: string) => {
+  const old = await prisma.booking.findUnique({ where: { id: bookingId } });
+  if (!old || old.userId !== userId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  if (old.status !== 'pending' || old.riderId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Only an unaccepted pending booking can search again',
+    );
+  }
+  if (old.riderSearchStatus !== 'expired') {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The current rider search is still active',
+    );
+  }
+  if (old.isPaid) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This job was paid and is being refunded automatically. Request again once the refund is done.',
+    );
+  }
+  const { count } = await prisma.booking.updateMany({
+    where: { id: old.id, status: 'pending', riderSearchStatus: 'expired', isPaid: false },
+    data: { riderSearchStatus: SEARCH_REREQUESTING },
+  });
+  if (count !== 1) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The booking search state changed. Please refresh and try again.',
+    );
+  }
+  const point = old.pickupLocation as { coordinates?: [number, number] };
+  const drop = old.dropoffLocation as { coordinates?: [number, number] } | null;
+  const stillFuture =
+    old.isScheduled && old.scheduledFor && old.scheduledFor > new Date();
+  return {
+    old: { id: old.id, jobNumber: old.jobNumber },
+    payload: {
+      wasteCategory: old.wasteCategory,
+      wasteImages: old.wasteImages,
+      binSize: old.binSize,
+      binQuantity: old.binQuantity,
+      bagCount: old.bagCount ?? undefined,
+      wasteSize: old.wasteSize,
+      pickupLongitude: point.coordinates?.[0] ?? 0,
+      pickupLatitude: point.coordinates?.[1] ?? 0,
+      pickupAddress: old.pickupAddress,
+      dropoffLongitude: drop?.coordinates?.[0],
+      dropoffLatitude: drop?.coordinates?.[1],
+      dropoffAddress: old.dropoffAddress ?? undefined,
+      vehicleType: old.vehicleType ?? undefined,
+      estimatedDistance: old.estimatedDistance ?? undefined,
+      estimatedTime: old.estimatedTime ?? undefined,
+      paymentMethod: old.paymentMethod,
+      neighbours: [],
+      isScheduled: !!stillFuture,
+      scheduledFor: stillFuture ? old.scheduledFor! : undefined,
+      scheduledDate: stillFuture ? (old.scheduledDate ?? undefined) : undefined,
+    },
+  };
+};
+
+/** The new job could not be created: give the old one back. */
+export const releaseReRequestClaim = (bookingId: string) =>
+  prisma.booking
+    .updateMany({
+      where: { id: bookingId, riderSearchStatus: SEARCH_REREQUESTING },
+      data: { riderSearchStatus: 'expired' },
+    })
+    .catch(() => undefined);
+
+/** The new job exists: close the old one and link both ways. */
+export const completeReRequest = async (
+  old: { id: string; jobNumber: string | null },
+  created: { id: string; jobNumber: string | null },
+  userId: string,
+) => {
+  await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: { id: old.id, riderSearchStatus: SEARCH_REREQUESTING },
+      data: {
+        status: 'cancelled',
+        cancelledAt: new Date(),
+        cancellationReason: 'Expired unassigned; the customer requested again',
+        rerequestedAsId: created.id,
+        rerequestedAsNumber: created.jobNumber,
+      },
+    });
+    if (count !== 1) return;
+    await recordJobEvent(tx, {
+      bookingId: old.id,
+      type: JOB_EVENT.rerequested,
+      fromStatus: 'pending',
+      toStatus: 'cancelled',
+      actor: { type: 'customer', id: userId },
+      data: { newJobId: created.id, newJobNumber: created.jobNumber },
+    });
+  });
+};
+
+// ---- repeated drops (CD-57) -------------------------------------------------
+
+/** Different riders who dropped this job since the last staff review. */
+export const countDroppedRiders = async (
+  bookingId: string,
+  since: Date | null,
+) => {
+  const rows = await prisma.jobOffer.findMany({
+    where: {
+      bookingId,
+      status: 'released',
+      ...(since ? { respondedAt: { gte: since } } : {}),
+    },
+    select: { riderId: true },
+  });
+  return new Set(rows.map(r => r.riderId));
+};
+
+/** After the pausing release commits: alert Operations, tell the customer. */
+export const announceReassignmentPaused = async (
+  bookingId: string,
+  droppedRiders: number,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { userId: true, jobNumber: true },
+  });
+  if (!booking) return;
+  await alertOperations(
+    'dispatch:reassignment-paused',
+    'Job Needs Review',
+    `Job ${booking.jobNumber ?? bookingId} was dropped by ${droppedRiders} different riders. Automatic reassignment is paused until you review it.`,
+    { bookingId, jobNumber: booking.jobNumber, droppedRiders },
+  );
+  const message =
+    'Your pickup is delayed. Our team is looking into it and will arrange a rider shortly.';
+  emitToUser(booking.userId, 'booking:delay-notice', { bookingId, message });
+  await notifyUser(booking.userId, 'booking_delay_notice', 'Pickup Delayed', message, {
+    bookingId,
+    jobNumber: booking.jobNumber,
+  });
+};
+
+/** Staff reviewed a paused job: matching restarts (same Job ID). */
+export const resumeReassignment = async (
+  bookingId: string,
+  staffId: string,
+  note: string,
+  extendValidity: boolean,
+) => {
+  const validityMs =
+    Number(await getSetting('dispatch.matchingValidityMinutes')) * MIN;
+  const now = new Date();
+  const resumed = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: {
+        id: bookingId,
+        status: 'pending',
+        riderId: null,
+        riderSearchStatus: SEARCH_PAUSED,
+      },
+      data: {
+        riderSearchStatus: 'active',
+        nextRiderSearchAt: now,
+        riderSearchLockUntil: null,
+        reassignmentPausedAt: null,
+        reassignmentPauseReason: null,
+        reassignmentReviewedAt: now,
+        ...(extendValidity ? { riderSearchExpiresAt: new Date(now.getTime() + validityMs) } : {}),
+      },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.reassignmentResumed,
+      fromStatus: 'pending',
+      toStatus: 'pending',
+      actor: { type: 'staff', id: staffId },
+      reason: note,
+      data: { extendValidity },
+    });
+    return true;
+  });
+  if (!resumed) {
+    throw new AppError(httpStatus.CONFLICT, 'This job is not waiting for review');
+  }
+  return { bookingId };
+};
+
+/** Staff cancel a paused job that has no rider. */
+export const cancelPausedJob = async (
+  bookingId: string,
+  staffId: string,
+  reason: string,
+) => {
+  const now = new Date();
+  const cancelled = await transactionWithRetry(async tx => {
+    const { count } = await tx.booking.updateMany({
+      where: {
+        id: bookingId,
+        status: 'pending',
+        riderId: null,
+        riderSearchStatus: SEARCH_PAUSED,
+      },
+      data: {
+        status: 'cancelled',
+        cancelledAt: now,
+        cancellationReason: reason,
+        riderSearchStatus: 'cancelled',
+        nextRiderSearchAt: null,
+      },
+    });
+    if (count !== 1) return false;
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.cancelled,
+      fromStatus: 'pending',
+      toStatus: 'cancelled',
+      actor: { type: 'staff', id: staffId },
+      reason,
+      data: { unassigned: true },
+    });
+    return true;
+  });
+  if (!cancelled) {
+    throw new AppError(httpStatus.CONFLICT, 'This job is not waiting for review');
+  }
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { userId: true, jobNumber: true },
+  });
+  if (booking) {
+    const message =
+      'We could not arrange a rider for this pickup and it was cancelled. Any payment will be refunded.';
+    emitToUser(booking.userId, 'booking:cancelled', { bookingId, message });
+    await notifyUser(booking.userId, 'booking_cancelled', 'Booking Cancelled', message, {
+      bookingId,
+    });
+  }
+  await runHook('onJobExpiredUnassigned', () =>
+    onJobExpiredUnassigned(bookingId, 'staff_cancelled_unassigned'),
+  );
+  return { bookingId };
+};

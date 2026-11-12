@@ -1,0 +1,136 @@
+import cron, { ScheduledTask } from 'node-cron';
+import { describeError } from '../../utils/safeLog';
+import { runWithContext } from '../../utils/requestContext';
+import { processMomoRetryExpiry } from '../bookings/booking.payment';
+import { ledgerServices } from '../ledger/ledger.service';
+import { refundServices } from '../refunds/refund.service';
+import { releaseOrphanedReservations } from '../ledger/ledger.postings';
+import prisma from '../../shared/prisma';
+import { walletServices } from '../wallets/wallet.service';
+import { hubtelCollectionConfigured, paymentServices } from '../payments/payment.service';
+import { hubtelPayoutConfigured, payoutServices } from '../wallets/payout.service';
+
+// P1-MON-3/6: each minute the MoMo retry-window sweep (CD-52) and the refund
+// provider queue (no-op while refund.providerCallsEnabled is off); nightly at
+// 02:00 Ghana time (UTC) the ledger drift check (payments-and-wallet.md).
+const tasks: ScheduledTask[] = [];
+let running: Promise<void> | null = null;
+let payoutRunning = false;
+
+export const startMoneyJobs = () => {
+  if (tasks.length) return;
+  tasks.push(
+    cron.schedule('* * * * *', async () => {
+      if (running) return;
+      running = (async () => {
+        try {
+          await runWithContext('cron', async () => {
+            await processMomoRetryExpiry();
+            await refundServices.processProviderQueue();
+            await releaseOrphanedReservations();
+          });
+        } catch (error) {
+          console.error('Money scheduler failed:', describeError(error));
+        }
+      })();
+      try {
+        await running;
+      } finally {
+        running = null;
+      }
+    }),
+    // Withdrawals still pending after 10 minutes (timeout, 5xx, crash before
+    // the provider answered): re-read the status from Hubtel so the payout
+    // hold does not stay locked. No-op answers keep the hold.
+    // P0-MONEY-5 (K18): collections (booking payments, top-ups) still pending
+    // after 5 minutes are checked with Hubtel's Transaction Status Check, as
+    // Hubtel requires when no final callback arrived; only a confirmed Paid
+    // for the charged amount settles (same path as the callback).
+    cron.schedule('*/5 * * * *', async () => {
+      if (!hubtelCollectionConfigured()) return;
+      try {
+        const pending = await prisma.transaction.findMany({
+          where: {
+            type: { in: ['RIDE_PAYMENT', 'TOPUP'] },
+            // failed too: a failure report may be followed by a real payment.
+            status: { in: ['pending', 'failed'] },
+            createdAt: {
+              lte: new Date(Date.now() - 5 * 60_000),
+              gte: new Date(Date.now() - 3 * 86_400_000),
+            },
+          },
+          select: { clientReference: true, reference: true, bookingId: true },
+          // Rotate: least recently checked first (unchecked rows first).
+          orderBy: { lastCheckedAt: 'asc' },
+          take: 20,
+        });
+        for (const t of pending) {
+          // The cash row `BK-<bookingId>` is not a Hubtel collection.
+          if (t.bookingId && t.reference === `BK-${t.bookingId}`) continue;
+          await paymentServices.syncTransactionStatus(t.clientReference);
+        }
+        // Refunds sent to Hubtel complete when the payment reads `Refunded`.
+        await refundServices.confirmProviderRefunds();
+      } catch (error) {
+        console.error('Collection reconcile failed:', describeError(error));
+      }
+    }),
+    cron.schedule('*/5 * * * *', async () => {
+      if (!hubtelPayoutConfigured()) return;
+      try {
+        const stuck = await prisma.transaction.findMany({
+          where: {
+            type: 'WITHDRAWAL',
+            status: 'pending',
+            createdAt: { lte: new Date(Date.now() - 10 * 60_000) },
+          },
+          select: { id: true, clientReference: true },
+          orderBy: { lastCheckedAt: 'asc' },
+          take: 10,
+        });
+        for (const t of stuck) {
+          await prisma.transaction.update({ where: { id: t.id }, data: { lastCheckedAt: new Date() } });
+          await walletServices.syncWithdrawalOrBonusStatus(t.clientReference);
+        }
+      } catch (error) {
+        console.error('Withdrawal sweep failed:', describeError(error));
+      }
+    }),
+    // P1-MON-5: scheduled payouts on their own task (a long run never blocks
+    // the minute sweeps); no-op until enabled, configured and due; one run per
+    // day, an unfinished run resumes (payouts are idempotent per rider/day).
+    cron.schedule('* * * * *', async () => {
+      if (payoutRunning) return;
+      payoutRunning = true;
+      try {
+        await payoutServices.runScheduledPayouts();
+      } catch (error) {
+        console.error('Scheduled payout run failed:', describeError(error));
+      } finally {
+        payoutRunning = false;
+      }
+    }),
+    cron.schedule(
+      '0 2 * * *',
+      async () => {
+        try {
+          const r = await ledgerServices.checkDrift();
+          if (!r.balanced || r.drift.length) {
+            console.error('ALERT LEDGER_DRIFT', {
+              balanced: r.balanced,
+              driftAccounts: r.drift.length,
+            });
+          }
+        } catch (error) {
+          console.error('Ledger drift check failed:', describeError(error));
+        }
+      },
+      { timezone: 'UTC' },
+    ),
+  );
+};
+
+export const stopMoneyJobs = async () => {
+  for (const t of tasks.splice(0)) await t.stop();
+  if (running) await running.catch(() => undefined);
+};

@@ -1,0 +1,2560 @@
+import prisma from 'app/shared/prisma';
+import AppError from 'app/error/AppError';
+import httpStatus from 'http-status';
+import { STATUS_MAP } from './booking.constants';
+import { Prisma, bookingStatus } from '../../../generated/prisma';
+import { getHistoryRange, HistoryFilter } from './booking.history';
+import {
+  ICreateBooking,
+  IGetBookingsQuery,
+  IUpdateBookingStatus,
+} from './booking.interface';
+import {
+  validateBookingQuery,
+  isPointInsideBoundary,
+  estimateTimeInMinutes,
+  formatEstimatedTime,
+} from './booking.utils';
+import { calculateDistance } from './../riders/rider.utils';
+import {
+  createInitialQuote,
+  resolveMoneyRates,
+  hasPendingQuote,
+  isRevisedQuoteExpected,
+  noLivePendingQuote,
+  pesewasToGhs,
+  quoteForBags,
+} from '../pricing/pricing.service';
+import { commissionServices } from '../commissions/commission.service';
+import { describeError } from '../../utils/safeLog';
+import { emitToUser } from '../../utils/socket';
+import { notificationService } from '../notifications/notification.service';
+import { rewardPointServices } from '../rewards/rewardPoints.service';
+import { log } from 'node:console';
+import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
+import {
+  nextJobNumber,
+  recordJobEvent,
+  staleToConflict,
+  transactionWithRetry,
+  updateBookingWithEvent,
+} from '../jobEvents/jobEvent.service';
+import {
+  assertRiderCanTakeJob,
+  getRiderState,
+  jobBags,
+  recheckRiderInTransaction,
+} from '../dispatch/dispatch.service';
+import {
+  acceptOfferInTransaction,
+  createOffersForJob,
+  declineOffer,
+  expireOffer,
+  expireOverdueOffers,
+  liveOffersForRider,
+  releaseRider,
+} from '../dispatch/dispatch.offers.service';
+import { registerOfferTimeoutHandler } from '../dispatch/offerTimers';
+import { assertLegacyDisposalStepAllowed } from '../disposal/disposal.guard';
+import { registerLateRiderHandler } from '../dispatch/lateRiderTimers';
+import {
+  afterJobExpiredUnassigned,
+  claimReRequest,
+  completeReRequest,
+  dueLateRiderBookingIds,
+  onRiderAccepted,
+  processLateRider,
+  releaseReRequestClaim,
+} from '../dispatch/dispatch.late.service';
+import { getSetting } from '../settings/settings.service';
+import { moneyPostings } from '../ledger/ledger.postings';
+import { confirmJobPayment } from './booking.payment';
+import { cancellationServices } from '../cancellation/cancellation.service';
+
+// P1-FND-2: actor type of a signed-in caller for job_event rows.
+const customerActorType = (role?: string) =>
+  role === 'user' || role === 'institute' ? 'customer' : 'staff';
+
+// P1-DSP-2: the customer hears "still searching" at most this often.
+const NO_MATCH_NOTICE_EVERY_MS = 15 * 60 * 1000;
+// Matching validity from settings (CD-12, 120 min by default).
+const matchingValidityMs = async () =>
+  Number(await getSetting('dispatch.matchingValidityMinutes')) * 60 * 1000;
+const RIDER_SEARCH_LOCK_MS = 2 * 60 * 1000;
+// Most open jobs read for one rider's list before zone/capacity filtering.
+const AVAILABLE_JOBS_SCAN_LIMIT = 500;
+
+// Helper function to get rider statistics
+const getRiderStats = async (riderId: string) => {
+  // Get average rating for this rider
+  const ratingStats = await prisma.rating.aggregate({
+    where: {
+      booking: {
+        riderId: riderId,
+      },
+    },
+    _avg: {
+      rating: true,
+    },
+    _count: {
+      rating: true,
+    },
+  });
+
+  // Get count of completed bookings
+  const completedBookingsCount = await prisma.booking.count({
+    where: {
+      riderId: riderId,
+      status: 'completed',
+    },
+  });
+
+  return {
+    averageRating: ratingStats._avg.rating || 0,
+    totalRatings: ratingStats._count.rating || 0,
+    completedBookings: completedBookingsCount,
+  };
+};
+
+// Helper function to attach rider stats to a booking
+const attachRiderStatsToBooking = async (booking: any) => {
+  if (booking.riderId && booking.rider) {
+    const riderStats = await getRiderStats(booking.riderId);
+    return {
+      ...booking,
+      rider: {
+        ...booking.rider,
+        averageRating: riderStats.averageRating,
+        totalRatings: riderStats.totalRatings,
+        completedBookings: riderStats.completedBookings,
+      },
+    };
+  }
+  return booking;
+};
+
+const buildBookingNotificationData = (booking: any) => ({
+  bookingId: booking.id,
+  userId: booking.userId,
+  status: booking.status,
+  pickupAddress: booking.pickupAddress,
+  pickupLocation: booking.pickupLocation,
+  wasteCategory: booking.wasteCategory,
+  binSize: booking.binSize,
+  binQuantity: booking.binQuantity,
+  wasteSize: booking.wasteSize,
+  estimatedDistance: booking.estimatedDistance,
+  estimatedTime: booking.estimatedTime,
+  price: booking.price,
+});
+
+/** Run one durable rider-search pass. A short database lock prevents two app
+ * instances from processing the same booking at the same time. */
+const processRiderSearch = async (bookingId: string) => {
+  const now = new Date();
+  const lockUntil = new Date(now.getTime() + RIDER_SEARCH_LOCK_MS);
+  const lock = await prisma.booking.updateMany({
+    where: {
+      id: bookingId,
+      status: 'pending',
+      riderId: null,
+      riderSearchStatus: 'active',
+      OR: [
+        { riderSearchLockUntil: null },
+        { riderSearchLockUntil: { lt: now } },
+      ],
+    },
+    data: { riderSearchLockUntil: lockUntil },
+  });
+
+  if (lock.count === 0) return null;
+
+  try {
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+      },
+    });
+
+    if (!booking || booking.status !== 'pending' || booking.riderId)
+      return null;
+
+    const expiresAt =
+      booking.riderSearchExpiresAt ||
+      new Date(now.getTime() + (await matchingValidityMs()));
+
+    if (expiresAt <= now) {
+      const expiredCount = await updateBookingWithEvent(
+        {
+          id: booking.id,
+          status: 'pending',
+          riderId: null,
+          riderSearchStatus: 'active',
+        },
+        {
+          riderSearchStatus: 'expired',
+          nextRiderSearchAt: null,
+          riderSearchLockUntil: null,
+          creatorSearchExpiredNotifiedAt: now,
+        },
+        {
+          bookingId: booking.id,
+          type: JOB_EVENT.searchExpired,
+          fromStatus: 'pending',
+          toStatus: 'pending',
+          actor: { type: 'system' },
+          data: { searchCycle: booking.riderSearchCycle },
+        },
+      );
+
+      if (expiredCount > 0) {
+        emitToUser(booking.userId, 'booking:rider-search-expired', {
+          bookingId: booking.id,
+          searchCycle: booking.riderSearchCycle,
+          canRequestAgain: true,
+          message:
+            'No rider accepted your booking within the search time. You can request another rider search.',
+        });
+        await notificationService.createNotificationForUser({
+          userId: booking.userId,
+          type: 'booking_rider_search_expired',
+          title: 'No Rider Accepted Your Booking',
+          message:
+            'No rider accepted your booking within the search time. You can request another rider search.',
+          data: {
+            bookingId: booking.id,
+            searchCycle: booking.riderSearchCycle,
+            canRequestAgain: true,
+          },
+        });
+        // P1-DSP-3: EXPIRED_UNASSIGNED marker, Operations alert, refund hook.
+        await afterJobExpiredUnassigned(booking.id).catch(error =>
+          console.error('Expiry follow-up failed:', describeError(error)),
+        );
+      }
+      return null;
+    }
+
+    // P1-DSP-2: sequential offers to eligible riders (P1-DSP-1 pipeline),
+    // nearest first, 30 s each (zone setting); decline/timeout -> next rider.
+    if (!booking.riderSearchExpiresAt || !booking.riderSearchStartedAt) {
+      await prisma.booking.updateMany({
+        where: { id: booking.id, status: 'pending', riderSearchStatus: 'active' },
+        data: {
+          riderSearchStartedAt: booking.riderSearchStartedAt || now,
+          riderSearchExpiresAt: expiresAt,
+        },
+      });
+    }
+    const riderPayload = {
+      ...buildBookingNotificationData(booking),
+      jobNumber: booking.jobNumber,
+      bagCount: booking.bagCount ?? booking.binQuantity,
+      createdAt: booking.createdAt,
+      user: booking.user,
+    };
+    const outcome = await createOffersForJob(booking, riderPayload, now);
+
+    if (outcome.status === 'aborted') return null;
+    if (outcome.status !== 'offered') {
+      // Nobody to offer now (or offers still running): look again later,
+      // never beyond the job's expiry.
+      const nextAt = new Date(
+        Math.min(outcome.nextCheckAt.getTime(), expiresAt.getTime()),
+      );
+      const startedAt = (booking.riderSearchStartedAt ?? now).getTime();
+      const notice =
+        outcome.status === 'no_candidates' &&
+        now.getTime() - (booking.lastNoMatchNoticeAt?.getTime() ?? 0) >=
+          NO_MATCH_NOTICE_EVERY_MS &&
+        now.getTime() - startedAt >= NO_MATCH_NOTICE_EVERY_MS;
+      await prisma.booking.updateMany({
+        where: { id: booking.id, status: 'pending', riderSearchStatus: 'active' },
+        data: {
+          lastRiderSearchAt: now,
+          nextRiderSearchAt: nextAt,
+          riderSearchLockUntil: null,
+          ...(notice ? { lastNoMatchNoticeAt: now } : {}),
+        },
+      });
+      if (notice) {
+        emitToUser(booking.userId, 'booking:rider-search-no-match', {
+          bookingId: booking.id,
+          searchCycle: booking.riderSearchCycle,
+          nextSearchAt: nextAt.toISOString(),
+          searchExpiresAt: expiresAt.toISOString(),
+          message:
+            'No rider has accepted your booking yet. We will continue searching.',
+        });
+      }
+      return { offered: 0, status: outcome.status };
+    }
+
+    await prisma.booking.updateMany({
+      where: { id: booking.id },
+      data: { riderSearchLockUntil: null },
+    });
+    return { offered: outcome.offers.length, status: outcome.status };
+  } catch (error) {
+    await prisma.booking
+      .update({
+        where: { id: bookingId },
+        data: { riderSearchLockUntil: null },
+      })
+      .catch(() => undefined);
+    throw error;
+  }
+};
+
+/** Offer timer (BullMQ or in-process): expire it, then offer to the next rider. */
+const handleOfferTimeout = async (offerId: string) => {
+  const bookingId = await expireOffer(offerId);
+  if (bookingId) await processRiderSearch(bookingId);
+};
+registerOfferTimeoutHandler(handleOfferTimeout);
+
+// P1-DSP-3: late rider timers (ETA, +5 warn, +10 reassign and re-match).
+const runLateRider = async (bookingId: string, etaAtIso?: string) => {
+  const result = await processLateRider(bookingId, new Date(), etaAtIso);
+  if (result.rematchBookingId) await processRiderSearch(result.rematchBookingId);
+};
+registerLateRiderHandler(async (_kind, bookingId, etaAtIso) =>
+  runLateRider(bookingId, etaAtIso),
+);
+
+const processDueRiderSearches = async () => {
+  const now = new Date();
+  // Safety sweep for offers whose timer was lost (pod restart).
+  for (const bookingId of await expireOverdueOffers(now)) {
+    try {
+      await processRiderSearch(bookingId);
+    } catch (error) {
+      console.error(
+        `Dispatch after offer expiry failed for ${bookingId}:`,
+        describeError(error),
+      );
+    }
+  }
+  // Safety sweep for late-rider timers that were lost (pod restart).
+  for (const lateId of await dueLateRiderBookingIds(now)) {
+    try {
+      await runLateRider(lateId);
+    } catch (error) {
+      console.error(`Late-rider check failed for ${lateId}:`, describeError(error));
+    }
+  }
+  const bookings = await prisma.booking.findMany({
+    where: {
+      status: 'pending',
+      riderId: null,
+      riderSearchStatus: 'active',
+      OR: [
+        { nextRiderSearchAt: { lte: now } },
+        { riderSearchExpiresAt: { lte: now } },
+      ],
+    },
+    select: { id: true },
+    orderBy: { nextRiderSearchAt: 'asc' },
+    take: 50,
+  });
+
+  for (const booking of bookings) {
+    try {
+      await processRiderSearch(booking.id);
+    } catch (error) {
+      console.error(
+        `Rider search failed for booking ${booking.id}:`,
+        describeError(error),
+      );
+    }
+  }
+};
+
+// Create a new booking (User)
+const createBooking = async (
+  userId: string,
+  payload: ICreateBooking,
+  // P1-DSP-3: set when this job is a re-request of an expired one.
+  previous?: { id: string; jobNumber: string | null },
+) => {
+  const validityMs = await matchingValidityMs();
+  // Verify user exists and is not a rider
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { role: true, isDeleted: true },
+  });
+
+  if (!user) {
+    throw new AppError(httpStatus.NOT_FOUND, 'User not found');
+  }
+
+  if (user.isDeleted) {
+    throw new AppError(httpStatus.FORBIDDEN, 'User account is deleted');
+  }
+
+  if (user.role === 'rider') {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Riders cannot create booking requests',
+    );
+  }
+
+  // Create GeoJSON Point for pickup location
+  const pickupLocation: {
+    type: 'Point';
+    coordinates: [number, number];
+  } = {
+    type: 'Point',
+    coordinates: [payload.pickupLongitude, payload.pickupLatitude],
+  };
+
+  // Create GeoJSON Point for dropoff location if provided
+  let dropoffLocation = null;
+  if (payload.dropoffLatitude && payload.dropoffLongitude) {
+    dropoffLocation = {
+      type: 'Point',
+      coordinates: [payload.dropoffLongitude, payload.dropoffLatitude],
+    };
+  }
+
+  // Handle scheduling
+  let scheduledFor: Date | undefined = undefined;
+  if (payload.isScheduled && payload.scheduledFor) {
+    scheduledFor = new Date(payload.scheduledFor);
+
+    // Validate that scheduled date is in the future
+    if (scheduledFor <= new Date()) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Scheduled time must be in the future',
+      );
+    }
+  }
+
+  // P1-PRC-1: price = standard bags x bag price (no distance, no weight
+  // formula). Legacy app: each binQuantity unit is one standard bag; a
+  // declared weight above bags x 13 kg only flags a revised quote at the door.
+  const quote = await quoteForBags(payload.bagCount ?? payload.binQuantity);
+  // P1-MON-3 (CD-52): an unpaid job (MoMo failed after pickup) blocks new bookings.
+  await moneyPostings.assertCustomerCanBook(userId);
+  const rates = await resolveMoneyRates();
+  const jobNumber = await nextJobNumber();
+  const booking = await transactionWithRetry(async tx => {
+   const created = await tx.booking.create({
+    data: {
+      jobNumber,
+      ...(previous
+        ? { previousJobId: previous.id, previousJobNumber: previous.jobNumber }
+        : {}),
+      userId,
+      wasteCategory: payload.wasteCategory,
+      wasteImages: payload.wasteImages,
+      binSize: payload.binSize,
+      // Kept equal to the priced bags so riders see what was quoted.
+      binQuantity: quote.bagCount,
+      wasteSize: payload.wasteSize,
+      pickupLocation,
+      pickupAddress: payload.pickupAddress,
+      dropoffLocation,
+      dropoffAddress: payload.dropoffAddress,
+      vehicleType: payload.vehicleType,
+      estimatedDistance: payload.estimatedDistance,
+      estimatedTime: payload.estimatedTime,
+      paymentMethod: payload.paymentMethod,
+      // P1-MON-1: pesewas is the amount; price (GHS) is a legacy mirror.
+      price: pesewasToGhs(quote.totalPesewas),
+      pricePesewas: quote.totalPesewas,
+      currency: quote.currency,
+      bagCount: quote.bagCount,
+      revisedQuoteExpected: isRevisedQuoteExpected(quote, payload.wasteSize),
+      neighbours: payload.neighbours || [],
+      status: 'pending',
+      // Scheduling fields
+      isScheduled: payload.isScheduled || false,
+      scheduledFor: scheduledFor,
+      scheduledDate: payload.scheduledDate,
+      riderSearchStatus: 'active',
+      riderSearchCycle: 1,
+      riderSearchStartedAt: new Date(),
+      riderSearchExpiresAt: new Date(Date.now() + validityMs),
+      nextRiderSearchAt: new Date(),
+    },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+   });
+   const initialQuote = await createInitialQuote(
+     tx,
+     created.id,
+     quote,
+     { id: userId, role: user.role },
+     rates,
+   );
+   await tx.booking.update({
+     where: { id: created.id },
+     data: { quoteId: initialQuote.id },
+   });
+   await recordJobEvent(tx, {
+     bookingId: created.id,
+     type: JOB_EVENT.created,
+     toStatus: 'pending',
+     actor: { type: customerActorType(user.role), id: userId },
+     data: {
+       paymentMethod: payload.paymentMethod,
+       isScheduled: payload.isScheduled || false,
+       quoteId: initialQuote.id,
+       bagCount: quote.bagCount,
+       totalPesewas: quote.totalPesewas,
+       priceVersion: quote.priceVersion,
+       ...(previous
+         ? { previousJobId: previous.id, previousJobNumber: previous.jobNumber }
+         : {}),
+     },
+   });
+   return created;
+  });
+
+  await processRiderSearch(booking.id);
+
+  return prisma.booking.findUnique({
+    where: { id: booking.id },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+  });
+};
+
+// Hard delete is allowed only for the owner's own pending, unassigned,
+// unpaid booking with no payment transaction; anything else would orphan
+// money records (known-issues). Other bookings are cancelled, not deleted.
+const deleteBooking = async (bookingId: string, userId: string) => {
+  const booking = await prisma.booking.findFirst({
+    where: { id: bookingId, userId },
+    select: {
+      id: true,
+      status: true,
+      riderId: true,
+      isPaid: true,
+      isPaidByCustomer: true,
+    },
+  });
+  if (!booking) return null;
+
+  const transactionCount = await prisma.transaction.count({
+    where: { bookingId },
+  });
+  if (
+    booking.status !== 'pending' ||
+    booking.riderId ||
+    booking.isPaid ||
+    booking.isPaidByCustomer ||
+    transactionCount > 0
+  ) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Only an unpaid booking that has not been accepted can be deleted; cancel it instead',
+    );
+  }
+
+  // The events stay (append-only); job.deleted records who removed the job.
+  return transactionWithRetry(async tx => {
+   await recordJobEvent(tx, {
+     bookingId,
+     type: JOB_EVENT.deleted,
+     fromStatus: 'pending',
+     actor: { type: 'customer', id: userId },
+   });
+   return tx.booking.delete({
+    where: { id: bookingId, userId, status: 'pending', riderId: null },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+   });
+  });
+};
+
+// Get available bookings for riders (within their assigned zone)
+const getAvailableBookingsForRider = async (
+  riderId: string,
+  query: IGetBookingsQuery,
+) => {
+  // Verify rider exists and is verified, and get their zone
+  const rider = await prisma.user.findUnique({
+    where: { id: riderId },
+    select: {
+      role: true,
+      riderVerified: true,
+      zoneId: true,
+      isDeleted: true,
+      location: true,
+      zone: {
+        select: {
+          id: true,
+          name: true,
+          boundary: true,
+        },
+      },
+    },
+  });
+
+  if (!rider) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  }
+
+  if (rider.isDeleted) {
+    throw new AppError(httpStatus.FORBIDDEN, 'Rider account is deleted');
+  }
+
+  if (rider.role !== 'rider') {
+    throw new AppError(httpStatus.FORBIDDEN, 'Only riders can access this');
+  }
+
+  if (!rider.riderVerified) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Your rider account is not verified yet',
+    );
+  }
+
+  if (!rider.zoneId || !rider.zone) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'You have not been assigned to a zone yet. Please contact admin.',
+    );
+  }
+
+  // Validate and sanitize query parameters
+  const { status, page, limit, populateUser } = validateBookingQuery(query);
+
+  const skip = (page - 1) * limit;
+
+  // P1-DSP-1: a rider who cannot take new work (offline, paused, busy with a
+  // job, transfer-bound, low wallet when enabled) sees no open jobs.
+  const riderState = await getRiderState(riderId);
+  const stateMeta = {
+    riderState: riderState.state,
+    reasons: riderState.reasons,
+    loadBags: riderState.loadBags,
+    capacityBags: riderState.capacityBags,
+  };
+  if (!riderState.canReceiveJobs) {
+    return {
+      bookings: [],
+      meta: {
+        page,
+        limit,
+        total: 0,
+        totalPage: 0,
+        zone: { id: rider.zone.id, name: rider.zone.name },
+        ...stateMeta,
+      },
+    };
+  }
+  const freeBags = riderState.capacityBags - riderState.loadBags;
+  // P1-DSP-2: a rider sees only jobs currently offered to them.
+  const offers = await liveOffersForRider(riderId);
+  const offerByBooking = new Map(offers.map(o => [o.bookingId, o]));
+
+  const bookingsPipeline: any[] = [
+    {
+      $match: {
+        status: status,
+        riderId: null,
+        riderSearchStatus: 'active',
+        $and: [
+          {
+            $or: [
+              { riderSearchExpiresAt: null },
+              {
+                riderSearchExpiresAt: {
+                  $gt: { $date: new Date().toISOString() },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+    // {
+    //   $match: {
+    //     pickupLocation: {
+    //       $geoWithin: {
+    //         $geometry: zoneBoundary,
+    //       },
+    //     },
+    //   },
+    // },
+    {
+      $sort: { createdAt: -1 },
+    },
+    // Open jobs live at most the 2-hour search window; zone and capacity are
+    // filtered below, then paged.
+    {
+      $limit: AVAILABLE_JOBS_SCAN_LIMIT,
+    },
+  ];
+
+  if (populateUser) {
+    bookingsPipeline.push(
+      {
+        $lookup: {
+          from: 'User',
+          localField: 'userId',
+          foreignField: '_id',
+          as: 'user',
+        },
+      },
+      {
+        $unwind: {
+          path: '$user',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+    );
+  }
+
+  bookingsPipeline.push({
+    $project: {
+      _id: 1,
+      userId: 1,
+      riderId: 1,
+      wasteCategory: 1,
+      wasteImages: 1,
+      binSize: 1,
+      binQuantity: 1,
+      wasteSize: 1,
+      pickupLocation: 1,
+      pickupAddress: 1,
+      dropoffLocation: 1,
+      dropoffAddress: 1,
+      vehicleType: 1,
+      estimatedDistance: 1,
+      estimatedTime: 1,
+      paymentMethod: 1,
+      price: 1,
+      bagCount: 1,
+      neighbours: 1,
+      status: 1,
+      isScheduled: 1,
+      scheduledFor: 1,
+      scheduledDate: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      ...(populateUser
+        ? {
+            'user._id': 1,
+            'user.name': 1,
+            'user.email': 1,
+            'user.phoneNumber': 1,
+            'user.profilePicture': 1,
+          }
+        : {}),
+    },
+  });
+
+  const candidates = await prisma.booking.aggregateRaw({
+    pipeline: bookingsPipeline,
+  });
+
+  // P1-DSP-1: only jobs whose pickup is inside the rider's zone and that fit
+  // the remaining vehicle capacity (the accept guard applies the same rules).
+  const zoneBoundary = rider.zone.boundary;
+  const fitting = (Array.isArray(candidates) ? candidates : []).filter(
+    (booking: any) => {
+      const coords = booking.pickupLocation?.coordinates;
+      if (
+        !Array.isArray(coords) ||
+        coords.length !== 2 ||
+        !isPointInsideBoundary(coords as [number, number], zoneBoundary)
+      ) {
+        return false;
+      }
+      return (
+        offerByBooking.has(booking._id?.$oid) && jobBags(booking) <= freeBags
+      );
+    },
+  );
+  const total = fitting.length;
+  const bookingsInZone = fitting.slice(skip, skip + limit);
+
+  // Transform the results to match the expected format
+  // P1-PRC-1: riders see the job's quoted price; there is no distance charge
+  // inside a zone (CD-30).
+  const getRiderMainPrice = (booking: any) => Number(booking.price);
+
+  const bookings = Array.isArray(bookingsInZone)
+    ? bookingsInZone.map((booking: any) => ({
+        id: booking._id.$oid,
+        userId: booking.userId.$oid,
+        riderId: booking.riderId?.$oid || null,
+        wasteCategory: booking.wasteCategory,
+        wasteImages: booking.wasteImages,
+        binSize: booking.binSize,
+        binQuantity: booking.binQuantity,
+        wasteSize: booking.wasteSize,
+        pickupLocation: booking.pickupLocation,
+        pickupAddress: booking.pickupAddress,
+        dropoffLocation: booking.dropoffLocation,
+        dropoffAddress: booking.dropoffAddress,
+        vehicleType: booking.vehicleType,
+        estimatedDistance: booking.estimatedDistance,
+        estimatedTime: booking.estimatedTime,
+        paymentMethod: booking.paymentMethod,
+        // Riders see the job's quoted price.
+        price: getRiderMainPrice(booking),
+        offerId: offerByBooking.get(booking._id.$oid)?.id ?? null,
+        offerExpiresAt:
+          offerByBooking.get(booking._id.$oid)?.expiresAt ?? null,
+        neighbours: booking.neighbours || [],
+        status: booking.status,
+        createdAt: booking.createdAt,
+        updatedAt: booking.updatedAt,
+        isScheduled: booking.isScheduled,
+        scheduledFor: booking.scheduledFor,
+        scheduledDate: booking.scheduledDate,
+        user:
+          populateUser && booking.user
+            ? {
+                id: booking.user._id.$oid,
+                name: booking.user.name,
+                email: booking.user.email,
+                phoneNumber: booking.user.phoneNumber,
+                profilePicture: booking.user.profilePicture,
+              }
+            : null,
+      }))
+    : [];
+
+  return {
+    bookings,
+    meta: {
+      page,
+      limit,
+      total,
+      totalPage: Math.ceil(total / limit),
+      zone: {
+        id: rider.zone.id,
+        name: rider.zone.name,
+      },
+      ...stateMeta,
+    },
+  };
+};
+
+const getHistoryPage = async (
+  userId: string,
+  query: { filter: HistoryFilter; page: number; limit: number },
+  role?: string,
+) => {
+  const { filter, page, limit } = query;
+  const range = getHistoryRange(filter);
+  const where: Prisma.BookingWhereInput = {
+    // Customers see bookings they created; riders see bookings assigned to them.
+    ...(role === 'rider' ? { riderId: userId } : { userId }),
+    ...(range
+      ? {
+          OR: [
+            { status: 'completed', completedAt: range },
+            { status: 'cancelled', cancelledAt: range },
+            // Older records may not have a terminal timestamp.
+            {
+              status: 'completed',
+              OR: [{ completedAt: null }, { completedAt: { isSet: false } }],
+              createdAt: range,
+            },
+            {
+              status: 'cancelled',
+              OR: [{ cancelledAt: null }, { cancelledAt: { isSet: false } }],
+              createdAt: range,
+            },
+          ],
+        }
+      : { status: { in: ['completed', 'cancelled'] } }),
+  };
+  const [bookings, total, weight, payment] = await Promise.all([
+    prisma.booking.findMany({
+      where,
+      skip: (page - 1) * limit,
+      take: limit,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        status: true,
+        wasteSize: true,
+        binQuantity: true,
+        wasteCategory: true,
+        riderId: true,
+        rider: { select: { id: true, name: true, profilePicture: true } },
+      },
+    }),
+    prisma.booking.count({ where }),
+    prisma.booking.aggregate({
+      where: { AND: [where, { status: 'completed' }] },
+      _sum: { wasteSize: true },
+    }),
+    prisma.booking.aggregate({
+      where: {
+        AND: [
+          where,
+          {
+            isRefunded: false,
+            OR: [{ isPaid: true }, { isPaidByCustomer: true }],
+          },
+        ],
+      },
+      _sum: { price: true },
+    }),
+  ]);
+  const riderIds = [
+    ...new Set(
+      bookings
+        .map(booking => booking.riderId)
+        .filter((id): id is string => !!id),
+    ),
+  ];
+  const riderStats = new Map(
+    await Promise.all(
+      riderIds.map(async id => [id, await getRiderStats(id)] as const),
+    ),
+  );
+  return {
+    summary: {
+      filter,
+      kgDeposited: Number((weight._sum.wasteSize ?? 0).toFixed(2)),
+      paid: Number((payment._sum.price ?? 0).toFixed(2)),
+      currency: 'GHS',
+    },
+    bookings: bookings.map(booking => ({
+      id: booking.id,
+      status: booking.status,
+      statusLabel: booking.status === 'completed' ? 'Completed' : 'Cancelled',
+      rider: booking.rider
+        ? { ...booking.rider, ...riderStats.get(booking.rider.id) }
+        : null,
+      wasteSize: booking.wasteSize,
+      binQuantity: booking.binQuantity,
+      wasteCategory: booking.wasteCategory,
+      receipt: {
+        bookingId: booking.id,
+        detailsEndpoint: `/api/v1/bookings/${booking.id}`,
+      },
+    })),
+    meta: { page, limit, total, totalPage: Math.ceil(total / limit) },
+  };
+};
+
+// Get user's own bookings
+const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
+  let { status, page = 1, limit = 10 } = query;
+  const skip = (page - 1) * limit;
+
+  const whereCondition: any = {
+    userId,
+  };
+
+  if (status) {
+    status = STATUS_MAP[status] || status; // Map to internal status if needed
+  }
+
+  if (status && typeof status === 'string') {
+    whereCondition.status = status;
+  }
+
+  if (status && typeof status === 'object' && Array.isArray(status)) {
+    whereCondition.status = { in: status };
+  }
+
+  const [bookings, total] = await Promise.all([
+    prisma.booking.findMany({
+      where: whereCondition,
+      skip,
+      take: Number(limit),
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+        rider: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+            location: true,
+            locationName: true,
+          },
+        },
+      },
+      orderBy: {
+        createdAt: 'desc',
+      },
+    }),
+    prisma.booking.count({ where: whereCondition }),
+  ]);
+
+  // Get unique rider IDs from bookings
+  const riderIds = [
+    ...new Set(bookings.map(b => b.riderId).filter(Boolean) as string[]),
+  ];
+
+  // Fetch rider stats for all riders
+  const riderStatsMap = new Map();
+  await Promise.all(
+    riderIds.map(async riderId => {
+      const stats = await getRiderStats(riderId);
+      riderStatsMap.set(riderId, stats);
+    }),
+  );
+
+  // Attach rider stats to bookings
+  const bookingsWithStats = bookings.map(booking => ({
+    ...booking,
+    rider: booking.rider
+      ? {
+          ...booking.rider,
+          averageRating: riderStatsMap.get(booking.riderId)?.averageRating || 0,
+          totalRatings: riderStatsMap.get(booking.riderId)?.totalRatings || 0,
+          completedBookings:
+            riderStatsMap.get(booking.riderId)?.completedBookings || 0,
+        }
+      : null,
+  }));
+
+  return {
+    bookings: bookingsWithStats,
+    meta: {
+      page: Number(page),
+      limit: Number(limit),
+      total,
+      totalPage: Math.ceil(total / limit),
+    },
+  };
+};
+
+const getRiderAcceptedBookingDetails = async (
+  riderId: string,
+  query: { page: number; limit: number },
+) => {
+  const { page, limit } = query;
+  const where = { riderId, status: 'accepted' as const };
+  const [data, total] = await Promise.all([
+    prisma.booking.findMany({
+      where,
+      skip: (page - 1) * limit,
+      take: limit,
+      orderBy: [{ acceptedAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        pickupAddress: true,
+        pickupLocation: true,
+        price: true,
+        isPaid: true,
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+      },
+    }),
+    prisma.booking.count({ where }),
+  ]);
+  return {
+    data,
+    meta: { page, limit, total, totalPage: Math.ceil(total / limit) },
+  };
+};
+
+// Card data for bookings currently waiting for this rider to start collection.
+const getAcceptedBookings = async (
+  riderId: string,
+  query: { page: number; limit: number },
+) => {
+  const { page, limit } = query;
+  const where = { riderId, status: 'accepted' as const };
+  const [bookings, total] = await Promise.all([
+    prisma.booking.findMany({
+      where,
+      skip: (page - 1) * limit,
+      take: limit,
+      orderBy: [{ acceptedAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        status: true,
+        pickupAddress: true,
+        dropoffAddress: true,
+        estimatedDistance: true,
+        paymentMethod: true,
+        price: true,
+        scheduledFor: true,
+        acceptedAt: true,
+        requestedAt: true,
+        user: {
+          select: { name: true, role: true, profilePicture: true },
+        },
+        station: { select: { address: true } },
+      },
+    }),
+    prisma.booking.count({ where }),
+  ]);
+  const data = bookings.map(({ user, station, ...booking }) => ({
+    pickupAddress: booking.pickupAddress,
+    estimatedDistance: booking.estimatedDistance,
+    price: booking.price,
+    customer: {
+      name: user.name,
+      profilePicture: user.profilePicture,
+      roleLabel:
+        user.role === 'institute'
+          ? 'Institution'
+          : user.role === 'user'
+            ? 'User'
+            : user.role,
+    },
+    dropoffAddress: booking.dropoffAddress ?? station?.address ?? null,
+    distanceUnit: 'km',
+    currency: 'GHS',
+    paymentLabel: booking.paymentMethod === 'cash' ? 'Cash' : 'Hubtel',
+    displayTime:
+      booking.scheduledFor ?? booking.acceptedAt ?? booking.requestedAt,
+  }));
+  return {
+    data,
+    meta: { page, limit, total, totalPage: Math.ceil(total / limit) },
+  };
+};
+
+// Get rider's accepted bookings
+const getRiderBookings = async (riderId: string, query: IGetBookingsQuery) => {
+  let { status, page = 1, limit = 10 } = query;
+  const skip = (page - 1) * limit;
+
+  const whereCondition: any = {
+    riderId,
+  };
+
+  if (status) {
+    status = STATUS_MAP[status] || status; // Map to internal status if needed
+  }
+
+  if (status && typeof status === 'string') {
+    whereCondition.status = status;
+  }
+
+  if (status && typeof status === 'object' && Array.isArray(status)) {
+    whereCondition.status = { in: status };
+  }
+
+  const [bookings, total] = await Promise.all([
+    prisma.booking.findMany({
+      where: whereCondition,
+      skip,
+      take: Number(limit),
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            role: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+        rider: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+            location: true,
+            locationName: true,
+          },
+        },
+      },
+      orderBy: {
+        createdAt: 'desc',
+      },
+    }),
+    prisma.booking.count({ where: whereCondition }),
+  ]);
+
+  // Get rider stats for this specific rider
+  const riderStats = await getRiderStats(riderId);
+
+  // Attach rider stats to all bookings
+  const bookingsWithStats = bookings.map(booking => ({
+    ...booking,
+    rider: booking.rider
+      ? {
+          ...booking.rider,
+          averageRating: riderStats.averageRating,
+          totalRatings: riderStats.totalRatings,
+          completedBookings: riderStats.completedBookings,
+        }
+      : null,
+  }));
+
+  return {
+    bookings: bookingsWithStats,
+    meta: {
+      page: Number(page),
+      limit: Number(limit),
+      total,
+      totalPage: Math.ceil(total / limit),
+    },
+  };
+};
+
+// Get booking by ID
+const getBookingById = async (bookingId: string, userId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+          location: true,
+          locationName: true,
+        },
+      },
+    },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  // Check if user has access to this booking
+  if (booking.userId !== userId && booking.riderId !== userId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You do not have access to this booking',
+    );
+  }
+
+  // Add rider stats if rider exists
+  if (booking.riderId) {
+    const riderStats = await getRiderStats(booking.riderId);
+    return {
+      ...booking,
+      rider: booking.rider
+        ? {
+            ...booking.rider,
+            averageRating: riderStats.averageRating,
+            totalRatings: riderStats.totalRatings,
+            completedBookings: riderStats.completedBookings,
+          }
+        : null,
+    };
+  }
+
+  return booking;
+};
+
+// Accept booking (Rider)
+const acceptBooking = async (bookingId: string, riderId: string) => {
+  // Verify rider
+  const rider = await prisma.user.findUnique({
+    where: { id: riderId },
+    select: {
+      role: true,
+      riderVerified: true,
+      isDeleted: true,
+      location: true,
+      wasteCapacity: true,
+    },
+  });
+
+  if (!rider) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  }
+
+  if (rider.isDeleted) {
+    throw new AppError(httpStatus.FORBIDDEN, 'Rider account is deleted');
+  }
+
+  if (rider.role !== 'rider') {
+    throw new AppError(httpStatus.FORBIDDEN, 'Only riders can accept bookings');
+  }
+
+  if (!rider.riderVerified) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Your rider account is not verified yet',
+    );
+  }
+
+  // Get booking with pickup location
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      status: true,
+      riderId: true,
+      pickupLocation: true,
+      price: true,
+      pricePesewas: true,
+      paymentMethod: true,
+      quoteId: true,
+      wasteSize: true,
+      bagCount: true,
+      binQuantity: true,
+      riderSearchStatus: true,
+      riderSearchExpiresAt: true,
+    },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.status !== 'pending') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot accept booking with status: ${booking.status}`,
+    );
+  }
+
+  if (booking.riderId) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Booking has already been accepted by another rider',
+    );
+  }
+
+  const bookingWeight = booking.wasteSize;
+  if (
+    !rider.wasteCapacity ||
+    !Number.isFinite(rider.wasteCapacity) ||
+    rider.wasteCapacity <= 0
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Set a valid waste capacity in kg before accepting bookings',
+    );
+  }
+  if (
+    !Number.isFinite(bookingWeight) ||
+    bookingWeight <= 0 ||
+    bookingWeight > rider.wasteCapacity
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Booking weight exceeds your waste capacity or is invalid',
+    );
+  }
+  if (
+    booking.riderSearchStatus !== 'active' ||
+    (booking.riderSearchExpiresAt && booking.riderSearchExpiresAt <= new Date())
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Rider search has expired. The customer must retry the search',
+    );
+  }
+
+  // P1-DSP-1: zone, state (online, not paused, no other busy job, not
+  // transfer-bound), wallet minimum when enabled, capacity.
+  const { capacityBags } = await assertRiderCanTakeJob(riderId, booking);
+
+  // Calculate distance and time
+  let estimatedDistance: number | null = null;
+  let estimatedTime: string | null = null;
+  let etaMinutes: number | null = null;
+
+  if (rider.location && booking.pickupLocation) {
+    try {
+      const riderLoc = rider.location as {
+        type: string;
+        coordinates: [number, number];
+      };
+      const pickupLoc = booking.pickupLocation as {
+        type: string;
+        coordinates: [number, number];
+      };
+
+      if (
+        riderLoc.coordinates &&
+        riderLoc.coordinates.length === 2 &&
+        pickupLoc.coordinates &&
+        pickupLoc.coordinates.length === 2
+      ) {
+        const [riderLon, riderLat] = riderLoc.coordinates;
+        const [pickupLon, pickupLat] = pickupLoc.coordinates;
+
+        estimatedDistance = calculateDistance(
+          riderLat,
+          riderLon,
+          pickupLat,
+          pickupLon,
+        );
+        const estimatedMinutes = estimateTimeInMinutes(estimatedDistance);
+        estimatedTime = formatEstimatedTime(estimatedMinutes);
+        etaMinutes = estimatedMinutes;
+      }
+    } catch (error) {
+      console.error('Error calculating distance:', describeError(error));
+      // Continue without distance/time if calculation fails
+    }
+  }
+
+  // P1-PRC-1: accepting never changes the price (it is the accepted quote);
+  // distance and time are for display and ETA only.
+
+  // Update booking (and its job_event in the same transaction)
+  let cancelledOffers: { id: string; riderId: string }[] = [];
+  const updatedBooking = await transactionWithRetry(async tx => {
+     // Serialises two accepts by the same rider (write conflict, retried).
+     await recheckRiderInTransaction(tx, riderId, booking, capacityBags);
+     // P1-DSP-2: only the rider holding a live offer can accept.
+     cancelledOffers = await acceptOfferInTransaction(tx, bookingId, riderId);
+     const accepted = await tx.booking.update({
+      where: {
+        id: bookingId,
+        status: 'pending',
+        riderSearchStatus: 'active',
+        AND: [
+          { OR: [{ riderId: null }, { riderId: { isSet: false } }] },
+          {
+            OR: [
+              { riderSearchExpiresAt: null },
+              { riderSearchExpiresAt: { isSet: false } },
+              { riderSearchExpiresAt: { gt: new Date() } },
+            ],
+          },
+        ],
+      },
+      data: {
+        riderId,
+        status: 'accepted',
+        acceptedAt: new Date(),
+        estimatedDistance,
+        estimatedTime,
+        riderSearchStatus: 'accepted',
+        nextRiderSearchAt: null,
+        riderSearchLockUntil: null,
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+        rider: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phoneNumber: true,
+            profilePicture: true,
+          },
+        },
+      },
+     });
+     await recordJobEvent(tx, {
+       bookingId,
+       type: JOB_EVENT.accepted,
+       fromStatus: 'pending',
+       toStatus: 'accepted',
+       actor: { type: 'rider', id: riderId },
+       data: { price: booking.price, estimatedDistance },
+     });
+     // P1-MON-4 (CD-34): accepting a cash job reserves its commission (+ tax)
+     // from the operating wallet, up to what is available; released on a
+     // legitimate cancel or release, used when the cash is confirmed.
+     const split = await moneyPostings.splitForBooking(tx, booking);
+     await moneyPostings.assertRiderMoneyInTx(tx, {
+       riderId,
+       method: booking.paymentMethod,
+       newCommissionPesewas: split.commissionPesewas + split.taxPesewas,
+     });
+     if (booking.paymentMethod === 'cash') {
+       await moneyPostings.reserveCommission(tx, {
+         bookingId,
+         riderId,
+         requiredPesewas: split.commissionPesewas + split.taxPesewas,
+       });
+     }
+     return accepted;
+    })
+    .catch((error: unknown) => {
+      if (
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'P2025'
+      ) {
+        throw new AppError(
+          httpStatus.CONFLICT,
+          'Booking is no longer available. It may have been accepted, cancelled or expired. Refresh the available bookings.',
+        );
+      }
+      throw error;
+    });
+
+  await notificationService.createNotificationForUsers(
+    [updatedBooking.userId, riderId],
+    {
+      type: 'booking_accepted',
+      title: 'Booking Accepted',
+      message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
+      data: {
+        bookingId: updatedBooking.id,
+        riderId,
+        userId: updatedBooking.userId,
+        status: updatedBooking.status,
+      },
+    },
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:accepted', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    status: updatedBooking.status,
+    message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
+  });
+
+  // Riders whose parallel offers ended because this rider took the job.
+  cancelledOffers.forEach(o =>
+    emitToUser(o.riderId, 'offer.cancelled', {
+      offerId: o.id,
+      bookingId: updatedBooking.id,
+      reason: 'taken',
+    }),
+  );
+
+  // P1-DSP-3: ETA for the late-rider timers (a failure only leaves the job
+  // without a late check, never blocks the accept).
+  await onRiderAccepted(updatedBooking.id, riderId, etaMinutes).catch(error =>
+    console.error('ETA setup failed:', describeError(error)),
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:tracking:started', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    status: updatedBooking.status,
+    message: 'Live tracking has started for your booking.',
+  });
+
+  return updatedBooking;
+};
+
+// P1-DSP-3 (CD-12): an expired job (EXPIRED_UNASSIGNED) is final; requesting
+// again creates a NEW job (new Job ID, linked by previousJobId) and closes the
+// old one. A paid expired job is refunded automatically first.
+const retryRiderSearch = async (bookingId: string, userId: string) => {
+  const claim = await claimReRequest(bookingId, userId);
+  let created;
+  try {
+    created = await createBooking(userId, claim.payload, claim.old);
+  } catch (error) {
+    await releaseReRequestClaim(claim.old.id);
+    throw error;
+  }
+  if (!created) {
+    await releaseReRequestClaim(claim.old.id);
+    throw new AppError(httpStatus.INTERNAL_SERVER_ERROR, 'Could not create the new job');
+  }
+  await completeReRequest(claim.old, created, userId);
+  return created;
+};
+
+// Stop the current two-hour search without cancelling the customer's booking.
+// All scheduler and rider-accept queries require riderSearchStatus "active".
+const stopRiderSearch = async (bookingId: string, userId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, userId: true, riderId: true, status: true, riderSearchStatus: true },
+  });
+
+  if (!booking || booking.userId !== userId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  if (booking.status !== 'pending' || booking.riderId) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Only an unaccepted pending booking search can be stopped');
+  }
+  if (booking.riderSearchStatus !== 'active') {
+    throw new AppError(httpStatus.CONFLICT, 'Rider search is not currently active');
+  }
+
+  const stoppedCount = await updateBookingWithEvent(
+    {
+      id: bookingId,
+      userId,
+      status: 'pending',
+      riderId: null,
+      riderSearchStatus: 'active',
+    },
+    {
+      riderSearchStatus: 'stopped',
+      nextRiderSearchAt: null,
+      riderSearchLockUntil: null,
+    },
+    {
+      bookingId,
+      type: JOB_EVENT.searchStopped,
+      fromStatus: 'pending',
+      toStatus: 'pending',
+      actor: { type: 'customer', id: userId },
+    },
+  );
+
+  if (stoppedCount !== 1) {
+    throw new AppError(httpStatus.CONFLICT, 'Rider search changed before it could be stopped');
+  }
+
+  return prisma.booking.findUniqueOrThrow({ where: { id: bookingId } });
+};
+
+// Update booking status
+// Legacy generic status endpoint (PATCH /:id/status). P1-DSP-1: every
+// target goes through the guarded transition that owns it, so this endpoint
+// can no longer skip a rule (cancel without the paid check, in_progress
+// without collection and payment). Allowed targets: validation schema.
+const updateBookingStatus = async (
+  bookingId: string,
+  userId: string,
+  payload: IUpdateBookingStatus,
+  role?: string,
+) => {
+  switch (payload.status) {
+    case 'accepted':
+      return acceptBooking(bookingId, userId);
+    case 'completed':
+      return markCompleted(bookingId, userId);
+    case 'in_progress':
+      return startCollection(bookingId, userId);
+    case 'cancelled': {
+      await declineBooking(bookingId, userId, undefined, role);
+      return prisma.booking.findUnique({
+        where: { id: bookingId },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phoneNumber: true,
+              profilePicture: true,
+            },
+          },
+          rider: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phoneNumber: true,
+              profilePicture: true,
+            },
+          },
+        },
+      });
+    }
+    default:
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Status "${payload.status}" cannot be set here; use the endpoint for that step`,
+      );
+  }
+};
+
+// Customer cancel / rider decline (K8, P0-SEC-3).
+// Customer: only their own booking, only before collection, never once paid
+// (a paid booking needs a refund, which goes through Finance approval,
+// CD-15/CD-40; until that queue exists the customer contacts support).
+// Rider: a decline affects only the offer, never the booking
+// (jobs-and-dispatch); an assigned rider cannot drop the job here, rider
+// cancellation with reassignment comes in Phase 1 (CD-14).
+const CUSTOMER_CANCELLABLE_STATUSES: bookingStatus[] = [
+  'pending',
+  'accepted',
+  'arrived_pickup',
+];
+
+const declineBooking = async (
+  bookingId: string,
+  callerId: string,
+  reason?: string,
+  callerRole?: string,
+  acknowledgeFee = false,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      userId: true,
+      riderId: true,
+      status: true,
+      isPaid: true,
+      isPaidByCustomer: true,
+      acceptedAt: true,
+      jobNumber: true,
+    },
+  });
+
+  if (callerRole === 'rider') {
+    if (!booking) {
+      throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+    }
+    if (booking.riderId === callerId) {
+      // P1-DSP-2 (CD-14, CD-41): an assigned rider may cancel before arriving;
+      // the job is re-matched with the same Job ID. Recorded as
+      // job.rider_released with actor rider (reliability reporting).
+      if (booking.status !== 'accepted') {
+        throw new AppError(
+          httpStatus.CONFLICT,
+          'You can only cancel before arriving at the pickup. Contact operations.',
+        );
+      }
+      const result = await releaseRider({
+        bookingId,
+        riderId: callerId,
+        actor: { type: 'rider', id: callerId },
+        reason: reason?.trim() || 'Rider cancelled',
+      });
+      if (result.searching) {
+        await processRiderSearch(bookingId).catch(error =>
+          console.error('Re-match failed:', describeError(error)),
+        );
+      }
+      return { message: 'You have been removed from this job' };
+    }
+    if (booking.status !== 'pending' || booking.riderId) {
+      throw new AppError(httpStatus.CONFLICT, 'This offer is no longer open');
+    }
+    // P1-DSP-2: declines the rider's live offer only; the next rider is tried.
+    await declineOffer(bookingId, callerId, reason);
+    await processRiderSearch(bookingId).catch(error =>
+      console.error('Dispatch after decline failed:', describeError(error)),
+    );
+    return { message: 'Offer declined' };
+  }
+
+  // Customer path. A booking that is not theirs looks like a missing one.
+  if (!booking || booking.userId !== callerId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  if (booking.isPaid || booking.isPaidByCustomer) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This booking is already paid and cannot be cancelled in the app. Please contact support for a refund.',
+    );
+  }
+  if (!CUSTOMER_CANCELLABLE_STATUSES.includes(booking.status)) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `A booking in status "${booking.status}" cannot be cancelled`,
+    );
+  }
+  // P1-DSP-4 (CD-41, CD-56): stage, warning and the (acknowledged) fee.
+  const assessment = await cancellationServices.assessCustomerCancel(
+    booking,
+    acknowledgeFee,
+  );
+
+  // Conditional write: if a payment or a status change lands between the
+  // read and this update, nothing is cancelled.
+  // The status read above is part of the condition, so the event's
+  // fromStatus is exactly the status that was cancelled.
+  const count = await updateBookingWithEvent(
+    {
+      id: bookingId,
+      userId: callerId,
+      status: booking.status,
+      isPaid: false,
+      isPaidByCustomer: false,
+    },
+    {
+      status: 'cancelled',
+      cancelledAt: new Date(),
+      cancellationReason: reason,
+      riderSearchStatus: 'cancelled',
+      nextRiderSearchAt: null,
+      riderSearchLockUntil: null,
+    },
+    {
+      bookingId,
+      type: JOB_EVENT.cancelled,
+      fromStatus: booking.status,
+      toStatus: 'cancelled',
+      actor: { type: 'customer', id: callerId },
+      reason: reason?.slice(0, 500) ?? null,
+      data: {
+        stage: assessment.stage,
+        feePesewas: assessment.feePesewas,
+      },
+    },
+  );
+  if (count === 0) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The booking changed while cancelling; please refresh and try again',
+    );
+  }
+  await cancellationServices.afterCustomerCancel(booking, assessment);
+  // P1-MON-4: a legitimate cancel gives the rider's reservation back.
+  await transactionWithRetry(tx =>
+    moneyPostings.releaseReservations(tx, bookingId, 'job_cancelled'),
+  ).catch(error =>
+    console.error('Reservation release after cancel failed:', describeError(error)),
+  );
+
+  return {
+    message: 'Booking cancelled successfully',
+    stage: assessment.stage,
+    warning: assessment.warning,
+    cancellationFeePesewas: assessment.feePesewas,
+  };
+};
+
+// Mark rider arrived at pickup (Rider)
+const markArrivedAtPickup = async (bookingId: string, riderId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+        },
+      },
+    },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'accepted' && booking.status !== 'arrived_pickup') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot mark arrived from status: ${booking.status}`,
+    );
+  }
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const changed = await tx.booking.update({
+    // Guarded by the status read above (stale read = 409, no overwrite).
+    where: { id: bookingId, status: booking.status },
+    data: {
+      status: 'arrived_pickup',
+      arrivedAtPickup: new Date(),
+    },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+  });
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.arrivedPickup,
+      fromStatus: booking.status,
+      toStatus: 'arrived_pickup',
+      actor: { type: 'rider', id: riderId },
+    });
+    return changed;
+  }).catch(staleToConflict);
+
+  await notificationService.createNotificationForUsers(
+    [updatedBooking.userId, riderId],
+    {
+      type: 'rider_arrived_pickup',
+      title: 'Rider Arrived at Pickup',
+      message: `${updatedBooking.rider?.name || 'Your rider'} has arrived at the pickup point.`,
+      data: {
+        bookingId: updatedBooking.id,
+        riderId,
+        userId: updatedBooking.userId,
+        status: updatedBooking.status,
+      },
+    },
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:arrived_pickup', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    status: updatedBooking.status,
+    canPay: false,
+    message: `${updatedBooking.rider?.name || 'Your rider'} has arrived at the pickup point.`,
+  });
+
+  // TODO: Send notification to customer that rider has arrived
+
+  return updatedBooking;
+};
+
+const confirmHandover = async (
+  bookingId: string,
+  actorId: string,
+  action: 'ready' | 'collect',
+) => {
+  const booking = await prisma.booking.findUnique({ where: { id: bookingId } });
+  if (!booking) throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  const expectedActor = action === 'ready' ? booking.userId : booking.riderId;
+  if (expectedActor !== actorId)
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You cannot confirm this handover',
+    );
+  if (!booking.riderId)
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'No rider is assigned to this booking',
+    );
+  const from = action === 'ready' ? 'arrived_pickup' : 'garbage_ready';
+  const status = action === 'ready' ? 'garbage_ready' : 'garbage_collected';
+  // A network retry must not create a second notification or move the booking backwards.
+  if (booking.status === status) return booking;
+  if (booking.status !== from)
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot confirm garbage ${action} from status: ${booking.status}`,
+    );
+  // P1-PRC-1: the price must be final before collection is confirmed.
+  if (action === 'collect' && (await hasPendingQuote(bookingId))) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'A revised quote is waiting for the customer; collection can be confirmed after they decide',
+    );
+  }
+  const claimed = await updateBookingWithEvent(
+    {
+      id: bookingId,
+      userId: booking.userId,
+      riderId: booking.riderId,
+      status: from,
+      // Same lock the revised quote writes: collect and propose cannot both win.
+      ...(action === 'collect' ? noLivePendingQuote() : {}),
+    },
+    {
+      status,
+      ...(action === 'ready'
+        ? { garbageReadyAt: new Date() }
+        : { garbageCollectedAt: new Date() }),
+    },
+    {
+      bookingId,
+      type: action === 'ready' ? JOB_EVENT.garbageReady : JOB_EVENT.collected,
+      fromStatus: from,
+      toStatus: status,
+      actor: { type: action === 'ready' ? 'customer' : 'rider', id: actorId },
+    },
+  );
+  if (!claimed)
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Booking changed. Refresh before confirming handover',
+    );
+  const updatedBooking = await prisma.booking.findUniqueOrThrow({
+    where: { id: bookingId },
+  });
+  const event =
+    action === 'ready' ? 'booking:garbage_ready' : 'booking:garbage_collected';
+  const message =
+    action === 'ready'
+      ? 'The customer is ready to give the garbage. Confirm collection after receiving it.'
+      : 'The rider has collected your garbage. You can now pay.';
+  const data = {
+    bookingId,
+    userId: booking.userId,
+    riderId: booking.riderId,
+    status,
+    canPay: action === 'collect',
+    message,
+  };
+  const recipients = [booking.userId, booking.riderId];
+  recipients.forEach(userId => emitToUser(userId, event, data));
+  await notificationService.createNotificationForUsers(recipients, {
+    type:
+      action === 'ready'
+        ? 'booking_garbage_ready'
+        : 'booking_garbage_collected',
+    title: action === 'ready' ? 'Garbage Ready' : 'Garbage Collected',
+    message,
+    data,
+  });
+  return updatedBooking;
+};
+const giveGarbage = (bookingId: string, userId: string) =>
+  confirmHandover(bookingId, userId, 'ready');
+const collectGarbage = (bookingId: string, riderId: string) =>
+  confirmHandover(bookingId, riderId, 'collect');
+
+// Mark payment collected at pickup (Rider)
+const markPaymentCollectedAtPickup = async (
+  bookingId: string,
+  riderId: string,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'garbage_collected') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot mark payment collected from status: ${booking.status}`,
+    );
+  }
+
+  // P0-MONEY-2 (K6): this step never credits the rider wallet.
+  // - Online: the Hubtel settlement already credited the rider once; here the
+  //   booking only moves on. A leftover pending cash row is voided.
+  // - Cash: the rider holds the cash, so nothing is credited. The cash row is
+  //   marked success with the commission the rider owes Borla (settled by the
+  //   ledger later, CD-02). The rider can only confirm cash the customer
+  //   declared; otherwise there is nothing to confirm.
+  // P1-MON-3: confirming payment at pickup allocates the job on the ledger
+  // (allocation id = booking id, so it posts once):
+  // - online: customer funds held -> commission + rider withdrawable earnings;
+  // - cash: the rider owes the commission, settled from the reservation, then
+  //   earnings, then the operating wallet (CD-54);
+  // - MoMo failed and the retry window (payment.momoRetryMinutes) is over:
+  //   the job continues with a customer receivable and the rider is paid
+  //   normally (CD-52).
+  const updatedBooking = await confirmJobPayment(booking, {
+    type: 'rider',
+    id: riderId,
+  });
+  const paidOnline = updatedBooking.paymentMethod === 'hubtel' && updatedBooking.isPaid;
+
+  console.log(
+    `Booking ${bookingId} marked as payment collected by rider ${riderId} (${updatedBooking.paymentReceivable ? 'receivable' : paidOnline ? 'online' : 'cash'})`,
+  );
+
+  await notificationService.createNotificationForUsers(
+    [updatedBooking.userId, riderId],
+    {
+      type: 'booking_payment_collected',
+      title: 'Payment Collected',
+      message: 'Payment has been collected for this booking.',
+      data: {
+        bookingId: updatedBooking.id,
+        riderId,
+        userId: updatedBooking.userId,
+        status: updatedBooking.status,
+      },
+    },
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:payment_collected', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    status: updatedBooking.status,
+    message: 'Payment has been collected for this booking.',
+  });
+
+  return updatedBooking;
+};
+
+// Mark heading to station (Rider) - for bookings with dropoff to station
+const markHeadingToStation = async (
+  bookingId: string,
+  riderId: string,
+  stationId: string,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'payment_collected') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot mark heading to station from status: ${booking.status}`,
+    );
+  }
+  await assertLegacyDisposalStepAllowed(booking);
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const changed = await tx.booking.update({
+    // Guarded by the status read above (stale read = 409, no overwrite).
+    where: { id: bookingId, status: booking.status },
+    data: {
+      status: 'heading_to_station',
+      headingToStationAt: new Date(),
+      stationId: stationId,
+    },
+  });
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.headingToStation,
+      fromStatus: 'payment_collected',
+      toStatus: 'heading_to_station',
+      actor: { type: 'rider', id: riderId },
+      data: { stationId },
+    });
+    return changed;
+  }).catch(staleToConflict);
+
+  await notificationService.createNotificationForUsers(
+    [updatedBooking.userId, riderId],
+    {
+      type: 'booking_heading_to_station',
+      title: 'Heading to Station',
+      message: `${bookingId} is now heading to the station.`,
+      data: {
+        bookingId: updatedBooking.id,
+        riderId,
+        userId: updatedBooking.userId,
+        stationId,
+        status: updatedBooking.status,
+      },
+    },
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:heading_to_station', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    stationId,
+    status: updatedBooking.status,
+    message: 'Your rider is now heading to the station.',
+  });
+
+  if (updatedBooking) {
+    return updatedBooking;
+  } else {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Failed to mark heading to station',
+    );
+  }
+};
+
+// Mark completed (Rider) - for bookings with dropoff to station after arriving at station
+const markCompleted = async (
+  bookingId: string,
+  riderId: string,
+  // P1-DSP-5: set by the disposal trip that completes its own jobs.
+  viaTripId?: string,
+) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'heading_to_station') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot mark completed from status: ${booking.status}`,
+    );
+  }
+  await assertLegacyDisposalStepAllowed(booking, viaTripId);
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const completedBooking = await tx.booking.update({
+      where: { id: bookingId },
+      data: {
+        status: 'completed',
+        completedAt: new Date(),
+      },
+      include: {
+        station: {
+          select: {
+            id: true,
+            name: true,
+            address: true,
+          },
+        },
+      },
+    });
+
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.completed,
+      fromStatus: 'heading_to_station',
+      toStatus: 'completed',
+      actor: { type: 'rider', id: riderId },
+    });
+
+    await rewardPointServices.applyBookingCompletionPointRewards(
+      tx,
+      completedBooking,
+    );
+
+    return completedBooking;
+  });
+
+  await notificationService.createNotificationForUsers(
+    [updatedBooking.userId, riderId],
+    {
+      type: 'booking_completed',
+      title: 'Booking Completed',
+      message: `Booking ${bookingId} has been marked as completed.`,
+      data: {
+        bookingId: updatedBooking.id,
+        riderId,
+        userId: updatedBooking.userId,
+        status: updatedBooking.status,
+        completedAt: updatedBooking.completedAt,
+      },
+    },
+  );
+
+  emitToUser(updatedBooking.userId, 'booking:completed', {
+    bookingId: updatedBooking.id,
+    riderId,
+    userId: updatedBooking.userId,
+    status: updatedBooking.status,
+    completedAt: updatedBooking.completedAt,
+    message: 'Your booking has been completed.',
+  });
+
+  if (updatedBooking) {
+    return updatedBooking;
+  } else {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Failed to mark completed');
+  }
+};
+
+// Start collecting waste (Rider)
+const startCollection = async (bookingId: string, riderId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'arrived_pickup') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot start collection from status: ${booking.status}`,
+    );
+  }
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const changed = await tx.booking.update({
+    // Guarded by the status read above (stale read = 409, no overwrite).
+    where: { id: bookingId, status: booking.status },
+    data: {
+      status: 'in_progress',
+    },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+  });
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.statusChanged,
+      fromStatus: booking.status,
+      toStatus: 'in_progress',
+      actor: { type: 'rider', id: riderId },
+    });
+    return changed;
+  }).catch(staleToConflict);
+
+  return updatedBooking;
+};
+
+// Mark arrived at dropoff (Rider) - if dropoff location exists
+const markArrivedAtDropoff = async (bookingId: string, riderId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  if (booking.status !== 'in_progress') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot mark arrived at dropoff from status: ${booking.status}`,
+    );
+  }
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const changed = await tx.booking.update({
+    // Guarded by the status read above (stale read = 409, no overwrite).
+    where: { id: bookingId, status: booking.status },
+    data: {
+      status: 'arrived_dropoff',
+      arrivedAtDropoff: new Date(),
+    },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+  });
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.statusChanged,
+      fromStatus: booking.status,
+      toStatus: 'arrived_dropoff',
+      actor: { type: 'rider', id: riderId },
+    });
+    return changed;
+  }).catch(staleToConflict);
+
+  return updatedBooking;
+};
+
+// Request payment (Rider)
+const requestPayment = async (bookingId: string, riderId: string) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+  });
+
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+
+  if (booking.riderId !== riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not assigned to this booking',
+    );
+  }
+
+  // Can request payment from either arrived_dropoff or in_progress
+  if (
+    !['in_progress', 'arrived_dropoff', 'arrived_pickup'].includes(
+      booking.status,
+    )
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot request payment from status: ${booking.status}`,
+    );
+  }
+
+  const updatedBooking = await transactionWithRetry(async tx => {
+    const changed = await tx.booking.update({
+    // Guarded by the status read above (stale read = 409, no overwrite).
+    where: { id: bookingId, status: booking.status },
+    data: {
+      status: 'awaiting_payment',
+    },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phoneNumber: true,
+          profilePicture: true,
+        },
+      },
+    },
+  });
+    await recordJobEvent(tx, {
+      bookingId,
+      type: JOB_EVENT.statusChanged,
+      fromStatus: booking.status,
+      toStatus: 'awaiting_payment',
+      actor: { type: 'rider', id: riderId },
+    });
+    return changed;
+  }).catch(staleToConflict);
+
+  // TODO: Send notification to customer to make payment
+
+  return updatedBooking;
+};
+
+export const bookingServices = {
+  giveGarbage,
+  collectGarbage,
+  getRiderAcceptedBookingDetails,
+  getHistoryPage,
+  getAcceptedBookings,
+  createBooking,
+  deleteBooking,
+  getAvailableBookingsForRider,
+  getMyBookings,
+  getRiderBookings,
+  getBookingById,
+  acceptBooking,
+  updateBookingStatus,
+  declineBooking,
+  markArrivedAtPickup,
+  markPaymentCollectedAtPickup,
+  markHeadingToStation,
+  markCompleted,
+  startCollection,
+  markArrivedAtDropoff,
+  requestPayment,
+  retryRiderSearch,
+  stopRiderSearch,
+  processDueRiderSearches,
+  processRiderSearch,
+};

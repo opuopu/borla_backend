@@ -1,0 +1,1197 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider      = "prisma-client-js"
+  output        = "../src/generated/prisma"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+//contents
+model SafetyToolkitSection {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  title     String
+  items     String[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt, id])
+  @@map("safety_toolkit_sections")
+}
+
+model SanitationChecklist {
+  id          String                        @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  description String
+  icon        String
+  createdAt   DateTime                      @default(now())
+  updatedAt   DateTime                      @updatedAt
+  progress    SanitationChecklistProgress[]
+
+  @@index([createdAt, id])
+  @@map("sanitation_checklists")
+}
+
+model SanitationChecklistProgress {
+  id          String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId      String    @db.ObjectId
+  checklistId String    @db.ObjectId
+  isCompleted Boolean   @default(false)
+  completedAt DateTime?
+  photos      String[]  @default([])
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user      User                @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  checklist SanitationChecklist @relation(fields: [checklistId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([userId, checklistId])
+  @@map("sanitation_checklist_progress")
+}
+
+model Contents {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  aboutUs           String?
+  termsAndCondition String
+  privacyPolicy     String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("contents")
+}
+
+//user schema
+model User {
+  id                  String             @id @default(auto()) @map("_id") @db.ObjectId
+  name                String
+  email               String? // Unique supplied values enforced by partial MongoDB index
+  password            String?
+  status              status             @default(active)
+  onlineStatus        onlineStatus       @default(offline)
+  role                Role               @default(user)
+  accountType         AccountType?
+  profilePicture      String?
+  profilePictureS3    String?
+  phoneNumber         String? // Unique supplied values enforced by partial MongoDB index
+  payoutChannel       String? // P1-MON-5: MoMo network for scheduled payouts (mtn-gh, vodafone-gh, tigo-gh)
+  dateOfBirth         DateTime?
+  ghanaCardId         String[]           @default([])
+  ghanaCardIdS3       String[]           @default([])
+  tricycleLicense     String[]           @default([])
+  sanitationPermit    String[]           @default([])
+  wasteCapacity       Float? // Maximum waste weight in kg; legacy riders must set this before accepting
+  customerId          String?
+  referredById        String?            @db.ObjectId
+  rewardPoints        Int                @default(0)
+  riderVerified       Boolean            @default(false) // Admin approval for riders
+  zoneId              String?            @db.ObjectId // Assigned zone for riders
+  // P1-DSP-1: the rider's own choice (null = legacy, treated as available
+  // while online). Connectivity stays in onlineStatus (presence).
+  riderAvailability   RiderAvailability?
+  // Touched on every rider state change and inside the accept transaction,
+  // so two accepts by one rider conflict and are serialised.
+  riderStateChangedAt DateTime?
+  vehicleType         String? // P1-DSP-5: tricycle, motorbike, pickup, van (capacity limits per type)
+  expireAt            DateTime?          @default(now())
+  isDeleted           Boolean            @default(false)
+
+  location     Json? // 👈 GeoJSON Point
+  locationName String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  verification                Verification?
+  deviceHistory               DeviceHistory[]
+  documents                   Documents[]
+  Participants                Participants[]
+  savedPlaces                 SavedPlace[]
+  notifications               Notification[]
+  bookingsAsUser              Booking[]                     @relation("UserBookings")
+  bookingsAsRider             Booking[]                     @relation("RiderBookings")
+  wallet                      Wallet?
+  zone                        Zone?                         @relation(fields: [zoneId], references: [id])
+  transactions                Transaction[]
+  referredBy                  User?                         @relation("UserReferrals", fields: [referredById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  referrals                   User[]                        @relation("UserReferrals")
+  referralProfile             ReferralProfile?
+  rewardPointLedger           RewardPointLedger[]
+  rewardClaims                RewardClaim[]                 @relation("RewardClaimUser")
+  reviewedRewardClaims        RewardClaim[]                 @relation("RewardClaimReviewer")
+  emergencySupportReports     EmergencySupport[]            @relation("EmergencyReporter")
+  emergencySupportResolutions EmergencySupport[]            @relation("EmergencyResolver")
+  feedbackGiven               Feedback[]                    @relation("FeedbackGiver")
+  sanitationChecklistProgress SanitationChecklistProgress[]
+  feedbackReceived            Feedback[]                    @relation("FeedbackReceiver")
+}
+
+model Feedback {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  giverId    String   @db.ObjectId
+  receiverId String   @db.ObjectId
+  rating     Int
+  text       String
+  photo      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  giver    User @relation("FeedbackGiver", fields: [giverId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  receiver User @relation("FeedbackReceiver", fields: [receiverId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([receiverId, createdAt, id])
+  @@map("feedbacks")
+}
+
+model ReferralProfile {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  code      String   @unique
+  userId    String   @unique @db.ObjectId
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("referral_profiles")
+}
+
+model RewardPointLedger {
+  id        String            @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String            @db.ObjectId
+  action    RewardPointAction
+  points    Int
+  eventKey  String            @unique
+  bookingId String?           @db.ObjectId
+  metadata  Json?
+  createdAt DateTime          @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([bookingId])
+  @@map("reward_point_ledger")
+}
+
+model RewardCatalogueItem {
+  id              String        @id @default(auto()) @map("_id") @db.ObjectId
+  name            String
+  description     String?
+  esgDimension    String?
+  eligibleRoles   String[]      @default([])
+  pointsCost      Int
+  stockQuantity   Int           @default(0)
+  claimedQuantity Int           @default(0)
+  isActive        Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  claims          RewardClaim[]
+
+  @@index([isActive, createdAt])
+  @@map("reward_catalogue_items")
+}
+
+model RewardClaim {
+  id           String            @id @default(auto()) @map("_id") @db.ObjectId
+  userId       String            @db.ObjectId
+  itemId       String            @db.ObjectId
+  pointsCost   Int
+  status       RewardClaimStatus @default(pending)
+  reviewedById String?           @db.ObjectId
+  reviewNote   String?
+  requestedAt  DateTime          @default(now())
+  reviewedAt   DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  user       User                @relation("RewardClaimUser", fields: [userId], references: [id], onDelete: Cascade)
+  item       RewardCatalogueItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+  reviewedBy User?               @relation("RewardClaimReviewer", fields: [reviewedById], references: [id], onDelete: NoAction)
+
+  @@index([userId, status, requestedAt])
+  @@index([itemId, status, requestedAt])
+  @@index([status, requestedAt])
+  @@map("reward_claims")
+}
+
+model EmergencySupport {
+  id                 String                 @id @default(auto()) @map("_id") @db.ObjectId
+  userId             String                 @db.ObjectId
+  location           Json
+  locationAddress    String?
+  images             String[]               @default([])
+  contactName        String
+  contactPhoneNumber String
+  contactEmail       String?
+  description        String
+  status             EmergencySupportStatus @default(pending)
+  resolvedAt         DateTime?
+  resolvedById       String?                @db.ObjectId
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  user       User  @relation("EmergencyReporter", fields: [userId], references: [id])
+  resolvedBy User? @relation("EmergencyResolver", fields: [resolvedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([userId])
+  @@index([status, createdAt])
+  @@map("emergency_support")
+}
+
+enum EmergencySupportStatus {
+  pending
+  resolved
+}
+
+model Notification {
+  id      String  @id @default(auto()) @map("_id") @db.ObjectId
+  userId  String  @db.ObjectId
+  type    String
+  title   String
+  message String
+  data    Json?
+  isRead  Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("notifications")
+}
+
+model DeviceHistory {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  ip        String?
+  browser   String?
+  os        String?
+  device    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+model Verification {
+  userId    String    @map("_id") @db.ObjectId
+  otp       Int
+  expiredAt DateTime?
+  status    Boolean   @default(false)
+  // Wrong-code counter for the current OTP (P0-SEC-4). Optional so existing
+  // documents need no migration; reset to 0 whenever a new OTP is issued.
+  attempts  Int?
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@id([userId])
+}
+
+model Documents {
+  id       String         @id @default(auto()) @map("_id") @db.ObjectId
+  userId   String         @db.ObjectId
+  document String
+  status   documentStatus @default(pending)
+  type     documentType   @default(idCard)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+model Zone {
+  id        String  @id @default(auto()) @map("_id") @db.ObjectId
+  name      String
+  boundary  Json // GeoJSON Polygon for zone boundary
+  isDeleted Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  stations Station[]
+  riders   User[]
+  zipCodes ZipCode[]
+
+  @@map("zones")
+}
+
+model Station {
+  id              String  @id @default(auto()) @map("_id") @db.ObjectId
+  zoneId          String  @db.ObjectId
+  name            String
+  address         String
+  location        Json // GeoJSON Point for station location
+  geofenceRadiusM Int? // P1-DSP-5: per-site radius; default setting disposal.geofenceRadiusMeters
+  isDeleted       Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  zone     Zone      @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+
+  @@map("stations")
+}
+
+model ZipCode {
+  id        String  @id @default(auto()) @map("_id") @db.ObjectId
+  zoneId    String  @db.ObjectId
+  zipCode   String
+  areaName  String
+  isDeleted Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  zone Zone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@unique([zoneId, zipCode])
+  @@map("zip_codes")
+}
+
+model SavedPlace {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String    @db.ObjectId
+  placeType  placeType @default(home)
+  placeTitle String
+  placeName  String
+  address    String
+  location   Json // GeoJSON Point
+  isDeleted  Boolean   @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("saved_places")
+}
+
+/**
+ * ========================
+ * Chatting models
+ * ========================
+ */
+model Chat {
+  id     String     @id @default(auto()) @map("_id") @db.ObjectId
+  status chatStatus @default(active)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  participants Participants[]
+}
+
+model Participants {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  chatId    String   @db.ObjectId
+  userId    String   @db.ObjectId
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  chat Chat @relation(fields: [chatId], references: [id])
+  user User @relation(fields: [userId], references: [id])
+}
+
+model Messages {
+  id         String  @id @default(auto()) @map("_id") @db.ObjectId
+  senderId   String  @db.ObjectId
+  receiverId String  @db.ObjectId
+  chatId     String  @db.ObjectId
+  text       String?
+  seen       Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  images Images[]
+}
+
+model Images {
+  id          String @id @default(auto()) @map("_id") @db.ObjectId
+  image       String
+  referenceId String @db.ObjectId
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages Messages? @relation(fields: [referenceId], references: [id])
+}
+
+model Wallet {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @unique @db.ObjectId
+  balance   Float    @default(0.0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("wallets")
+}
+
+model Transaction {
+  id       String  @id @default(auto()) @map("_id") @db.ObjectId
+  userId   String  @db.ObjectId
+  user     User    @relation(fields: [userId], references: [id])
+  riderId  String? @db.ObjectId // Optional, only for ride payments
+  walletId String? @db.ObjectId // Track which wallet this transaction affected
+
+  bookingId           String?         @db.ObjectId // Optional, only for ride payments
+  booking             Booking?        @relation(fields: [bookingId], references: [id])
+  amount              Float
+  commission          Float? // Optional, for ride payments
+  comissionPercentage Float? // Optional, for ride payments
+  riderEarnings       Float? // Optional, for ride payments
+  // P1-MON-1: integer pesewas (the Float fields above are legacy mirrors).
+  amountPesewas       Int?
+  commissionPesewas   Int?
+  riderSharePesewas   Int?
+  currency            String?         @default("GHS")
+  lastCheckedAt       DateTime? // P0-MONEY-5: last Hubtel status check (reconcile rotates by it)
+  type                TransactionType
+  status              String          @default("pending") // pending, success, failed
+  clientReference     String          @unique
+  hubtelId            String?
+  salesInvoiceId      String?
+  checkoutId          String?
+  description         String?
+  reference           String          @unique // Paystack Reference
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@map("transactions")
+}
+
+model CommissionRate {
+  id        String   @id @default("global") @map("_id")
+  rate      Float
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("commission_rates")
+}
+
+// P1-FND-2: append-only job event log. One row per booking state change,
+// written in the same transaction as the change. Never updated or deleted
+// (also kept when a booking is hard-deleted). Types: src/app/modules/jobEvents/jobEvent.constants.ts.
+model JobEvent {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId     String   @db.ObjectId
+  jobNumber     String?
+  seq           Int
+  type          String
+  fromStatus    String?
+  toStatus      String?
+  actorType     String // customer, rider, staff, system
+  actorId       String?  @db.ObjectId
+  source        String // api, cron, webhook, system, backfill
+  correlationId String
+  reason        String?
+  data          Json?
+  createdAt     DateTime @default(now())
+
+  @@unique([bookingId, seq])
+  @@index([jobNumber])
+  @@index([type, createdAt])
+  @@map("job_events")
+}
+
+// P1-PRC-1: quotes per job, append-only (status moves by conditional update,
+// never deleted). One `accepted` quote is in force (Booking.quoteId); a rider's
+// revised quote is `proposed` until the customer accepts or rejects it.
+model JobQuote {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId         String    @db.ObjectId
+  kind              String // initial, revised
+  bagCount          Int
+  unitPricePesewas  Int
+  totalPesewas      Int
+  currency          String    @default("GHS")
+  priceVersion      Int? // version of the pricing.standardBagPrice setting; null = default
+  // P1-MON-3 (CD-51): commission and tax rates fixed when this quote is accepted.
+  commissionBps     Int?
+  commissionVersion Int?
+  taxBps            Int?
+  status            String // accepted, proposed, rejected, superseded, withdrawn, expired
+  proposedById      String    @db.ObjectId
+  proposedByRole    String
+  decidedById       String?   @db.ObjectId
+  decidedAt         DateTime?
+  reason            String?
+  photos            String[]  @default([])
+  createdAt         DateTime  @default(now())
+
+  @@index([bookingId, status])
+  @@map("job_quotes")
+}
+
+// P1-FND-2: per-day counter behind Booking.jobNumber (_id = "YYMMDD").
+model JobCounter {
+  id  String @id @map("_id")
+  seq Int
+
+  @@map("job_counters")
+}
+
+// P1-FND-1: system settings, append-only and versioned. Every change is a new
+// row (never updated or deleted), so the history is the audit trail.
+// zoneKey is "global" or a zone id (zone override). The registry of keys,
+// defaults and value rules is in src/app/modules/settings/settings.constants.ts.
+model SystemSetting {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  key           String
+  zoneKey       String   @default("global")
+  version       Int
+  value         Json
+  previousValue Json?
+  effectiveFrom DateTime
+  reason        String
+  changedById   String   @db.ObjectId
+  changedByRole String
+  createdAt     DateTime @default(now())
+
+  @@unique([key, zoneKey, version])
+  @@index([key, zoneKey, effectiveFrom])
+  @@map("system_settings")
+}
+
+enum TransactionType {
+  TOPUP
+  WITHDRAWAL
+  COMMISSION
+  RIDE_PAYMENT
+  BONUS
+}
+
+enum documentType {
+  tricycleLicense
+  sanitationPermit
+  idCard
+  passport
+  nid
+}
+
+enum documentStatus {
+  pending
+  verified
+  rejected
+}
+
+enum status {
+  active
+  blocked
+}
+
+enum onlineStatus {
+  online
+  offline
+}
+
+// P1-DSP-1: rider-chosen availability (jobs-and-dispatch, rider state).
+enum RiderAvailability {
+  available
+  paused
+  offline
+}
+
+enum Role {
+  admin
+  sub_admin
+  super_admin
+  user
+  institute
+  rider
+}
+
+enum RewardPointAction {
+  first_successful_pickup
+  ten_successful_pickups
+  qualified_customer_referral
+  qualified_rider_referral
+  high_service_quality
+  verified_cleanup_campaign
+  verified_segregation_recycling
+}
+
+enum RewardClaimStatus {
+  pending
+  approved
+  rejected
+}
+
+enum AccountType {
+  support_team
+  sales_lead
+}
+
+enum chatStatus {
+  active
+  blocked
+}
+
+enum placeType {
+  home
+  office
+  shop
+  hotel
+}
+
+type BookingNeighbour {
+  name   String
+  amount Float
+}
+
+// Booking model for waste collection requests
+model Booking {
+  id                   String        @id @default(auto()) @map("_id") @db.ObjectId
+  // P1-FND-2: human-readable Job ID (BB-YYMMDD-NNNN, UTC = Ghana time). Kept on
+  // reassignment; a re-request gets a new one. Optional only until existing
+  // bookings are backfilled (scripts/backfill-job-numbers.cjs).
+  jobNumber            String?       @unique
+  // Last job_event sequence number for this booking (incremented in the same
+  // transaction as each event).
+  eventSeq             Int?
+  // P1-PRC-1: standard bags priced and the accepted quote (JobQuote). price
+  // below mirrors that quote's total in GHS until money moves to pesewas
+  // (P1-MON-1). revisedQuoteExpected: legacy weight above bags x 13 kg.
+  bagCount             Int?
+  quoteId              String?       @db.ObjectId
+  revisedQuoteExpected Boolean?
+  // Revised quote waiting for the customer (lock checked by collection and
+  // payment); it lapses at pendingQuoteUntil and the original quote stays.
+  pendingQuoteId       String?       @db.ObjectId
+  pendingQuoteUntil    DateTime?
+  userId               String        @db.ObjectId
+  riderId              String?       @db.ObjectId
+  status               bookingStatus @default(pending)
+  cancellationReason   String?
+
+  // Waste details
+  wasteCategory wasteCategory
+  wasteImages   String[]      @default([])
+  binSize       String // e.g., "Large (240 L)"
+  binQuantity   Int           @default(1)
+  wasteSize     Float // in kg
+
+  // Location details
+  pickupLocation  Json // GeoJSON Point
+  pickupAddress   String
+  dropoffLocation Json? // GeoJSON Point (optional for now)
+  dropoffAddress  String?
+
+  // Ride details
+  vehicleType       String? // e.g., "Tri Cycle"
+  estimatedDistance Float? // in km
+  estimatedTime     String? // e.g., "30-45 m"
+
+  // Payment details
+  paymentMethod      paymentMethod
+  price              Float? // legacy GHS mirror of pricePesewas; do not compute with it
+  // P1-MON-1: final approved price in pesewas (mirrors the quote in force).
+  pricePesewas       Int?
+  currency           String?            @default("GHS")
+  // P1-MON-3: customer still owes this job (MoMo failed after pickup, CD-52).
+  paymentReceivable  Boolean?
+  neighbours         BookingNeighbour[]
+  isPaid             Boolean            @default(false)
+  paidAt             DateTime?
+  isPaidByCustomer   Boolean            @default(false) // Track if customer has paid (for cash payments)
+  isPaidByCustomerAt DateTime? // When customer paid (for cash payments)
+  isRefunded         Boolean            @default(false)
+  refundedAt         DateTime?
+
+  // Ride tracking
+  arrivedAtPickup    DateTime?
+  garbageReadyAt     DateTime?
+  garbageCollectedAt DateTime?
+  arrivedAtDropoff   DateTime?
+
+  // Scheduling
+  isScheduled   Boolean   @default(false)
+  scheduledFor  DateTime? // The date and time when the ride should start
+  scheduledDate String? // For display purposes: "today", "tomorrow", or specific date
+
+  // Rider search lifecycle. Each search cycle lasts two hours and each matching
+  // rider is notified at most once during that cycle.
+  riderSearchStatus              String    @default("active") // active, stopped, expired, accepted, cancelled
+  riderSearchCycle               Int       @default(1)
+  riderSearchStartedAt           DateTime?
+  riderSearchExpiresAt           DateTime?
+  nextRiderSearchAt              DateTime?
+  lastRiderSearchAt              DateTime?
+  notifiedRiderIds               String[]  @default([]) @db.ObjectId
+  creatorSearchExpiredNotifiedAt DateTime?
+  lastNoMatchNoticeAt            DateTime? // P1-DSP-2: last 'still searching' message to the customer
+  // P1-DSP-3: late rider, EXPIRED_UNASSIGNED (riderSearchStatus 'expired'), re-request
+  // link, and the pause after repeated rider drops (riderSearchStatus 'paused_review').
+  riderEtaAt                     DateTime? // ETA at accept; timers fire at +warn / +reassign
+  lateWarnedAt                   DateTime?
+  etaNotifiedAt                  DateTime?
+  reassignmentReviewedAt         DateTime? // drops before this no longer count toward the pause
+  proposedEtaAt                  DateTime? // rider's new ETA waiting for the customer
+  expiredUnassignedAt            DateTime?
+  previousJobId                  String?   @db.ObjectId
+  previousJobNumber              String?
+  rerequestedAsId                String?   @db.ObjectId
+  rerequestedAsNumber            String?
+  reassignmentPausedAt           DateTime?
+  reassignmentPauseReason        String?
+  riderSearchLockUntil           DateTime?
+
+  // Timestamps
+  requestedAt        DateTime  @default(now())
+  acceptedAt         DateTime?
+  completedAt        DateTime?
+  cancelledAt        DateTime?
+  paymentCollectedAt DateTime?
+  headingToStationAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user           User          @relation("UserBookings", fields: [userId], references: [id])
+  rider          User?         @relation("RiderBookings", fields: [riderId], references: [id])
+  rating         Rating?
+  station        Station?      @relation(fields: [stationId], references: [id])
+  stationId      String?       @db.ObjectId
+  disposalTripId String?       @db.ObjectId // P1-DSP-5
+  transactions   Transaction[]
+
+  @@index([riderSearchStatus, nextRiderSearchAt])
+  @@index([riderId, status, acceptedAt, id])
+  @@index([status, riderEtaAt])
+  @@map("bookings")
+}
+
+// Rating model for booking feedback
+model Rating {
+  id        String  @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId String  @unique @db.ObjectId
+  rating    Int // 1-5 stars
+  feedback  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("ratings")
+}
+
+enum bookingStatus {
+  garbage_ready // Customer confirmed garbage is ready to hand over
+  garbage_collected // Assigned rider confirmed collection; customer may pay
+  pending // Waiting for rider to accept
+  accepted // Rider accepted
+  arrived_pickup // Rider arrived at pickup location
+  payment_collected // Rider collected payment at pickup
+  heading_to_station // Rider is heading to station location
+  in_progress // Rider is collecting/transporting
+  arrived_dropoff // Rider arrived at dropoff location
+  awaiting_payment // Waiting for customer to pay
+  completed // Job completed and paid
+  cancelled // Cancelled by user or rider
+}
+
+enum wasteCategory {
+  organic
+  metal
+  plastic
+  general
+  paper
+}
+
+enum paymentMethod {
+  hubtel
+  cash
+}
+
+// P1-DSP-2: one offer of a job to one rider (sequential, 30 s by default,
+// zone-configurable). Status moves only by conditional update:
+// pending -> accepted | declined | expired | cancelled; accepted -> released
+// (rider cancelled or Operations released the rider; the job is re-matched
+// with the same Job ID). `eligibility` stores the check result for the wave
+// (considered riders and why others were excluded).
+model JobOffer {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId      String    @db.ObjectId
+  jobNumber      String?
+  riderId        String    @db.ObjectId
+  zoneId         String?   @db.ObjectId
+  searchCycle    Int
+  wave           Int
+  rank           Int
+  status         String
+  distanceKm     Float?
+  loadBags       Int?
+  timeoutSeconds Int
+  offeredAt      DateTime  @default(now())
+  expiresAt      DateTime
+  respondedAt    DateTime?
+  reason         String?
+  eligibility    Json?
+  createdAt      DateTime  @default(now())
+
+  @@index([bookingId, status])
+  @@index([riderId, status])
+  @@index([status, expiresAt])
+  @@map("job_offers")
+}
+
+// P1-FND-3: staff access. One row per staff user: permission profiles
+// (codes in src/app/modules/access/access.constants.ts), zone scope and the
+// Founder-deputy flag (CD-60). Users without a row fall back to the legacy
+// role mapping (roles-and-permissions.md section 2).
+model StaffAccess {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId          String   @unique @db.ObjectId
+  profiles        String[] @default([])
+  zoneIds         String[] @default([]) @db.ObjectId
+  allZones        Boolean  @default(false)
+  isFounderDeputy Boolean  @default(false)
+  updatedById     String   @db.ObjectId
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@map("staff_access")
+}
+
+// P1-FND-3: append-only audit log. Written by audit.record(); there is no
+// update or delete path. before/after hold small summaries, never secrets.
+model AuditLog {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  actorId       String?  @db.ObjectId
+  actorRole     String?
+  actorProfiles String[] @default([])
+  action        String
+  entityType    String
+  entityId      String?
+  before        Json?
+  after         Json?
+  reason        String?
+  ip            String?
+  correlationId String?
+  createdAt     DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// P1-FND-3: maker-checker request. Status moves only by conditional update:
+// PENDING -> APPROVED | REJECTED | CANCELLED; APPROVED -> EXECUTED (once,
+// guarded by executionClaimedAt). amountPesewas is integer minor units.
+model ApprovalRequest {
+  id                 String    @id @default(auto()) @map("_id") @db.ObjectId
+  type               String
+  payload            Json
+  amountPesewas      Int?
+  currency           String    @default("GHS")
+  entityType         String?
+  entityId           String?
+  makerId            String    @db.ObjectId
+  makerRole          String
+  makerReason        String
+  idempotencyKey     String
+  status             String    @default("PENDING")
+  checkerId          String?   @db.ObjectId
+  checkerRole        String?
+  decisionReason     String?
+  decidedAt          DateTime?
+  founderRequired    Boolean   @default(false)
+  executionClaimedAt DateTime?
+  executedAt         DateTime?
+  executionResult    Json?
+  executionError     String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@unique([makerId, idempotencyKey])
+  @@index([status, type, createdAt])
+  @@index([entityType, entityId])
+  @@map("approval_requests")
+}
+
+// P1-SUP-1: support case on top of a conversation (Chat). Lifecycle:
+// new > triaged > assigned > investigating > awaiting > resolved > closed.
+model SupportCase {
+  id              String    @id @default(auto()) @map("_id") @db.ObjectId
+  caseNumber      String    @unique
+  chatId          String    @db.ObjectId
+  requesterId     String    @db.ObjectId
+  requesterRole   String
+  zoneId          String?   @db.ObjectId
+  bookingId       String?   @db.ObjectId
+  jobNumber       String?
+  channel         String    @default("in_app")
+  category        String
+  priority        String    @default("normal")
+  status          String    @default("new")
+  subject         String
+  assigneeId      String?   @db.ObjectId
+  firstResponseAt DateTime?
+  resolvedAt      DateTime?
+  closedAt        DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([status, priority, createdAt])
+  @@index([chatId, status])
+  @@index([requesterId, createdAt])
+  @@index([assigneeId, status])
+  @@map("support_cases")
+}
+
+// P1-SUP-1: append-only case timeline (notes, status, assignment, priority).
+model SupportCaseEvent {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  caseId    String   @db.ObjectId
+  kind      String // created, note, status, assigned, priority
+  actorId   String?  @db.ObjectId
+  actorRole String?
+  text      String?
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([caseId, createdAt])
+  @@map("support_case_events")
+}
+
+// ---------------------------------------------------------------------------
+// P1-MON-2: double-entry ledger in integer pesewas (payments-and-wallet.md,
+// Wallet and Ledger section 2). Journals and entries are append-only: never
+// updated or deleted; a correction is a reversal journal (+ replacement).
+// Account and journal ids are deterministic strings so a duplicate posting
+// hits the always-unique _id (idempotent without waiting for a db push).
+
+// One balance per owner, account code and currency. id =
+// "<ownerType>:<ownerId>:<code>:<currency>" (platform accounts use ownerId
+// "borla"). balancePesewas is a cache that must equal the sum of the entries
+// (nightly drift check); it is signed on the account's normal side.
+model LedgerAccount {
+  id             String   @id @map("_id")
+  ownerType      String // rider, customer, platform
+  ownerId        String
+  code           String // see src/app/modules/ledger/ledger.constants.ts
+  currency       String   @default("GHS")
+  normalSide     String // DEBIT or CREDIT
+  balancePesewas Int      @default(0)
+  entryCount     Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([ownerType, ownerId])
+  @@index([code])
+  @@map("ledger_accounts")
+}
+
+// A balanced posting (sum of debits = sum of credits). id = idempotency key,
+// for example "job:<bookingId>:allocate".
+model LedgerJournal {
+  id            String   @id @map("_id")
+  kind          String // see LEDGER_KIND
+  reasonCode    String?
+  memo          String?
+  currency      String   @default("GHS")
+  totalPesewas  Int
+  bookingId     String?  @db.ObjectId
+  transactionId String?  @db.ObjectId
+  riderId       String?  @db.ObjectId
+  customerId    String?  @db.ObjectId
+  actorType     String // system, staff, rider, customer, webhook
+  actorId       String?
+  correlationId String?
+  reversesId    String? // journal this one reverses; its reversal has id "<id>:rev"
+  data          Json?
+  createdAt     DateTime @default(now())
+
+  @@index([bookingId])
+  @@index([riderId, createdAt])
+  @@index([kind, createdAt])
+  @@map("ledger_journals")
+}
+
+model LedgerEntry {
+  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
+  journalId           String
+  accountId           String
+  direction           String // DEBIT or CREDIT
+  amountPesewas       Int
+  balanceAfterPesewas Int
+  currency            String   @default("GHS")
+  bookingId           String?  @db.ObjectId
+  createdAt           DateTime @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([journalId])
+  @@map("ledger_entries")
+}
+
+// P1-MON-3: one allocation per job (id = bookingId): price, tax, commission
+// and rider share at the rate fixed on the quote. Status moves only by
+// conditional update. For cash jobs commissionOutstandingPesewas falls as the
+// commission is recovered (oldest first, itemised, CD-54).
+model PaymentAllocation {
+  id                           String   @id @map("_id")
+  bookingId                    String   @db.ObjectId
+  jobNumber                    String?
+  riderId                      String?  @db.ObjectId
+  customerId                   String   @db.ObjectId
+  method                       String // cash, momo, receivable
+  grossPesewas                 Int
+  taxPesewas                   Int
+  netPesewas                   Int
+  commissionPesewas            Int
+  riderSharePesewas            Int
+  commissionBps                Int
+  commissionVersion            Int?
+  taxBps                       Int
+  currency                     String   @default("GHS")
+  transactionId                String?  @db.ObjectId
+  status                       String // allocated, reversed
+  commissionOutstandingPesewas Int      @default(0)
+  receivableOutstandingPesewas Int      @default(0)
+  disputed                     Boolean  @default(false)
+  heldPesewas                  Int      @default(0)
+  allocatedAt                  DateTime @default(now())
+  updatedAt                    DateTime @updatedAt
+
+  @@index([riderId, allocatedAt])
+  @@index([customerId, receivableOutstandingPesewas])
+  @@map("payment_allocations")
+}
+
+// P1-MON-4: commission held from the rider's operating wallet while a cash
+// job is open (CD-34). Released on legitimate cancellation, used at settlement.
+model CommissionReservation {
+  id              String    @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId       String    @db.ObjectId
+  riderId         String    @db.ObjectId
+  requiredPesewas Int // commission on the quote at accept
+  reservedPesewas Int // what the available balance could cover
+  status          String // active, released, settled
+  releasedReason  String?
+  createdAt       DateTime  @default(now())
+  closedAt        DateTime?
+
+  @@index([riderId, status])
+  @@index([bookingId, status])
+  @@map("commission_reservations")
+}
+
+// P1-MON-6: refunds. Automatic full refund when a paid job ends unassigned
+// (CD-40); all other refunds go to the Finance queue (maker-checker, Founder
+// above the threshold, CD-60). Status moves only by conditional update.
+model Refund {
+  id                String    @id @map("_id") // "refund:<bookingId>:<kind>:<n>"
+  bookingId         String    @db.ObjectId
+  jobNumber         String?
+  customerId        String    @db.ObjectId
+  transactionId     String?   @db.ObjectId // original payment
+  kind              String // auto_unassigned, duplicate_payment, manual
+  amountPesewas     Int
+  currency          String    @default("GHS")
+  // pending_approval, approved, pending_provider, processing, succeeded, failed, rejected
+  status            String
+  reason            String
+  approvalRequestId String?   @db.ObjectId
+  requestedById     String?
+  decidedById       String?
+  providerReference String?
+  failureReason     String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  completedAt       DateTime?
+
+  @@index([status, createdAt])
+  @@index([bookingId])
+  @@map("refunds")
+}
+
+// P1-DSP-5: disposal trip (disposal-proof.md section 3). One rider carries
+// several collected, paid jobs to one approved site. Status: transfer_bound,
+// at_site, verified, flagged, rejected. flagSeverity minor (soft: the rider may
+// resume, reviewed within 15 min) or serious (hard: blocked until review).
+model DisposalTrip {
+  id                    String    @id @default(auto()) @map("_id") @db.ObjectId
+  riderId               String    @db.ObjectId
+  stationId             String    @db.ObjectId
+  zoneId                String?   @db.ObjectId
+  status                String
+  bookingIds            String[]  @default([]) @db.ObjectId
+  jobNumbers            String[]  @default([])
+  bagCount              Int
+  startedAt             DateTime  @default(now())
+  startLocation         Json?
+  arrivedAt             DateTime?
+  arrivalLocation       Json?
+  arrivalDistanceM      Float?
+  geofenceRadiusM       Int
+  photoUrl              String?
+  photoAt               DateTime?
+  receiptUrl            String?
+  receiptAt             DateTime?
+  validation            Json?
+  flagSeverity          String?
+  flagReason            String?
+  flaggedById           String?   @db.ObjectId
+  flaggedAt             DateTime?
+  disputedAmountPesewas Int?
+  reviewDueAt           DateTime?
+  verifiedAt            DateTime?
+  verifiedBy            String? // system or the staff user id
+  resumedAt             DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([riderId, status])
+  @@index([status, createdAt])
+  @@index([stationId, createdAt])
+  @@map("disposal_trips")
+}
+
+// P1-DSP-4 (CD-41, CD-56): cancellation fee after the rider arrived. Off
+// until the Terms disclose it. A separate charge, 100% to the rider, never
+// added to a later booking. id = "cfee:<bookingId>" (one per job).
+model CancellationCharge {
+  id             String    @id @map("_id")
+  bookingId      String    @db.ObjectId
+  jobNumber      String?
+  customerId     String    @db.ObjectId
+  riderId        String    @db.ObjectId
+  amountPesewas  Int
+  currency       String    @default("GHS")
+  status         String // due, paid_cash, waived
+  acknowledgedAt DateTime
+  settledAt      DateTime?
+  settledById    String?
+  waiveReason    String?
+  createdAt      DateTime  @default(now())
+
+  @@index([status, createdAt])
+  @@index([customerId])
+  @@map("cancellation_charges")
+}
+
+// P1-MON-5: one row per scheduled job run (id = "<kind>:<day>", unique _id so
+// a daily job runs once across pods); result summary for Finance.
+model ScheduledRun {
+  id         String    @id @map("_id")
+  kind       String
+  startedAt  DateTime
+  finishedAt DateTime?
+  result     Json?
+
+  @@index([kind, startedAt])
+  @@map("scheduled_runs")
+}

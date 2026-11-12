@@ -1,0 +1,722 @@
+import httpStatus from 'http-status';
+import prisma from '../../shared/prisma';
+import AppError from '../../error/AppError';
+import { Prisma } from '../../../generated/prisma';
+import { getSetting } from '../settings/settings.service';
+import { calculateDistance } from '../riders/rider.utils';
+import { uploadToS3 } from '../../utils/s3';
+import { emitToRooms, emitToUser, REALTIME_MONITOR_ADMINS_ROOM } from '../../utils/socket';
+import { notificationService } from '../notifications/notification.service';
+import { JOB_EVENT, JobEventActorType } from '../jobEvents/jobEvent.constants';
+import {
+  recordJobEvent,
+  transactionWithRetry,
+} from '../jobEvents/jobEvent.service';
+import { bookingServices } from '../bookings/booking.service';
+import {
+  onDisposalCleared,
+  onDisposalFlagged,
+  runHook,
+} from '../dispatch/dispatch.hooks';
+import {
+  CHECK,
+  EVIDENCE_MAX_BYTES,
+  TFlagSeverity,
+  TRIP_STATUS,
+} from './disposal.constants';
+
+// P1-DSP-5: disposal trip (disposal-proof.md). One rider takes several
+// collected and paid jobs to one approved site. Steps: start (state
+// transfer_bound, offers stop) -> arrive (server-side geofence check, server
+// time) -> evidence (photo, optional receipt; the system validates) ->
+// verified, or flagged for review -> rider selects "Resume pickup" (complete),
+// which completes the jobs. Pickup, payment, disposal verification and payout
+// eligibility are separate job events (CD-62). A flag holds only the disputed
+// amount: that hold is the ledger's job, reached through dispatch.hooks.
+
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+type TPoint = { coordinates?: unknown };
+
+const coordsOf = (point: unknown): [number, number] | null => {
+  const c = (point as TPoint | null)?.coordinates;
+  if (!Array.isArray(c) || c.length !== 2) return null;
+  const [lng, lat] = c.map(Number);
+  return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : null;
+};
+
+/** Metres between a GPS fix and a GeoJSON point. */
+const metresBetween = (lat: number, lng: number, point: [number, number]) =>
+  calculateDistance(lat, lng, point[1], point[0]) * 1000;
+
+const OPEN_TRIP_STATUSES = [
+  TRIP_STATUS.transferBound,
+  TRIP_STATUS.atSite,
+  TRIP_STATUS.flagged,
+];
+
+const actorOf = (type: JobEventActorType, id?: string) => ({ type, id });
+
+const emitTrip = (
+  riderId: string,
+  trip: { id: string; status: string; flagSeverity?: string | null },
+  message: string,
+) => {
+  emitToUser(riderId, 'disposal:trip:updated', {
+    tripId: trip.id,
+    status: trip.status,
+    flagSeverity: trip.flagSeverity ?? null,
+    message,
+  });
+};
+
+// ---- rider ---------------------------------------------------------------
+
+export const startTrip = async (
+  riderId: string,
+  input: {
+    bookingIds: string[];
+    stationId: string;
+    latitude?: number;
+    longitude?: number;
+  },
+) => {
+  const bookingIds = [...new Set(input.bookingIds)];
+  const rider = await prisma.user.findFirst({
+    where: { id: riderId, role: 'rider', isDeleted: false },
+    select: { id: true },
+  });
+  if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+
+  const open = await prisma.disposalTrip.findFirst({
+    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, resumedAt: null },
+    select: { id: true },
+  });
+  if (open) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'You already have an open disposal trip; finish it first',
+    );
+  }
+
+  const station = await prisma.station.findFirst({
+    where: { id: input.stationId, isDeleted: false },
+  });
+  if (!station || !coordsOf(station.location)) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
+  }
+
+  const bookings = await prisma.booking.findMany({
+    where: { id: { in: bookingIds } },
+    select: {
+      id: true,
+      userId: true,
+      riderId: true,
+      status: true,
+      jobNumber: true,
+      bagCount: true,
+      binQuantity: true,
+      disposalTripId: true,
+    },
+  });
+  if (bookings.length !== bookingIds.length) {
+    throw new AppError(httpStatus.NOT_FOUND, 'A job was not found');
+  }
+  for (const b of bookings) {
+    if (b.riderId !== riderId) {
+      throw new AppError(httpStatus.FORBIDDEN, 'You are not assigned to every job');
+    }
+    if (b.status !== 'payment_collected') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `Job ${b.jobNumber ?? b.id} is not collected and paid (status ${b.status})`,
+      );
+    }
+    if (b.disposalTripId) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `Job ${b.jobNumber ?? b.id} is already on a disposal trip`,
+      );
+    }
+  }
+
+  const radius =
+    station.geofenceRadiusM ??
+    Number(await getSetting('disposal.geofenceRadiusMeters'));
+  const bagCount = bookings.reduce(
+    (sum, b) => sum + Math.max(1, Number(b.bagCount ?? b.binQuantity ?? 1)),
+    0,
+  );
+  const now = new Date();
+
+  const trip = await transactionWithRetry(async tx => {
+    const created = await tx.disposalTrip.create({
+      data: {
+        riderId,
+        stationId: station.id,
+        zoneId: station.zoneId,
+        status: TRIP_STATUS.transferBound,
+        bookingIds,
+        jobNumbers: bookings.map(b => b.jobNumber).filter((n): n is string => !!n),
+        bagCount,
+        startedAt: now,
+        geofenceRadiusM: radius,
+        ...(input.latitude !== undefined && input.longitude !== undefined
+          ? {
+              startLocation: {
+                type: 'Point',
+                coordinates: [input.longitude, input.latitude],
+              },
+            }
+          : {}),
+      },
+    });
+    for (const b of bookings) {
+      // Guarded: the job must still be collected and paid, with this rider.
+      const { count } = await tx.booking.updateMany({
+        where: {
+          id: b.id,
+          riderId,
+          status: 'payment_collected',
+          disposalTripId: null,
+        },
+        data: {
+          status: 'heading_to_station',
+          headingToStationAt: now,
+          stationId: station.id,
+          disposalTripId: created.id,
+        },
+      });
+      if (count !== 1) {
+        throw new AppError(httpStatus.CONFLICT, 'A job changed; refresh and try again');
+      }
+      await recordJobEvent(tx, {
+        bookingId: b.id,
+        type: JOB_EVENT.headingToStation,
+        fromStatus: 'payment_collected',
+        toStatus: 'heading_to_station',
+        actor: actorOf('rider', riderId),
+        data: { stationId: station.id, tripId: created.id },
+      });
+      await recordJobEvent(tx, {
+        bookingId: b.id,
+        type: JOB_EVENT.disposalStarted,
+        actor: actorOf('rider', riderId),
+        data: {
+          tripId: created.id,
+          stationId: station.id,
+          jobsOnTrip: bookingIds.length,
+          geofenceRadiusM: radius,
+        },
+      });
+    }
+    return created;
+  });
+
+  for (const b of bookings) {
+    emitToUser(b.userId, 'booking:heading_to_station', {
+      bookingId: b.id,
+      riderId,
+      userId: b.userId,
+      stationId: station.id,
+      status: 'heading_to_station',
+      message: 'Your rider is now heading to the station.',
+    });
+  }
+  return trip;
+};
+
+export const arriveAtSite = async (
+  tripId: string,
+  riderId: string,
+  fix: { latitude: number; longitude: number; isMockLocation?: boolean },
+) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip || trip.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  }
+  if (trip.status !== TRIP_STATUS.transferBound) {
+    throw new AppError(httpStatus.CONFLICT, `The trip is ${trip.status}`);
+  }
+  const station = await prisma.station.findUnique({ where: { id: trip.stationId } });
+  const point = coordsOf(station?.location);
+  if (!station || !point) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
+  }
+  const distanceM = metresBetween(fix.latitude, fix.longitude, point);
+  if (distanceM > trip.geofenceRadiusM) {
+    throw new AppError(
+      httpStatus.UNPROCESSABLE_ENTITY,
+      `You are ${Math.round(distanceM)} m from ${station.name}; you must be within ${trip.geofenceRadiusM} m (OUTSIDE_GEOFENCE)`,
+    );
+  }
+  const now = new Date();
+  const { count } = await prisma.disposalTrip.updateMany({
+    where: { id: tripId, status: TRIP_STATUS.transferBound },
+    data: {
+      status: TRIP_STATUS.atSite,
+      arrivedAt: now,
+      arrivalLocation: {
+        type: 'Point',
+        coordinates: [fix.longitude, fix.latitude],
+      },
+      arrivalDistanceM: Math.round(distanceM * 10) / 10,
+      // Recorded now, judged with the evidence.
+      ...(fix.isMockLocation
+        ? { validation: { arrivalMockLocation: true } as Prisma.InputJsonValue }
+        : {}),
+    },
+  });
+  if (count !== 1) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
+  emitTrip(riderId, updated, 'Arrival recorded. Upload the disposal photo.');
+  return updated;
+};
+
+type TUpload = { buffer: Buffer; mimetype: string; size: number };
+
+const uploadEvidenceFile = async (tripId: string, kind: string, file: TUpload) => {
+  if (file.size > EVIDENCE_MAX_BYTES) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'File is too large (max 5 MB)');
+  }
+  const url = await uploadToS3({
+    file,
+    fileName: `images/disposal/${tripId}/${kind}-${Date.now()}`,
+  });
+  if (!url) throw new AppError(httpStatus.BAD_REQUEST, 'File upload failed');
+  return url;
+};
+
+/**
+ * Photo (required) and receipt (optional) from the rider, with the GPS fix at
+ * the time. The server stamps the time. The system then validates: complete
+ * evidence taken inside the geofence, a plausible stay, a fresh arrival and no
+ * mock location -> verified; anything else -> flagged (minor) for Compliance.
+ */
+export const submitEvidence = async (
+  tripId: string,
+  riderId: string,
+  files: { photo?: TUpload; receipt?: TUpload },
+  fix: { latitude: number; longitude: number; isMockLocation?: boolean },
+) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip || trip.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  }
+  if (trip.status !== TRIP_STATUS.atSite || !trip.arrivedAt) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Arrive at the site first (the trip must be at_site)',
+    );
+  }
+  if (!files.photo) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'The disposal photo is required');
+  }
+  const station = await prisma.station.findUnique({ where: { id: trip.stationId } });
+  const point = coordsOf(station?.location);
+  if (!station || !point) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
+  }
+
+  const [minDwell, maxAgeMin] = await Promise.all([
+    getSetting('disposal.minDwellSeconds'),
+    getSetting('disposal.maxArrivalAgeMinutes'),
+  ]);
+  const photoUrl = await uploadEvidenceFile(tripId, 'photo', files.photo);
+  const receiptUrl = files.receipt
+    ? await uploadEvidenceFile(tripId, 'receipt', files.receipt)
+    : null;
+
+  const now = new Date();
+  const distanceM = metresBetween(fix.latitude, fix.longitude, point);
+  const dwellSeconds = Math.round((now.getTime() - trip.arrivedAt.getTime()) / 1000);
+  const failed: string[] = [];
+  if (distanceM > trip.geofenceRadiusM) failed.push(CHECK.outsideGeofenceAtPhoto);
+  if (dwellSeconds < Number(minDwell)) failed.push(CHECK.shortDwell);
+  if (dwellSeconds > Number(maxAgeMin) * 60) failed.push(CHECK.staleArrival);
+  const arrivalMock =
+    (trip.validation as { arrivalMockLocation?: boolean } | null)
+      ?.arrivalMockLocation === true;
+  if (fix.isMockLocation || arrivalMock) failed.push(CHECK.mockLocation);
+
+  const validation = {
+    checkedAt: now.toISOString(),
+    distanceAtPhotoM: Math.round(distanceM * 10) / 10,
+    dwellSeconds,
+    receiptProvided: !!receiptUrl,
+    failed,
+  } as Prisma.InputJsonValue;
+  const ok = failed.length === 0;
+  const reviewMinutes = Number(await getSetting('disposal.minorFlagReviewMinutes'));
+
+  const outcome = await transactionWithRetry(async tx => {
+    const { count } = await tx.disposalTrip.updateMany({
+      where: { id: tripId, status: TRIP_STATUS.atSite },
+      data: {
+        photoUrl,
+        photoAt: now,
+        ...(receiptUrl ? { receiptUrl, receiptAt: now } : {}),
+        validation,
+        ...(ok
+          ? { status: TRIP_STATUS.verified, verifiedAt: now, verifiedBy: 'system' }
+          : {
+              status: TRIP_STATUS.flagged,
+              flagSeverity: 'minor',
+              flagReason: `Automatic checks failed: ${failed.join(', ')}`,
+              flaggedAt: now,
+              reviewDueAt: new Date(now.getTime() + reviewMinutes * 60_000),
+            }),
+      },
+    });
+    if (count !== 1) return false;
+    for (const bookingId of trip.bookingIds) {
+      await recordJobEvent(tx, {
+        bookingId,
+        type: ok ? JOB_EVENT.disposalVerified : JOB_EVENT.disposalFlagged,
+        actor: { type: 'system' },
+        reason: ok ? null : `Automatic checks failed: ${failed.join(', ')}`,
+        data: { tripId, failed, severity: ok ? null : 'minor', source: 'system' },
+      });
+      if (ok) await recordPayoutEligibility(tx, bookingId, tripId, 'disposal_verified');
+    }
+    return true;
+  });
+  if (!outcome) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
+  emitTrip(
+    riderId,
+    updated,
+    ok
+      ? 'Disposal verified. You can resume pickup.'
+      : 'Your disposal was sent for review. You can resume pickup unless Compliance blocks it.',
+  );
+  if (!ok) {
+    emitToRooms([REALTIME_MONITOR_ADMINS_ROOM], 'disposal:trip:flagged', {
+      tripId,
+      riderId,
+      severity: 'minor',
+      failed,
+      reviewDueAt: updated.reviewDueAt?.toISOString() ?? null,
+    });
+  }
+  return updated;
+};
+
+/**
+ * "Resume pickup": allowed once the disposal is verified, or flagged only
+ * minor (soft); a serious (hard) flag blocks until Compliance clears it.
+ * Completes every job of the trip.
+ */
+export const resumePickup = async (tripId: string, riderId: string) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip || trip.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  }
+  const soft =
+    trip.status === TRIP_STATUS.flagged && trip.flagSeverity === 'minor';
+  if (trip.status !== TRIP_STATUS.verified && !soft) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      trip.status === TRIP_STATUS.flagged || trip.status === TRIP_STATUS.rejected
+        ? 'This disposal is blocked until Compliance reviews it'
+        : 'Finish the disposal first (arrive and upload the photo)',
+    );
+  }
+  const completed: string[] = [];
+  for (const bookingId of trip.bookingIds) {
+    const job = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: { status: true },
+    });
+    if (job?.status === 'completed') continue; // retry after a partial run
+    await bookingServices.markCompleted(bookingId, riderId, tripId);
+    completed.push(bookingId);
+  }
+  await prisma.disposalTrip.updateMany({
+    where: { id: tripId, resumedAt: null },
+    data: { resumedAt: new Date() },
+  });
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
+  return { trip: updated, completedBookingIds: completed };
+};
+
+export const getMyActiveTrip = (riderId: string) =>
+  prisma.disposalTrip.findFirst({
+    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, resumedAt: null },
+    orderBy: { startedAt: 'desc' },
+  });
+
+// ---- staff ---------------------------------------------------------------
+
+export type TTripQuery = {
+  status?: string;
+  riderId?: string;
+  stationId?: string;
+  severity?: string;
+  overdue?: string | boolean;
+  from?: string;
+  to?: string;
+  page?: number;
+  limit?: number;
+};
+
+export const listTrips = async (query: TTripQuery) => {
+  const page = Math.max(1, Number(query.page ?? 1));
+  const limit = Math.min(100, Math.max(1, Number(query.limit ?? 20)));
+  const where: Prisma.DisposalTripWhereInput = {
+    ...(query.status ? { status: query.status } : {}),
+    ...(query.riderId ? { riderId: query.riderId } : {}),
+    ...(query.stationId ? { stationId: query.stationId } : {}),
+    ...(query.severity ? { flagSeverity: query.severity } : {}),
+    ...(String(query.overdue) === 'true'
+      ? { status: TRIP_STATUS.flagged, reviewDueAt: { lt: new Date() } }
+      : {}),
+    ...(query.from || query.to
+      ? {
+          createdAt: {
+            ...(query.from ? { gte: new Date(query.from) } : {}),
+            ...(query.to ? { lte: new Date(query.to) } : {}),
+          },
+        }
+      : {}),
+  };
+  const [rows, total] = await Promise.all([
+    prisma.disposalTrip.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
+    prisma.disposalTrip.count({ where }),
+  ]);
+  const [riders, stations] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: [...new Set(rows.map(r => r.riderId))] } },
+      select: { id: true, name: true, phoneNumber: true },
+    }),
+    prisma.station.findMany({
+      where: { id: { in: [...new Set(rows.map(r => r.stationId))] } },
+      select: { id: true, name: true },
+    }),
+  ]);
+  const riderById = new Map(riders.map(r => [r.id, r]));
+  const stationById = new Map(stations.map(s => [s.id, s]));
+  return {
+    data: rows.map(r => ({
+      ...r,
+      rider: riderById.get(r.riderId) ?? null,
+      station: stationById.get(r.stationId) ?? null,
+    })),
+    meta: { page, limit, total, totalPage: Math.ceil(total / limit) },
+  };
+};
+
+export const getTrip = async (tripId: string) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  const [rider, station, bookings] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: trip.riderId },
+      select: { id: true, name: true, phoneNumber: true },
+    }),
+    prisma.station.findUnique({ where: { id: trip.stationId } }),
+    prisma.booking.findMany({
+      where: { id: { in: trip.bookingIds } },
+      select: {
+        id: true,
+        jobNumber: true,
+        status: true,
+        bagCount: true,
+        binQuantity: true,
+        price: true,
+        paymentMethod: true,
+      },
+    }),
+  ]);
+  return { ...trip, rider, station, bookings };
+};
+
+/** job.payout_eligible: no compliance hold remains on this job (CD-62). */
+const recordPayoutEligibility = (
+  tx: Tx,
+  bookingId: string,
+  tripId: string,
+  basis: string,
+) =>
+  recordJobEvent(tx, {
+    bookingId,
+    type: JOB_EVENT.payoutEligible,
+    actor: { type: 'system' },
+    data: { tripId, basis },
+  });
+
+/** Compliance accepts the evidence (or clears a flag). */
+export const verifyTrip = async (tripId: string, staffId: string, note: string) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  if (trip.status === TRIP_STATUS.verified) return trip; // idempotent
+  if (trip.status !== TRIP_STATUS.flagged && trip.status !== TRIP_STATUS.atSite) {
+    throw new AppError(httpStatus.CONFLICT, `The trip is ${trip.status}`);
+  }
+  if (!trip.photoUrl) {
+    throw new AppError(httpStatus.CONFLICT, 'The trip has no disposal photo yet');
+  }
+  const wasFlagged = trip.status === TRIP_STATUS.flagged;
+  const now = new Date();
+  const done = await transactionWithRetry(async tx => {
+    const { count } = await tx.disposalTrip.updateMany({
+      where: { id: tripId, status: trip.status },
+      data: {
+        status: TRIP_STATUS.verified,
+        verifiedAt: now,
+        verifiedBy: staffId,
+        flagSeverity: null,
+        disputedAmountPesewas: null,
+        reviewDueAt: null,
+      },
+    });
+    if (count !== 1) return false;
+    for (const bookingId of trip.bookingIds) {
+      if (wasFlagged) {
+        await recordJobEvent(tx, {
+          bookingId,
+          type: JOB_EVENT.disposalCleared,
+          actor: actorOf('staff', staffId),
+          reason: note,
+          data: { tripId },
+        });
+      }
+      await recordJobEvent(tx, {
+        bookingId,
+        type: JOB_EVENT.disposalVerified,
+        actor: actorOf('staff', staffId),
+        reason: note,
+        data: { tripId, source: 'staff' },
+      });
+      await recordPayoutEligibility(tx, bookingId, tripId, 'disposal_verified');
+    }
+    return true;
+  });
+  if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+  if (wasFlagged) {
+    for (const bookingId of trip.bookingIds) {
+      await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, tripId, note));
+    }
+  }
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
+  emitTrip(trip.riderId, updated, 'Disposal verified. You can resume pickup.');
+  return updated;
+};
+
+/**
+ * Compliance flags a trip. `minor` (soft): the rider may resume, reviewed in
+ * parallel (15 min target). `serious` (hard): the rider is blocked from
+ * resuming (one business day target). Only the disputed amount is held
+ * (CD-62): `disputes` names the jobs and the amount to hold; the hold itself
+ * is made by the ledger through onDisposalFlagged.
+ */
+export const flagTrip = async (
+  tripId: string,
+  staffId: string,
+  input: {
+    severity: TFlagSeverity;
+    reason: string;
+    disputes?: { bookingId: string; amountPesewas: number }[];
+  },
+) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  if (trip.status === TRIP_STATUS.transferBound) {
+    throw new AppError(httpStatus.CONFLICT, 'The rider has not arrived at the site yet');
+  }
+  const disputes = input.disputes ?? [];
+  for (const d of disputes) {
+    if (!trip.bookingIds.includes(d.bookingId)) {
+      throw new AppError(httpStatus.BAD_REQUEST, `Job ${d.bookingId} is not on this trip`);
+    }
+  }
+  const targets = disputes.length ? disputes.map(d => d.bookingId) : trip.bookingIds;
+  const amountOf = (bookingId: string) =>
+    disputes.find(d => d.bookingId === bookingId)?.amountPesewas ?? null;
+  const now = new Date();
+  const reviewMinutes = Number(
+    await getSetting(
+      input.severity === 'serious'
+        ? 'disposal.seriousFlagReviewMinutes'
+        : 'disposal.minorFlagReviewMinutes',
+    ),
+  );
+  const totalDisputed = disputes.reduce((sum, d) => sum + d.amountPesewas, 0);
+
+  const done = await transactionWithRetry(async tx => {
+    const { count } = await tx.disposalTrip.updateMany({
+      where: { id: tripId, status: { in: [TRIP_STATUS.atSite, TRIP_STATUS.verified, TRIP_STATUS.flagged] } },
+      data: {
+        status: TRIP_STATUS.flagged,
+        flagSeverity: input.severity,
+        flagReason: input.reason,
+        flaggedById: staffId,
+        flaggedAt: now,
+        disputedAmountPesewas: disputes.length ? totalDisputed : null,
+        reviewDueAt: new Date(now.getTime() + reviewMinutes * 60_000),
+        verifiedAt: null,
+        verifiedBy: null,
+      },
+    });
+    if (count !== 1) return false;
+    for (const bookingId of targets) {
+      await recordJobEvent(tx, {
+        bookingId,
+        type: JOB_EVENT.disposalFlagged,
+        actor: actorOf('staff', staffId),
+        reason: input.reason,
+        data: {
+          tripId,
+          severity: input.severity,
+          disputedAmountPesewas: amountOf(bookingId),
+          source: 'staff',
+        },
+      });
+    }
+    return true;
+  });
+  if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+  for (const bookingId of targets) {
+    await runHook('onDisposalFlagged', () =>
+      onDisposalFlagged(bookingId, tripId, input.reason, amountOf(bookingId)),
+    );
+  }
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
+  const blocked = input.severity === 'serious';
+  emitTrip(
+    trip.riderId,
+    updated,
+    blocked
+      ? 'Your disposal is under review. You cannot resume pickup until it is cleared.'
+      : 'Your disposal is being reviewed.',
+  );
+  await notificationService
+    .createNotificationForUser({
+      userId: trip.riderId,
+      type: 'disposal_flagged',
+      title: 'Disposal Under Review',
+      message: blocked
+        ? 'Compliance is reviewing your disposal. You cannot resume pickup until it is cleared.'
+        : 'Compliance is reviewing your disposal.',
+      data: { tripId, severity: input.severity },
+    })
+    .catch(error => console.error('Notification failed:', (error as Error)?.name));
+  return updated;
+};
+
+export const disposalServices = {
+  startTrip,
+  arriveAtSite,
+  submitEvidence,
+  resumePickup,
+  getMyActiveTrip,
+  listTrips,
+  getTrip,
+  verifyTrip,
+  flagTrip,
+};

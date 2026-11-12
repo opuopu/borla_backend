@@ -1,0 +1,73 @@
+// P1-FND-3: maker-checker request types. Each type names the permission that
+// lets someone prepare it (maker) and the one that lets someone decide it
+// (checker), taken from the table in roles-and-permissions.md section 6.
+
+export type ApprovalTypeDef = {
+  label: string;
+  makerPermission: string;
+  checkerPermission: string;
+  /** Amount in pesewas is required (money types). */
+  amountRequired: boolean;
+  /** Above the Founder threshold the checker must be the Founder or a deputy (CD-60). */
+  thresholdApplies: boolean;
+  /** Always needs the Founder or a deputy (debt write-off, CD-55). */
+  founderAlways: boolean;
+  /** Appeal decision (CD-59): the original decider may not decide it. payload.originalDeciderId. */
+  appeal: boolean;
+};
+
+const t = (
+  label: string,
+  resource: string,
+  o: Partial<ApprovalTypeDef> & { maker?: string; checker?: string } = {},
+): ApprovalTypeDef => ({
+  label,
+  makerPermission: o.maker ?? `${resource}:prepare`,
+  checkerPermission: o.checker ?? `${resource}:approve`,
+  amountRequired: o.amountRequired ?? false,
+  thresholdApplies: o.thresholdApplies ?? false,
+  founderAlways: o.founderAlways ?? false,
+  appeal: o.appeal ?? false,
+});
+
+export const APPROVAL_TYPES = {
+  'refund.manual': t('Manual refund', 'refunds', { amountRequired: true, thresholdApplies: true }),
+  'ledger.correction': t('Ledger correction (reversal + replacement)', 'ledger.correction', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
+  'pricing.override': t('Per-job price override', 'pricing.override', { amountRequired: true }),
+  'pricing.tariff': t('Tariff, commission %, pricing formula', 'pricing.tariff'),
+  'settings.money': t('Money settings change', 'settings.money'),
+  'settings.dispatch': t('Dispatch settings change', 'settings.dispatch'),
+  'payout.manual': t('Payout batch / manual payout', 'payouts.manual', { amountRequired: true }),
+  'payout.writeoff': t('Bad-debt write-off', 'payouts.writeoff', {
+    amountRequired: true,
+    founderAlways: true,
+  }),
+  'disposal.site': t('Transfer site create / change / deactivate', 'disposal.sites'),
+  'risk.restriction_review': t('Review of a temporary safety restriction', 'risk.restriction', {
+    maker: 'risk.restriction:do',
+  }),
+  'risk.freeze': t('Permanent account freeze', 'risk.freeze'),
+  'risk.appeal': t('Appeal decision', 'risk.appeal', { appeal: true }),
+  'growth.campaign': t('Campaign, referral or loyalty rule', 'growth.campaigns'),
+  'growth.reward_budget': t('Reward budget change', 'growth.rewardBudget'),
+  'admin.privileged_profile': t('Grant or remove FND, FAP or SYS profile', 'admin.privileged'),
+} satisfies Record<string, ApprovalTypeDef>;
+
+export type ApprovalType = keyof typeof APPROVAL_TYPES;
+
+export const isApprovalType = (v: string): v is ApprovalType =>
+  Object.prototype.hasOwnProperty.call(APPROVAL_TYPES, v);
+
+export const APPROVAL_STATUS = {
+  PENDING: 'PENDING',
+  APPROVED: 'APPROVED',
+  REJECTED: 'REJECTED',
+  CANCELLED: 'CANCELLED',
+  EXECUTED: 'EXECUTED',
+} as const;
+
+/** A claimed but unfinished execution can be taken over after this long (crash recovery). */
+export const EXECUTION_CLAIM_STALE_MS = 5 * 60_000;

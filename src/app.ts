@@ -1,0 +1,67 @@
+import cookieParser from 'cookie-parser';
+import express, { Application, Request, Response } from 'express';
+import cors from 'cors';
+import router from './app/routes';
+import globalErrorHandler from './app/middleware/globalErrorhandler';
+import notFound from './app/middleware/notfound';
+import { paymentPagesRoutes } from '@app/modules/payments/payment.pages.route';
+import config from './app/config';
+import { protectUploads } from './app/utils/signedFiles';
+import { correlationMiddleware } from './app/utils/requestContext';
+import {
+  apiRateLimiter,
+  AUTH_LIMITED_PATHS,
+  authRateLimiter,
+  corsOptions,
+  helmetMiddleware,
+  jsonBodyLimit,
+} from './app/middleware/security';
+
+const app: Application = express();
+
+// Behind a proxy/ingress set TRUST_PROXY (e.g. 1) so rate limits see the real
+// client IP. Unset = trust nothing, so X-Forwarded-For cannot be spoofed.
+if (config.trust_proxy) {
+  const hops = Number(config.trust_proxy);
+  app.set(
+    'trust proxy',
+    Number.isInteger(hops) ? hops : config.trust_proxy === 'true',
+  );
+}
+app.disable('x-powered-by');
+// P1-FND-2: X-Correlation-Id on every request (job_event tracing).
+app.use(correlationMiddleware);
+app.use(helmetMiddleware);
+app.use(cors(corsOptions()));
+
+// KYC uploads need a signed link (P0-SEC-5); check before static serving.
+app.use(protectUploads);
+app.use(express.static('public'));
+app.use('/public', express.static('public'));
+app.set('view engine', 'ejs');
+app.set('views', 'public/ejs');
+
+//parsers (files go through multer, so JSON stays small; was 500 MB, K14)
+app.use(express.json({ limit: jsonBodyLimit }));
+app.use(express.urlencoded({ limit: jsonBodyLimit, extended: true }));
+app.use(cookieParser());
+
+app.use('/api/v1', apiRateLimiter);
+app.use(AUTH_LIMITED_PATHS, authRateLimiter);
+app.use('/api/v1', router);
+app.get('/', (req: Request, res: Response) => {
+  res.status(200).json({
+    success: true,
+    message: 'Borla Backend API is running',
+    version: '1.0.0',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.use('/', paymentPagesRoutes);
+
+app.use(globalErrorHandler);
+
+//Not Found
+app.use(notFound);
+export default app;

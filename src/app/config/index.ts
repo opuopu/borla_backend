@@ -1,0 +1,56 @@
+import dotenv from 'dotenv';
+import path from 'path';
+dotenv.config({ path: path.join((process.cwd(), '.env')) });
+
+const aws = {
+  accessKeyId: process.env.S3_BUCKET_ACCESS_KEY,
+  secretAccessKey: process.env.S3_BUCKET_SECRET_ACCESS_KEY,
+  region: process.env.AWS_REGION,
+  bucket: process.env.AWS_BUCKET_NAME,
+};
+
+const admin_credentials = {
+  email: process.env.ADMIN_MAIL,
+  password: process.env.ADMIN_PASSWORD,
+};
+
+export default {
+  NODE_ENV: process.env.NODE_ENV,
+  port: process.env.PORT,
+  ip: process.env.IP,
+  database_url: process.env.DATABASE_URL,
+  // P0-RT-4: Socket.IO adapter and presence; required in production.
+  redis_url: process.env.REDIS_URL,
+  server_url: process.env.SERVER_URL,
+  client_Url: process.env.CLIENT_URL,
+  // P0-SEC-4 hardening (all optional; defaults in middleware/security.ts)
+  cors_origins: process.env.CORS_ORIGINS,
+  json_body_limit: process.env.JSON_BODY_LIMIT,
+  trust_proxy: process.env.TRUST_PROXY,
+  rate_limit_per_minute: process.env.RATE_LIMIT_PER_MINUTE,
+  auth_rate_limit_per_15_min: process.env.AUTH_RATE_LIMIT_PER_15_MIN,
+  // P0-SEC-5 signed KYC file links (optional)
+  file_url_secret: process.env.FILE_URL_SECRET,
+  file_url_ttl_seconds: process.env.FILE_URL_TTL_SECONDS,
+  bcrypt_salt_rounds: process.env.BCRYPT_SALT_ROUNDS,
+  jwt_access_secret: process.env.JWT_ACCESS_SECRET,
+  jwt_refresh_secret: process.env.JWT_REFRESH_SECRET,
+  jwt_access_expires_in: process.env.JWT_ACCESS_EXPIRES_IN,
+  jwt_refresh_expires_in: process.env.JWT_REFRESH_EXPIRES_IN,
+  nodemailer_host_email: process.env.NODEMAILER_HOST_EMAIL,
+  nodemailer_host_pass: process.env.NODEMAILER_HOST_PASS,
+  socket_port: process.env.SOCKET_PORT,
+  HUBTEL_POS_ID: process.env.HUBTEL_POS_ID,
+  HUBTEL_PREPAID_ID: process.env.HUBTEL_PREPAID_ID,
+  HUBTEL_CLIENT_ID: process.env.HUBTEL_CLIENT_ID,
+  HUBTEL_CLIENT_SECRET: process.env.HUBTEL_CLIENT_SECRET,
+  HUBTEL_SENDER_ID: process.env.HUBTEL_SENDER_ID,
+  // Payments use the "API ID / API Key" pair (Programmable API Keys ->
+  // Payment Keys). HUBTEL_CLIENT_ID/SECRET are the SMS keys and do not work
+  // for payments (Hubtel Authentication page). HUBTEL_POS_ID = Collection
+  // Account Number, HUBTEL_PREPAID_ID = Disbursement Account Number.
+  HUBTEL_API_ID: process.env.HUBTEL_API_ID,
+  HUBTEL_API_KEY: process.env.HUBTEL_API_KEY,
+  aws,
+  admin_credentials,
+};

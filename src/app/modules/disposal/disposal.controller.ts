@@ -1,0 +1,132 @@
+import { Request, Response } from 'express';
+import httpStatus from 'http-status';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { disposalServices } from './disposal.service';
+
+const startTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.startTrip(req.user.userId, req.body);
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: 'Disposal trip started. New offers are paused until you resume pickup.',
+    data: result,
+  });
+});
+
+const getMyActiveTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.getMyActiveTrip(req.user.userId);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Active trip retrieved successfully',
+    data: result,
+  });
+});
+
+const arrive = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.arriveAtSite(
+    String(req.params.id),
+    req.user.userId,
+    req.body,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Arrival recorded',
+    data: result,
+  });
+});
+
+const submitEvidence = catchAsync(async (req: Request, res: Response) => {
+  const files = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
+  const result = await disposalServices.submitEvidence(
+    String(req.params.id),
+    req.user.userId,
+    { photo: files.photo?.[0], receipt: files.receipt?.[0] },
+    req.body,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message:
+      result.status === 'verified'
+        ? 'Disposal verified'
+        : 'Disposal evidence received and sent for review',
+    data: result,
+  });
+});
+
+const resumePickup = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.resumePickup(
+    String(req.params.id),
+    req.user.userId,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Pickup resumed; the trip jobs are completed',
+    data: result,
+  });
+});
+
+const listTrips = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.listTrips(req.query as never);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Disposal trips retrieved successfully',
+    meta: result.meta,
+    data: result.data,
+  });
+});
+
+const getTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.getTrip(String(req.params.id));
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Disposal trip retrieved successfully',
+    data: result,
+  });
+});
+
+const verifyTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.verifyTrip(
+    String(req.params.id),
+    req.user.userId,
+    req.body.note,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Disposal verified',
+    data: result,
+  });
+});
+
+const flagTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.flagTrip(
+    String(req.params.id),
+    req.user.userId,
+    req.body,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Disposal flagged',
+    data: result,
+  });
+});
+
+export const disposalControllers = {
+  startTrip,
+  getMyActiveTrip,
+  arrive,
+  submitEvidence,
+  resumePickup,
+  listTrips,
+  getTrip,
+  verifyTrip,
+  flagTrip,
+};
