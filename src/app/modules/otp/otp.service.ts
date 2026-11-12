@@ -102,7 +102,6 @@ const resendOtp = async (payload: {
         `Your Borla verification code is ${otp}.`,
       );
     return { token };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } catch (error: any) {
     // If it's already an AppError, throw it as is
     if (error instanceof AppError) {

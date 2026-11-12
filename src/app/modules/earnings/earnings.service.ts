@@ -320,7 +320,7 @@ const getRiderEarnings = async (
   const now = new Date();
 
   // Calculate date range based on filter
-  let startDate = new Date(now);
+  const startDate = new Date(now);
   startDate.setHours(0, 0, 0, 0);
 
   if (filter === 'today') {

@@ -18,7 +18,6 @@
 // (npm run db:snapshot). Idempotent: bookings that already have a jobNumber are
 // skipped. Each booking is updated in one transaction (needs a replica set,
 // as Atlas has). Uses DATABASE_URL from the environment/.env.
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const { randomUUID } = require('node:crypto');
 const { MongoClient } = require('mongodb');

@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { Prisma, Role } from '@prisma/client';
 import prisma from '@app/shared/prisma';
 import { RiderDetailsPayload } from './user.types';
@@ -54,7 +53,7 @@ export const buildUserWhereClause = (
 ): Prisma.UserWhereInput => {
   const { searchTerm, locationName, role, ...filtersData } = filters;
 
-  let pipeline: Prisma.UserWhereInput = { AND: { isDeleted: false } };
+  const pipeline: Prisma.UserWhereInput = { AND: { isDeleted: false } };
 
   // Apply search conditions
   if (searchTerm) {

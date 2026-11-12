@@ -15,10 +15,6 @@ const upload = fileUpload(
   path.join(process.cwd(), 'public', 'uploads', 'profile-pictures'),
 );
 
-const ghanaCardUpload = fileUpload(
-  path.join(process.cwd(), 'public', 'uploads', 'ghana-cards'),
-);
-
 // Multi-destination upload for profile picture and Ghana cards
 const multiUpload = fileUploadMulti({
   profilePicture: path.join(

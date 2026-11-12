@@ -25,12 +25,10 @@ import {
   pesewasToGhs,
   quoteForBags,
 } from '../pricing/pricing.service';
-import { commissionServices } from '../commissions/commission.service';
 import { describeError } from '../../utils/safeLog';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
 import { rewardPointServices } from '../rewards/rewardPoints.service';
-import { log } from 'node:console';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import {
   nextJobNumber,
@@ -114,23 +112,6 @@ const getRiderStats = async (riderId: string) => {
     totalRatings: ratingStats._count.rating || 0,
     completedBookings: completedBookingsCount,
   };
-};
-
-// Helper function to attach rider stats to a booking
-const attachRiderStatsToBooking = async (booking: any) => {
-  if (booking.riderId && booking.rider) {
-    const riderStats = await getRiderStats(booking.riderId);
-    return {
-      ...booking,
-      rider: {
-        ...booking.rider,
-        averageRating: riderStats.averageRating,
-        totalRatings: riderStats.totalRatings,
-        completedBookings: riderStats.completedBookings,
-      },
-    };
-  }
-  return booking;
 };
 
 const buildBookingNotificationData = (booking: any) => ({
@@ -978,7 +959,8 @@ const getHistoryPage = async (
 
 // Get user's own bookings
 const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
-  let { status, page = 1, limit = 10 } = query;
+  const { page = 1, limit = 10 } = query;
+  let { status } = query;
   const skip = (page - 1) * limit;
 
   const whereCondition: any = {
@@ -1168,7 +1150,8 @@ const getAcceptedBookings = async (
 
 // Get rider's accepted bookings
 const getRiderBookings = async (riderId: string, query: IGetBookingsQuery) => {
-  let { status, page = 1, limit = 10 } = query;
+  const { page = 1, limit = 10 } = query;
+  let { status } = query;
   const skip = (page - 1) * limit;
 
   const whereCondition: any = {

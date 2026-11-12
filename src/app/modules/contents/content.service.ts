@@ -37,7 +37,6 @@ const updateContents = async (payload: Prisma.ContentsUpdateInput) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Failed to update contents');
   return result;
 };
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const getContents = async (query: Record<string, any>) => {
   const result = await prisma.contents.findFirst();
 

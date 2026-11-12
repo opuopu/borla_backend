@@ -9,7 +9,7 @@ const parseData = () => {
       if (req.body?.boundary && typeof req.body.boundary === 'string') {
         try {
           req.body.boundary = JSON.parse(req.body.boundary);
-        } catch (error) {
+        } catch {
           // Keep as string if not valid JSON
         }
       }
@@ -17,7 +17,7 @@ const parseData = () => {
       if (req.body?.location && typeof req.body.location === 'string') {
         try {
           req.body.location = JSON.parse(req.body.location);
-        } catch (error) {
+        } catch {
           // Keep as string if not valid JSON
         }
       }

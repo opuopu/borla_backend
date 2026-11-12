@@ -9,7 +9,6 @@
 // riders serve, so Operations should check and redraw it in the dashboard
 // (Fleet & zone management > zone > Edit > Select area). A zone with the same
 // name is skipped, so re-running is safe. Coordinates are [longitude, latitude].
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 

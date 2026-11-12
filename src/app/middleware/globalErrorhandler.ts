@@ -135,7 +135,6 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
 
   try {
     res.status(statusCode).json(response);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } catch (error: any) {
     res.status(statusCode).json({
       success: false,

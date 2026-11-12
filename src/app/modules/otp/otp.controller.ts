@@ -20,7 +20,7 @@ const verifyOtp = catchAsync(async (req: Request, res: Response) => {
 });
 
 const resendOtp = catchAsync(
-  async (req: Request<{}, {}, ResendOtpBody>, res: Response) => {
+  async (req: Request<any, any, ResendOtpBody>, res: Response) => {
     const result = await otpServices.resendOtp(req.body); // Pass entire object
 
     sendResponse(res, {

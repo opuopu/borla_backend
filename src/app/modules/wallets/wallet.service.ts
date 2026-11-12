@@ -343,7 +343,6 @@ const requestRiderWithdrawal = async (
       amount,
       responseCode: response.data?.ResponseCode,
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } catch (error: any) {
     console.error('Hubtel withdrawal error:', describeError(error));
     const status = error?.response?.status;

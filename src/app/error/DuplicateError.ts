@@ -1,5 +1,4 @@
 // error/PrismaDuplicateError.ts
-import { Prisma } from '@prisma/client';
 import { PrismaClientKnownRequestError } from '../../generated/prisma/runtime/library';
 import { TErrorSources, TGenericErrorResponse } from '../interface/error';
 

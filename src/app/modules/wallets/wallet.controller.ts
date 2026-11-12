@@ -9,7 +9,7 @@ import { paymentServices } from '../payments/payment.service';
 
 // 1. Initiate Top Up (Customer/Rider)
 const topUp = catchAsync(async (req: Request, res: Response) => {
-  const { amount, phoneNumber, channel } = req.body;
+  const { amount } = req.body;
   const userId = req.user.userId;
   const checkoutUrl = await walletServices.initiateRiderTopUp(
     userId,

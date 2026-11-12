@@ -13,7 +13,6 @@ import httpStatus from 'http-status';
 import { otpServices } from '../otp/otp.service';
 import fs from 'fs';
 import prisma from '../../shared/prisma';
-import path from 'path';
 import { toPublicUploadPath } from '../../utils/filePathSanitizer';
 
 const createUser = catchAsync(async (req: Request, res: Response) => {

@@ -12,7 +12,6 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 //upload a single file
 export const uploadToS3 = async (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   {
     file,
     fileName,
@@ -60,7 +59,6 @@ export const deleteFromS3 = async (key: string) => {
 
 export const uploadManyToS3 = async (
   files: {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     file: any;
     path: string;
     key?: string;

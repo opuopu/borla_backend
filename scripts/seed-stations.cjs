@@ -7,7 +7,6 @@
 // area; only the extra Achimota site falls back to the nearest zone (centroid). A station already within
 // 200 m of a pin (or with the same name) is skipped, so re-running is safe.
 // Geofence radius is left empty = setting disposal.geofenceRadiusMeters (100 m).
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 

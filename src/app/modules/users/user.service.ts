@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import AppError from '../../error/AppError';
 import httpStatus from 'http-status';
 import HashPassword from '../../shared/hashPassword';

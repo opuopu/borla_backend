@@ -190,7 +190,7 @@ const getPickupsPerHour = async (query: IDashboardQuery) => {
   // Calculate date range
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -300,7 +300,7 @@ const getAvgPickupTimeByDay = async (query: IDashboardQuery) => {
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -396,7 +396,7 @@ const getCompletionRate = async (query: IDashboardQuery) => {
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -468,7 +468,7 @@ const getZoneHealth = async (query: IDashboardQuery) => {
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -700,7 +700,7 @@ const getZoneRanking = async (query: IRankingQuery) => {
 
   const now = new Date();
   let currentStart: Date;
-  let currentEnd: Date = endDate ? new Date(endDate) : now;
+  const currentEnd: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     currentStart = new Date(startDate);
@@ -773,19 +773,6 @@ const getZoneRanking = async (query: IRankingQuery) => {
       );
 
       // Previous period metrics for growth calculation
-      const previousBookings = await prisma.booking.count({
-        where: {
-          status: bookingStatus.completed,
-          completedAt: {
-            gte: previousStart,
-            lte: previousEnd,
-          },
-          rider: {
-            zoneId: zone.id,
-          },
-        },
-      });
-
       const previousRevenue = await prisma.booking.aggregate({
         where: {
           status: bookingStatus.completed,
@@ -862,7 +849,7 @@ const getTopRiders = async (query: IRankingQuery) => {
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -998,7 +985,7 @@ const getZoneTopPerformingRiders = async (
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -1120,7 +1107,7 @@ const getZoneDetails = async (query: IZoneQuery) => {
 
   const now = new Date();
   let currentStart: Date;
-  let currentEnd: Date = endDate ? new Date(endDate) : now;
+  const currentEnd: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     currentStart = new Date(startDate);
@@ -1267,11 +1254,11 @@ const getZoneDetails = async (query: IZoneQuery) => {
 
 // Get zone performance trends (daily pickups and revenue)
 const getZoneTrends = async (query: IZoneQuery) => {
-  const { zoneId, period = 'weekly', startDate, endDate } = query;
+  const { zoneId, startDate, endDate } = query;
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);
@@ -1337,7 +1324,7 @@ const getZoneComparison = async (query: IDashboardQuery) => {
 
   const now = new Date();
   let start: Date;
-  let end: Date = endDate ? new Date(endDate) : now;
+  const end: Date = endDate ? new Date(endDate) : now;
 
   if (startDate) {
     start = new Date(startDate);

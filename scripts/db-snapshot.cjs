@@ -16,7 +16,6 @@
 //   wallet-balances.json / .csv  one row per wallet, balance as stored (float)
 //                                and in pesewas, with a flag when not exact
 //   manifest.json                counts, sha256 per file, wallet totals
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');

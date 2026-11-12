@@ -17,7 +17,6 @@
 //    reconcile each opening balance before payouts (payments-and-wallet.md).
 //    Negative balances are listed, not migrated.
 // Idempotent: deterministic journal ids; re-running skips what exists.
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 

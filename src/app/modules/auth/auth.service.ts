@@ -1,6 +1,5 @@
 import { toPublicUploadPath } from '../../utils/filePathSanitizer';
 import { describeError, maskPhone, summariseProviderPayload } from '../../utils/safeLog';
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import {
   IChangePassword,
   IJwtPayload,
@@ -660,7 +659,6 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
   let decode;
   try {
     decode = verifyToken(token, config.jwt_access_secret as string);
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
   } catch (err: any) {
     console.log(err);
     throw new AppError(

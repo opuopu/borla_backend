@@ -7,7 +7,6 @@ type CompletedBooking = {
 // The transaction client is deliberately structural so this service can be
 // used both inside Prisma transactions and directly by future verified-action
 // workflows (quality, clean-up, and recycling).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RewardDatabase = any;
 
 const awardPointsOnce = async (

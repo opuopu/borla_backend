@@ -1,7 +1,6 @@
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
 import { IGetBookingsQuery } from './booking.interface';
-import prisma from '@app/shared/prisma';
 
 interface ValidatedBookingQuery {
   status: string;

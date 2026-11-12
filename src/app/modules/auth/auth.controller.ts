@@ -21,7 +21,6 @@ const signup = catchAsync(async (req: Request, res: Response) => {
 const login = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.login(req.body, req);
   const { refreshToken } = result;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cookieOptions: any = {
     secure: false,
     httpOnly: true,
@@ -44,7 +43,6 @@ const login = catchAsync(async (req: Request, res: Response) => {
 const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.registerWithGoogle(req.body, req);
   const { refreshToken } = result;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cookieOptions: any = {
     secure: false,
     httpOnly: true,
@@ -68,7 +66,6 @@ const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
 const registerWithApple = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.registerWithApple(req.body, req);
   const { refreshToken } = result;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cookieOptions: any = {
     secure: false,
     httpOnly: true,

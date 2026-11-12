@@ -1,6 +1,4 @@
 import prisma from 'app/shared/prisma';
-import AppError from 'app/error/AppError';
-import httpStatus from 'http-status';
 import { emitToUser } from 'app/utils/socket';
 import {
   ICreateNotificationPayload,

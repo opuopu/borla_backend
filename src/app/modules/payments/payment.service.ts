@@ -349,11 +349,8 @@ const processRefund = async (
     let errorData = null;
 
     if (error.response) {
+      // describeError logs status and code only; never the full provider payload.
       console.error('Hubtel Refund API error:', describeError(error));
-      console.error(
-        'Hubtel Refund API error.response.data:',
-        error.response.data,
-      );
 
       errorData = error.response.data;
 
@@ -370,8 +367,6 @@ const processRefund = async (
       }
 
       // Hubtel Refund API specific error handling
-      const hubtelData = error.response.data;
-
       // Error 3000 = Order not found, 4000 = Amount < 1 cedi, etc.
       // const errorMessage = hubtelData.errors
       //   ? JSON.stringify(hubtelData.errors)

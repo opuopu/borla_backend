@@ -1,6 +1,5 @@
 import { TErrorSources, TGenericErrorResponse } from '../interface/error';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const handlePrismaKnownError = (err: any): TGenericErrorResponse => {
   let message = 'Database error';
   let statusCode = 400;

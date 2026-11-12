@@ -7,7 +7,6 @@
 // (the Prisma enum no longer has 'supper_admin', so such users would fail to
 // load). Take a snapshot first (npm run db:snapshot). Idempotent: a second run
 // finds nothing to change. Uses DATABASE_URL from the environment/.env.
-/* eslint-disable @typescript-eslint/no-require-imports -- plain Node CommonJS script */
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 
