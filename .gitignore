@@ -65,9 +65,7 @@ logs/
 .DS_Store
 Thumbs.db
 
-# AI-tool files and local data
-CLAUDE.md
-.claude/
+# Local tool files and data
 .cursor/
 AGENTS.md
 .aider*
