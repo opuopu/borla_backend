@@ -30,9 +30,18 @@ const arriveZodSchema = z.object({
   body: z.object(fix).strict(),
 });
 
+// CD-75: optional device times (ISO 8601) to tell a late upload from late evidence.
+const isoTime = z
+  .string()
+  .max(40)
+  .refine(v => !Number.isNaN(Date.parse(v)), 'Use an ISO 8601 time')
+  .optional();
+
 const evidenceZodSchema = z.object({
   params: idParam,
-  body: z.object(fix).passthrough(),
+  body: z
+    .object({ ...fix, capturedAt: isoTime, deviceTime: isoTime })
+    .passthrough(),
 });
 
 const idParamZodSchema = z.object({ params: idParam });

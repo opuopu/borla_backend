@@ -13,6 +13,7 @@ import {
   transactionWithRetry,
 } from '../jobEvents/jobEvent.service';
 import { bookingServices } from '../bookings/booking.service';
+import { announceVehicleFull } from '../dispatch/dispatch.service';
 import {
   onDisposalCleared,
   onDisposalFlagged,
@@ -296,7 +297,15 @@ export const submitEvidence = async (
   tripId: string,
   riderId: string,
   files: { photo?: TUpload; receipt?: TUpload },
-  fix: { latitude: number; longitude: number; isMockLocation?: boolean },
+  fix: {
+    latitude: number;
+    longitude: number;
+    isMockLocation?: boolean;
+    /** Device time the photo was taken (ISO 8601). */
+    capturedAt?: string;
+    /** Device clock when the upload was sent (ISO 8601). */
+    deviceTime?: string;
+  },
 ) => {
   const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
   if (!trip || trip.riderId !== riderId) {
@@ -317,9 +326,10 @@ export const submitEvidence = async (
     throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
   }
 
-  const [minDwell, maxAgeMin] = await Promise.all([
+  const [minDwell, maxAgeMin, maxSkewS] = await Promise.all([
     getSetting('disposal.minDwellSeconds'),
     getSetting('disposal.maxArrivalAgeMinutes'),
+    getSetting('disposal.maxClockSkewSeconds'),
   ]);
   const photoUrl = await uploadEvidenceFile(tripId, 'photo', files.photo);
   const receiptUrl = files.receipt
@@ -331,17 +341,44 @@ export const submitEvidence = async (
   const dwellSeconds = Math.round((now.getTime() - trip.arrivedAt.getTime()) / 1000);
   const failed: string[] = [];
   if (distanceM > trip.geofenceRadiusM) failed.push(CHECK.outsideGeofenceAtPhoto);
-  if (dwellSeconds < Number(minDwell)) failed.push(CHECK.shortDwell);
-  if (dwellSeconds > Number(maxAgeMin) * 60) failed.push(CHECK.staleArrival);
   const arrivalMock =
     (trip.validation as { arrivalMockLocation?: boolean } | null)
       ?.arrivalMockLocation === true;
-  if (fix.isMockLocation || arrivalMock) failed.push(CHECK.mockLocation);
+  const mock = !!fix.isMockLocation || arrivalMock;
+
+  // CD-75: all timing is measured from the server-recorded arrival. The
+  // device clock offset (server now - device time at upload) corrects the
+  // device capture time; a device time is only trusted within the skew limit.
+  const deviceTimeMs = fix.deviceTime ? Date.parse(fix.deviceTime) : NaN;
+  const capturedMs = fix.capturedAt ? Date.parse(fix.capturedAt) : NaN;
+  const offsetMs = Number.isFinite(deviceTimeMs) ? now.getTime() - deviceTimeMs : null;
+  const deviceClockOffsetS = offsetMs === null ? null : Math.round(offsetMs / 1000);
+  const correctedCaptureMs =
+    offsetMs !== null && Number.isFinite(capturedMs) ? capturedMs + offsetMs : null;
+  const windowStart = trip.arrivedAt.getTime() + Number(minDwell) * 1000;
+  const windowEnd = trip.arrivedAt.getTime() + Number(maxAgeMin) * 60_000;
+
+  if (dwellSeconds < Number(minDwell)) failed.push(CHECK.shortDwell);
+  if (dwellSeconds > Number(maxAgeMin) * 60) {
+    const capturedOnTime =
+      correctedCaptureMs !== null &&
+      correctedCaptureMs >= windowStart &&
+      correctedCaptureMs <= windowEnd &&
+      distanceM <= trip.geofenceRadiusM &&
+      !mock &&
+      deviceClockOffsetS !== null &&
+      Math.abs(deviceClockOffsetS) <= Number(maxSkewS);
+    failed.push(capturedOnTime ? CHECK.lateUploadCapturedOnTime : CHECK.lateEvidence);
+  }
+  if (mock) failed.push(CHECK.mockLocation);
 
   const validation = {
     checkedAt: now.toISOString(),
     distanceAtPhotoM: Math.round(distanceM * 10) / 10,
     dwellSeconds,
+    deviceClockOffsetS,
+    photoCapturedAt:
+      correctedCaptureMs !== null ? new Date(correctedCaptureMs).toISOString() : null,
     receiptProvided: !!receiptUrl,
     failed,
   } as Prisma.InputJsonValue;
@@ -354,6 +391,13 @@ export const submitEvidence = async (
       data: {
         photoUrl,
         photoAt: now,
+        photoUploadedAt: now,
+        photoCapturedAt: correctedCaptureMs !== null ? new Date(correctedCaptureMs) : null,
+        photoLocation: {
+          type: 'Point',
+          coordinates: [fix.longitude, fix.latitude],
+        },
+        deviceClockOffsetS,
         ...(receiptUrl ? { receiptUrl, receiptAt: now } : {}),
         validation,
         ...(ok
@@ -361,7 +405,7 @@ export const submitEvidence = async (
           : {
               status: TRIP_STATUS.flagged,
               flagSeverity: 'minor',
-              flagReason: `Automatic checks failed: ${failed.join(', ')}`,
+              flagReason: `Flagged for review by automatic checks: ${failed.join(', ')}`,
               flaggedAt: now,
               reviewDueAt: new Date(now.getTime() + reviewMinutes * 60_000),
             }),
@@ -373,7 +417,7 @@ export const submitEvidence = async (
         bookingId,
         type: ok ? JOB_EVENT.disposalVerified : JOB_EVENT.disposalFlagged,
         actor: { type: 'system' },
-        reason: ok ? null : `Automatic checks failed: ${failed.join(', ')}`,
+        reason: ok ? null : `Flagged for review by automatic checks: ${failed.join(', ')}`,
         data: { tripId, failed, severity: ok ? null : 'minor', source: 'system' },
       });
       if (ok) await recordPayoutEligibility(tx, bookingId, tripId, 'disposal_verified');
@@ -436,6 +480,12 @@ export const resumePickup = async (tripId: string, riderId: string) => {
     where: { id: tripId, resumedAt: null },
     data: { resumedAt: new Date() },
   });
+  // CD-74: emptying the vehicle at the site clears "vehicle full".
+  const cleared = await prisma.user.updateMany({
+    where: { id: riderId, vehicleFullAt: { not: null } },
+    data: { vehicleFullAt: null, riderStateChangedAt: new Date() },
+  });
+  if (cleared.count > 0) await announceVehicleFull(riderId, false);
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
   return { trip: updated, completedBookingIds: completed };
 };

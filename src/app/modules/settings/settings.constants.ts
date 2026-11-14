@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { USER_ROLE } from '../users/user.constants';
 
 // P1-FND-1: registry of system settings. A key that is not listed here cannot
 // be stored. Money values are integer pesewas (GHS 1 = 100). Defaults are the
@@ -7,15 +6,12 @@ import { USER_ROLE } from '../users/user.constants';
 // confirmed defaults to off/0 (blockers.md).
 //
 // Changing a value writes a new version (append-only, see SystemSetting in
-// prisma/schema.prisma). Until the maker-checker workflow exists (P1-FND-3),
-// only SETTINGS_WRITER_ROLES may publish and every change needs a reason.
+// prisma/schema.prisma) and always needs a reason. P2-PRC-2: every key has a
+// governance class (SETTING_GOVERNANCE below); governed keys change only
+// through a maker-checker approval request, technical keys are published
+// directly by `settings.technical:do`.
 
 export const GLOBAL_ZONE_KEY = 'global';
-
-// Until the 14 permission profiles exist (P1-FND-3) the seeded `admin`
-// (becomes Super Admin, roles-and-permissions.md section 2) and `super_admin`
-// publish. sub_admin is excluded: its accountType is not enforced.
-export const SETTINGS_WRITER_ROLES = [USER_ROLE.admin, USER_ROLE.super_admin];
 
 const pesewas = (max: number) => z.number().int().min(0).max(max);
 
@@ -27,6 +23,8 @@ export type SettingDefinition = {
     | 'minutes'
     | 'basis_points'
     | 'count'
+    | 'kg'
+    | 'meters'
     | 'time_of_day'
     | 'flag'
     | 'text';
@@ -161,7 +159,7 @@ export const SETTINGS = {
   'pricing.standardBagMaxWeightKg': {
     description:
       'Reference maximum weight of one standard bag; above it a revised quotation is expected',
-    unit: 'count',
+    unit: 'kg',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(100),
     default: 13,
@@ -283,6 +281,15 @@ export const SETTINGS = {
     default: 30,
     source: 'Realistic default 2026-11-12 (pending client confirmation)',
   },
+  'dispatch.maxResumesPerJob': {
+    description:
+      'Times staff can resume a paused job; after that only cancel with automatic refund, so a job is never postponed indefinitely (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(10),
+    default: 2,
+    source: 'CD-73 (limit provisional)',
+  },
   'dispatch.reassignmentPauseAfterRiders': {
     description:
       'Different riders who dropped a job before automatic reassignment pauses and Operations is alerted',
@@ -296,7 +303,7 @@ export const SETTINGS = {
   // without a vehicle type uses dispatch.vehicleCapacityBags and the default
   // weight/volume below. All values are provisional until Operations confirms.
   'dispatch.bagVolumeLitres': {
-    description: 'Planning volume of one standard bag (provisional)',
+    description: 'Planning volume of one standard bag; nominal planning figure (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(500),
@@ -304,7 +311,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.default.maxWeightKg': {
-    description: 'Safe load weight for a rider with no vehicle type (provisional)',
+    description: 'Nominal planning weight capacity (not a verified safe load) for a rider with no vehicle type (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
@@ -312,7 +319,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.default.maxVolumeLitres': {
-    description: 'Safe load volume for a rider with no vehicle type (provisional)',
+    description: 'Nominal planning volume capacity (not a verified safe load) for a rider with no vehicle type (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(50000),
@@ -320,7 +327,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.tricycle.maxBags': {
-    description: 'Most standard bags a tricycle carries at once (provisional)',
+    description: 'Most standard bags a tricycle carries at once, nominal planning capacity (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(100),
@@ -328,7 +335,7 @@ export const SETTINGS = {
     source: 'CD-49, PD-09 (provisional)',
   },
   'dispatch.vehicle.tricycle.maxWeightKg': {
-    description: 'Safe load weight of a tricycle (provisional)',
+    description: 'Nominal planning weight capacity (not a verified safe load) of a tricycle (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
@@ -336,7 +343,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.tricycle.maxVolumeLitres': {
-    description: 'Safe load volume of a tricycle (provisional)',
+    description: 'Nominal planning volume capacity (not a verified safe load) of a tricycle (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(50000),
@@ -344,7 +351,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.motorbike.maxBags': {
-    description: 'Most standard bags a motorbike carries at once (provisional)',
+    description: 'Most standard bags a motorbike carries at once, nominal planning capacity (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(100),
@@ -352,7 +359,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.motorbike.maxWeightKg': {
-    description: 'Safe load weight of a motorbike (provisional)',
+    description: 'Nominal planning weight capacity (not a verified safe load) of a motorbike (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
@@ -360,7 +367,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.motorbike.maxVolumeLitres': {
-    description: 'Safe load volume of a motorbike (provisional)',
+    description: 'Nominal planning volume capacity (not a verified safe load) of a motorbike (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(50000),
@@ -368,7 +375,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.pickup.maxBags': {
-    description: 'Most standard bags a pickup truck carries at once (provisional)',
+    description: 'Most standard bags a pickup truck carries at once, nominal planning capacity (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(100),
@@ -376,7 +383,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.pickup.maxWeightKg': {
-    description: 'Safe load weight of a pickup truck (provisional)',
+    description: 'Nominal planning weight capacity (not a verified safe load) of a pickup truck (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
@@ -384,7 +391,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.pickup.maxVolumeLitres': {
-    description: 'Safe load volume of a pickup truck (provisional)',
+    description: 'Nominal planning volume capacity (not a verified safe load) of a pickup truck (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(50000),
@@ -392,7 +399,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.van.maxBags': {
-    description: 'Most standard bags a van carries at once (provisional)',
+    description: 'Most standard bags a van carries at once, nominal planning capacity (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(200),
@@ -400,7 +407,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.van.maxWeightKg': {
-    description: 'Safe load weight of a van (provisional)',
+    description: 'Nominal planning weight capacity (not a verified safe load) of a van (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
@@ -408,7 +415,7 @@ export const SETTINGS = {
     source: 'CD-49, CD-71 (owner)',
   },
   'dispatch.vehicle.van.maxVolumeLitres': {
-    description: 'Safe load volume of a van (provisional)',
+    description: 'Nominal planning volume capacity (not a verified safe load) of a van (provisional)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(50000),
@@ -452,6 +459,15 @@ export const SETTINGS = {
     default: 120,
     source: 'disposal-proof.md section 5 (provisional)',
   },
+  'disposal.maxClockSkewSeconds': {
+    description:
+      'Largest device clock difference for which the device capture time of a disposal photo is trusted (provisional)',
+    unit: 'seconds',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(3600),
+    default: 300,
+    source: 'CD-75 (value provisional)',
+  },
   'disposal.minorFlagReviewMinutes': {
     description: 'Review target for a minor disposal flag (staffed Compliance hours)',
     unit: 'minutes',
@@ -494,6 +510,15 @@ export const SETTINGS = {
     default: 2,
     source: 'CD-41 (proxy for "started travelling", pending client confirmation)',
   },
+  'cancellation.movementThresholdMeters': {
+    description:
+      'Distance from the accept position that counts as real rider movement in the cancellation GPS evidence (evidence only, provisional)',
+    unit: 'meters',
+    zoneOverridable: false,
+    schema: z.number().int().min(10).max(2000),
+    default: 100,
+    source: 'CD-72 (value provisional)',
+  },
   'cancellation.repeatLateThreshold': {
     description: 'Late cancellations in the window that flag the customer to Operations (provisional)',
     unit: 'count',
@@ -534,6 +559,15 @@ export const SETTINGS = {
     default: 25,
     source: 'CD-22',
   },
+  'security.staffTwoFactorEnforced': {
+    description:
+      'Staff with money or approval permissions must sign in with 2FA (emergency switch for the System Administrator; technical class)',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: true,
+    source: 'CD-65',
+  },
 } satisfies Record<string, SettingDefinition>;
 
 export type SettingKey = keyof typeof SETTINGS;
@@ -556,3 +590,71 @@ export const BACKDATE_TOLERANCE_MS = 60_000;
 
 // Furthest a version can be scheduled ahead.
 export const MAX_SCHEDULE_AHEAD_MS = 366 * 24 * 3_600_000;
+
+// ---- governance (P2-PRC-2, roles-and-permissions.md section 8) -------------
+
+export type GovernanceClass = 'pricing' | 'money' | 'dispatch' | 'technical';
+
+/** Approval type, maker permission and checker permission of each governed class. */
+export const GOVERNANCE_CLASSES = {
+  pricing: {
+    approvalType: 'pricing.tariff',
+    makerPermission: 'pricing.tariff:prepare',
+    checkerPermission: 'pricing.tariff:approve',
+  },
+  money: {
+    approvalType: 'settings.money',
+    makerPermission: 'settings.money:prepare',
+    checkerPermission: 'settings.money:approve',
+  },
+  dispatch: {
+    approvalType: 'settings.dispatch',
+    makerPermission: 'settings.dispatch:prepare',
+    checkerPermission: 'settings.dispatch:approve',
+  },
+} as const;
+
+export type GovernedClass = keyof typeof GOVERNANCE_CLASSES;
+
+// Every key is classified explicitly (a test fails for a key that is not
+// listed, so a new key cannot silently default). Money-valued keys are never
+// technical. Deviations from the prefix table in the docs: the wallet gate
+// switch and the cancellation fee switch/amount are money (they apply or
+// charge a money rule), `rider.dailyPickupTarget` is dispatch.
+const classOfKey = (key: SettingKey): GovernanceClass => {
+  if (key.startsWith('pricing.') || key.startsWith('commission.') || key.startsWith('tax.')) {
+    return 'pricing';
+  }
+  if (
+    key.startsWith('wallet.') ||
+    key.startsWith('payout.') ||
+    key.startsWith('refund.') ||
+    key.startsWith('payment.') ||
+    key.startsWith('approvals.') ||
+    key === 'dispatch.walletGateEnabled' ||
+    key === 'cancellation.feeEnabled' ||
+    key === 'cancellation.feeAfterArrivalPesewas'
+  ) {
+    return 'money';
+  }
+  if (
+    key.startsWith('dispatch.') ||
+    key.startsWith('cancellation.') ||
+    key.startsWith('disposal.') ||
+    key === 'rider.dailyPickupTarget'
+  ) {
+    return 'dispatch';
+  }
+  if (key.startsWith('support.') || key.startsWith('security.')) return 'technical';
+  // Unlisted prefix: the strictest non-technical class, never technical.
+  return 'money';
+};
+
+export const SETTING_GOVERNANCE = Object.fromEntries(
+  (Object.keys(SETTINGS) as SettingKey[]).map(k => [k, classOfKey(k)]),
+) as Record<SettingKey, GovernanceClass>;
+
+export const governanceOf = (key: SettingKey): GovernanceClass => SETTING_GOVERNANCE[key];
+
+/** Technical keys: published directly by `settings.technical:do`. */
+export const TECHNICAL_PUBLISH_PERMISSION = 'settings.technical:do';

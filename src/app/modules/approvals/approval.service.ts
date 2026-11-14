@@ -1,7 +1,7 @@
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
-import { Access, accessServices } from '../access/access.service';
+import { Access, accessHelpers, accessServices } from '../access/access.service';
 import { audit } from '../audit/audit.service';
 import { getSetting } from '../settings/settings.service';
 import { getApprovalExecutor, registerApprovalExecutor } from './approval.registry';
@@ -30,6 +30,32 @@ type RequestLike = {
   payload: unknown;
 };
 
+/** CD-59: the original decider cannot decide (approve or reject) the appeal. */
+const assertNotOriginalDecider = (request: RequestLike, access: Access) => {
+  const def = typeDef(request.type);
+  const payload = (request.payload ?? {}) as Record<string, unknown>;
+  if (def.appeal && payload.originalDeciderId === access.userId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'The original decider cannot decide the appeal; an independent manager must',
+    );
+  }
+};
+
+/**
+ * Dispatch settings (P2-PRC-2): a checker (approving, rejecting or retrying)
+ * needs the same zone reach as the maker; a global value needs all-zone access.
+ */
+export const assertZoneReach = (request: RequestLike, access: Access) => {
+  if (request.type !== 'settings.dispatch') return;
+  const payload = (request.payload ?? {}) as Record<string, unknown>;
+  const zoneId = (payload.zoneId as string | null | undefined) ?? null;
+  if (zoneId) accessHelpers.assertZoneAccess(access, zoneId);
+  else if (access.zoneIds !== null) {
+    throw new AppError(httpStatus.FORBIDDEN, 'A global value needs all-zone access');
+  }
+};
+
 /**
  * Decides whether `access` may approve `request` (pure, no database).
  * Rules: no self-approval; checker permission for the type; above the
@@ -41,21 +67,19 @@ export const assertCanApprove = (
   request: RequestLike,
   access: Access,
   thresholdPesewas: number,
+  /** On retry: the requirement fixed at approval time (a later threshold change must not move it). */
+  storedFounderRequired?: boolean,
 ): { founderRequired: boolean } => {
   const def = typeDef(request.type);
   if (request.makerId === access.userId) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot approve your own request');
   }
-  const payload = (request.payload ?? {}) as Record<string, unknown>;
-  if (def.appeal && payload.originalDeciderId === access.userId) {
-    throw new AppError(
-      httpStatus.FORBIDDEN,
-      'The original decider cannot decide the appeal; an independent manager must',
-    );
-  }
+  assertNotOriginalDecider(request, access);
+  assertZoneReach(request, access);
   const founderRequired =
-    def.founderAlways ||
-    (def.thresholdApplies && (request.amountPesewas ?? 0) > thresholdPesewas);
+    storedFounderRequired ??
+    (def.founderAlways ||
+      (def.thresholdApplies && (request.amountPesewas ?? 0) > thresholdPesewas));
   const holdsChecker = access.permissions.has(def.checkerPermission);
   if (founderRequired) {
     if (!access.isFounder && !access.isFounderDeputy) {
@@ -232,6 +256,8 @@ const decide = async (
     if (!access.permissions.has(def.checkerPermission)) {
       throw new AppError(httpStatus.FORBIDDEN, 'You cannot decide this type');
     }
+    assertNotOriginalDecider(request, access);
+    assertZoneReach(request, access);
     if (!reason) throw new AppError(httpStatus.BAD_REQUEST, 'A reason is required to reject');
   }
 
@@ -362,6 +388,9 @@ const retryExecution = async (id: string, actor: Actor, access: Access) => {
   if (!access.permissions.has(typeDef(request.type).checkerPermission)) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot execute this type');
   }
+  // Same eligibility as an approver: not the maker, Founder-required amounts,
+  // zone reach, appeal decider.
+  assertCanApprove(request, access, await loadThreshold(), request.founderRequired);
   return executeRequest(id, actor, access);
 };
 

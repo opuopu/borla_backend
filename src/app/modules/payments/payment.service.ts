@@ -259,7 +259,13 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
       payload,
       { headers: { Authorization: `Basic ${auth}` } },
     );
-    // The PayProxy API returns a checkoutUrl in the response data
+    // The PayProxy API returns checkoutUrl and checkoutId. The CheckoutId is
+    // the refund order id (Hubtel 2026-11-14); this response is the trusted
+    // source for it (a callback is not signed).
+    const checkoutId = response.data?.data?.checkoutId;
+    if (typeof checkoutId === 'string' && checkoutId) {
+      await prisma.transaction.update({ where: { id: row.id }, data: { checkoutId } });
+    }
     return response.data.data.checkoutUrl;
   } catch (error: any) {
     // Only a Hubtel 4xx means no checkout was created; on a timeout or 5xx a
@@ -514,9 +520,14 @@ const reportedPesewas = (data: Record<string, unknown> | undefined) => {
  * Finance checks it). Settlement itself is idempotent (pending/failed ->
  * success once).
  */
+const CALLBACK_CHECK_COOLDOWN_MS = 10_000;
+
 const syncTransactionStatus = async (
   clientReference: string,
-  hints: { checkoutId?: string | null } = {},
+  // A public callback may trigger at most one status check per reference
+  // every 10 s (money-reviewer 2026-11-14: unauthenticated amplification).
+  // The reconcile cron and the verify endpoint are not throttled.
+  opts: { fromCallback?: boolean } = {},
 ) => {
   const txn = await prisma.transaction.findUnique({ where: { reference: clientReference } });
   if (!txn || (txn.type !== 'RIDE_PAYMENT' && txn.type !== 'TOPUP')) {
@@ -524,6 +535,13 @@ const syncTransactionStatus = async (
   }
   if (!hubtelCollectionConfigured()) {
     return { success: false, status: 'hubtel_not_configured' as const, settlement: null };
+  }
+  if (
+    opts.fromCallback &&
+    txn.lastCheckedAt &&
+    Date.now() - txn.lastCheckedAt.getTime() < CALLBACK_CHECK_COOLDOWN_MS
+  ) {
+    return { success: false, status: 'throttled' as const, settlement: null };
   }
   // P0-MONEY-5: stamp every check so the reconcile cron rotates through all rows.
   await prisma.transaction.update({ where: { id: txn.id }, data: { lastCheckedAt: new Date() } });
@@ -562,7 +580,11 @@ const syncTransactionStatus = async (
     const refs = {
       hubtelId: (hubtelData?.transactionId as string) ?? null,
       salesInvoiceId: (hubtelData?.externalTransactionId as string) ?? null,
-      checkoutId: hints.checkoutId ?? null,
+      // The CheckoutId is the refund order id (Hubtel 2026-11-14), so it is
+      // never taken from an unsigned callback (a forged one could plant
+      // another customer's order). It is stored from our checkout-initiation
+      // response, or from the status reply if Hubtel includes it there.
+      checkoutId: (typeof hubtelData?.checkoutId === 'string' && hubtelData.checkoutId) || null,
       chargesPesewas,
     };
     if (txn.type === 'TOPUP') {

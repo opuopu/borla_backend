@@ -142,6 +142,9 @@ export const onRiderAccepted = async (
       where: { id: bookingId, status: 'accepted', riderId },
       data: {
         riderEtaAt: etaAt,
+        // P1-DSP-7 (CD-73): the first ETA of this assignment; revisions are
+        // capped against it and it is never changed afterwards.
+        originalEtaAt: etaAt,
         lateWarnedAt: null,
         etaNotifiedAt: null,
         proposedEtaAt: null,
@@ -319,6 +322,27 @@ export const dueLateRiderBookingIds = async (now = new Date()) =>
 
 // ---- ETA changes ---------------------------------------------------------
 
+/**
+ * CD-73: every revised ETA, from the rider or staff, stays within
+ * originalEtaAt + dispatch.maxEtaExtensionMinutes (cumulative cap, provisional).
+ */
+const assertWithinEtaCap = async (
+  booking: { originalEtaAt: Date | null; riderEtaAt: Date | null },
+  newEta: Date,
+  zoneId?: string,
+) => {
+  const base = booking.originalEtaAt ?? booking.riderEtaAt;
+  if (!base) return;
+  const max = Number(await getSetting('dispatch.maxEtaExtensionMinutes', zoneId));
+  const limit = base.getTime() + max * MIN;
+  if (newEta.getTime() > limit) {
+    throw new AppError(
+      httpStatus.UNPROCESSABLE_ENTITY,
+      `The new ETA cannot be later than ${max} minutes after the first ETA (latest ${new Date(limit).toISOString()}). Cancel the job instead if it cannot be done in time.`,
+    );
+  }
+};
+
 /** Rider asks for a later arrival; the customer must accept it. */
 export const proposeEta = async (
   bookingId: string,
@@ -334,6 +358,7 @@ export const proposeEta = async (
       status: true,
       jobNumber: true,
       riderEtaAt: true,
+      originalEtaAt: true,
       rider: { select: { zoneId: true } },
     },
   });
@@ -360,6 +385,7 @@ export const proposeEta = async (
     throw new AppError(httpStatus.CONFLICT, 'The time to extend this job has passed');
   }
   const proposedAt = new Date(now.getTime() + minutes * MIN);
+  await assertWithinEtaCap(booking, proposedAt, zoneId);
   const changed = await transactionWithRetry(async tx => {
     const { count } = await tx.booking.updateMany({
       where: { id: bookingId, status: 'accepted', riderId },
@@ -404,7 +430,12 @@ const applyNewEta = async (
 ) => {
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
-    select: { riderId: true, rider: { select: { zoneId: true } } },
+    select: {
+      riderId: true,
+      userId: true,
+      jobNumber: true,
+      rider: { select: { zoneId: true } },
+    },
   });
   const changed = await transactionWithRetry(async tx => {
     const { count } = await tx.booking.updateMany({
@@ -430,6 +461,21 @@ const applyNewEta = async (
   if (booking?.riderId) {
     emitToUser(booking.riderId, 'booking:eta-updated', {
       bookingId,
+      etaAt: etaAt.toISOString(),
+    });
+  }
+  // CD-73: the customer is told the revised arrival time.
+  if (booking) {
+    const message = `Your rider's new arrival time is ${etaAt.toISOString()}.`;
+    emitToUser(booking.userId, 'booking:eta-updated', {
+      bookingId,
+      jobNumber: booking.jobNumber,
+      etaAt: etaAt.toISOString(),
+      message,
+    });
+    await notifyUser(booking.userId, 'booking_eta_updated', 'Arrival Time Updated', message, {
+      bookingId,
+      jobNumber: booking.jobNumber,
       etaAt: etaAt.toISOString(),
     });
   }
@@ -510,6 +556,12 @@ export const extendEtaByStaff = async (
   reason: string,
 ) => {
   const etaAt = new Date(Date.now() + minutes * MIN);
+  const current = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { originalEtaAt: true, riderEtaAt: true, rider: { select: { zoneId: true } } },
+  });
+  if (!current) throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  await assertWithinEtaCap(current, etaAt, current.rider?.zoneId ?? undefined);
   await applyNewEta(bookingId, etaAt, { type: 'staff', id: staffId }, JOB_EVENT.etaSet, {
     minutes,
     reason,
@@ -728,8 +780,41 @@ export const resumeReassignment = async (
 ) => {
   const validityMs =
     Number(await getSetting('dispatch.matchingValidityMinutes')) * MIN;
+  const maxResumes = Number(await getSetting('dispatch.maxResumesPerJob'));
   const now = new Date();
+  let newExpiresAt: Date | null = null;
   const resumed = await transactionWithRetry(async tx => {
+    const current = await tx.booking.findFirst({
+      where: { id: bookingId, status: 'pending', riderId: null, riderSearchStatus: SEARCH_PAUSED },
+      select: { resumeCount: true, pauseHistory: true, riderSearchExpiresAt: true },
+    });
+    if (!current) return false;
+    // CD-73: no indefinite postponement; after the limit staff can only cancel.
+    if (current.resumeCount >= maxResumes) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `This job was already resumed ${current.resumeCount} time(s), the limit. Cancel it instead; any payment is refunded automatically.`,
+        '',
+        'RESUME_LIMIT',
+      );
+    }
+    newExpiresAt = extendValidity
+      ? new Date(now.getTime() + validityMs)
+      : current.riderSearchExpiresAt;
+    // Append-only log: the last open entry is completed, never removed.
+    const history = [...(current.pauseHistory as Record<string, unknown>[])];
+    const last = history.length - 1;
+    const entry = {
+      resumedAt: now.toISOString(),
+      resumedById: staffId,
+      note,
+      newExpiresAt: newExpiresAt ? (newExpiresAt as Date).toISOString() : null,
+    };
+    if (last >= 0 && !history[last].resumedAt && !history[last].cancelledAt) {
+      history[last] = { ...history[last], ...entry };
+    } else {
+      history.push({ pausedAt: null, reason: null, droppedRiderIds: [], ...entry });
+    }
     const { count } = await tx.booking.updateMany({
       where: {
         id: bookingId,
@@ -738,6 +823,8 @@ export const resumeReassignment = async (
         riderSearchStatus: SEARCH_PAUSED,
       },
       data: {
+        resumeCount: { increment: 1 },
+        pauseHistory: { set: history as never },
         riderSearchStatus: 'active',
         nextRiderSearchAt: now,
         riderSearchLockUntil: null,
@@ -762,6 +849,24 @@ export const resumeReassignment = async (
   if (!resumed) {
     throw new AppError(httpStatus.CONFLICT, 'This job is not waiting for review');
   }
+  // CD-73: tell the customer the revised waiting period.
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { userId: true, jobNumber: true, riderSearchExpiresAt: true },
+  });
+  if (booking) {
+    const expires = (newExpiresAt as Date | null) ?? booking.riderSearchExpiresAt;
+    const message = expires
+      ? `We are looking for a rider again. We will keep searching until ${expires.toISOString()}.`
+      : 'We are looking for a rider again.';
+    const payload = {
+      bookingId,
+      jobNumber: booking.jobNumber,
+      riderSearchExpiresAt: expires ? expires.toISOString() : null,
+    };
+    emitToUser(booking.userId, 'booking:search-resumed', { ...payload, message });
+    await notifyUser(booking.userId, 'booking_search_resumed', 'Searching Again', message, payload);
+  }
   return { bookingId };
 };
 
@@ -773,6 +878,21 @@ export const cancelPausedJob = async (
 ) => {
   const now = new Date();
   const cancelled = await transactionWithRetry(async tx => {
+    const current = await tx.booking.findFirst({
+      where: { id: bookingId, status: 'pending', riderId: null, riderSearchStatus: SEARCH_PAUSED },
+      select: { pauseHistory: true },
+    });
+    if (!current) return false;
+    const history = [...(current.pauseHistory as Record<string, unknown>[])];
+    const last = history.length - 1;
+    if (last >= 0 && !history[last].resumedAt && !history[last].cancelledAt) {
+      history[last] = {
+        ...history[last],
+        cancelledAt: now.toISOString(),
+        cancelledById: staffId,
+        note: reason,
+      };
+    }
     const { count } = await tx.booking.updateMany({
       where: {
         id: bookingId,
@@ -786,6 +906,7 @@ export const cancelPausedJob = async (
         cancellationReason: reason,
         riderSearchStatus: 'cancelled',
         nextRiderSearchAt: null,
+        pauseHistory: { set: history as never },
       },
     });
     if (count !== 1) return false;

@@ -18,7 +18,12 @@ export const CHECK = {
   noPhoto: 'NO_PHOTO',
   outsideGeofenceAtPhoto: 'OUTSIDE_GEOFENCE_AT_PHOTO',
   shortDwell: 'SHORT_DWELL',
+  // Old rows only (before P1-DSP-9 a late upload was STALE_ARRIVAL).
   staleArrival: 'STALE_ARRIVAL',
+  // CD-75: a late upload whose photo was taken on time (likely connectivity)
+  // versus late evidence (possible violation). Both are minor, for review.
+  lateUploadCapturedOnTime: 'LATE_UPLOAD_CAPTURED_ON_TIME',
+  lateEvidence: 'LATE_EVIDENCE',
   mockLocation: 'MOCK_LOCATION',
 } as const;
 

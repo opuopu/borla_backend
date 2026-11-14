@@ -106,7 +106,7 @@ describe('evaluateRidersForJob', () => {
       { id: 'b1', riderId: id(1), status: 'payment_collected', bagCount: 9, binQuantity: 9, jobNumber: null },
     ]);
     const [r] = (await evaluateRidersForJob(job)).riders;
-    expect(r).toMatchObject({ state: 'available', loadBags: 9, eligible: false, reasons: ['OVER_CAPACITY', 'OVER_WEIGHT', 'OVER_VOLUME'] });
+    expect(r).toMatchObject({ state: 'available', loadBags: 9, eligible: false, reasons: ['OVER_CAPACITY'], effectiveBags: 10, bindingLimit: 'policy' });
 
     clearSettingsCache();
     settings([
@@ -116,6 +116,24 @@ describe('evaluateRidersForJob', () => {
     ]);
     const [again] = (await evaluateRidersForJob(job)).riders;
     expect(again.eligible).toBe(true);
+  });
+
+  it('CD-74: a per-rider rating lowers the effective bag limit, names the binding limit; vehicle full excludes', async () => {
+    db.user.findMany.mockResolvedValue([
+      rider(id(1), { vehicleCargoVolumeL: 300 }),
+      rider(id(2), { vehicleRatedPayloadKg: 26 }),
+      rider(id(3), { vehicleMaxBags: 1 }),
+      rider(id(4), { vehicleFullAt: new Date() }),
+    ]);
+    db.booking.findMany.mockResolvedValue([
+      { id: 'b1', riderId: id(1), status: 'payment_collected', bagCount: 2, binQuantity: 2, jobNumber: null },
+      { id: 'b2', riderId: id(2), status: 'payment_collected', bagCount: 1, binQuantity: 1, jobNumber: null },
+    ]);
+    const byId = Object.fromEntries((await evaluateRidersForJob(job)).riders.map(r => [r.riderId, r]));
+    expect(byId[id(1)]).toMatchObject({ effectiveBags: 3, bindingLimit: 'volume', eligible: false, reasons: ['OVER_VOLUME'] });
+    expect(byId[id(2)]).toMatchObject({ effectiveBags: 2, bindingLimit: 'payload', eligible: false, reasons: ['OVER_WEIGHT'] });
+    expect(byId[id(3)]).toMatchObject({ effectiveBags: 1, bindingLimit: 'physical', reasons: ['OVER_CAPACITY'] });
+    expect(byId[id(4)].reasons).toContain('VEHICLE_FULL');
   });
 
   it('applies the ledger wallet gate only when it is on: LOW_WALLET, DEBT_LIMIT, CASH_EXPOSURE', async () => {

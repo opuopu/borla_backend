@@ -2,6 +2,7 @@ import { Router } from 'express';
 import auth from '../../middleware/auth';
 import validateRequest from '../../middleware/validateRequest';
 import { ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
+import { requirePermission } from '../access/access.middleware';
 import { dispatchControllers } from './dispatch.controller';
 import { dispatchValidations } from './dispatch.validation';
 
@@ -15,6 +16,12 @@ router.patch(
   auth(USER_ROLE.rider),
   validateRequest(dispatchValidations.setAvailabilityZodSchema),
   dispatchControllers.setMyState,
+);
+router.patch(
+  '/me/vehicle-full',
+  auth(USER_ROLE.rider),
+  validateRequest(dispatchValidations.vehicleFullZodSchema),
+  dispatchControllers.setMyVehicleFull,
 );
 router.get(
   '/riders/:id/state',
@@ -71,7 +78,8 @@ router.patch(
 );
 router.patch(
   '/jobs/:id/resume',
-  auth(...ADMIN_ROLES),
+  // CD-73: the authorising staff member must hold the dispatch permission.
+  requirePermission('jobs.assign:do'),
   validateRequest(dispatchValidations.resumeZodSchema),
   dispatchControllers.resumeJob,
 );

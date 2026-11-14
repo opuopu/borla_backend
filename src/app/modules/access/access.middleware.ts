@@ -5,6 +5,9 @@ import auth from '../../middleware/auth';
 import prisma from '../../shared/prisma';
 import catchAsync from '../../utils/catchAsync';
 import { ADMIN_ROLES } from '../users/user.constants';
+import { getSetting } from '../settings/settings.service';
+import { twoFactorServices } from '../auth/twofactor.service';
+import { TWO_FACTOR_PERMISSIONS } from './access.constants';
 import { Access, accessServices, hasAnyPermission } from './access.service';
 
 /** The resolved access of the signed-in staff user (set by requirePermission). */
@@ -39,12 +42,51 @@ export const requirePermission = (...keys: string[]): RequestHandler => {
       if (!hasAnyPermission(access, keys)) {
         throw new AppError(httpStatus.FORBIDDEN, 'You do not have permission for this');
       }
+      // P2-SEC-1 (CD-65): money and approval permissions need a 2FA session.
+      // The route needs it when every permission that lets this user in is on
+      // the list (a user who gets in on another permission is unaffected).
+      const granted = keys.filter(k => access.permissions.has(k));
+      if (
+        granted.every(k => TWO_FACTOR_PERMISSIONS.has(k)) &&
+        (await getSetting('security.staffTwoFactorEnforced'))
+      ) {
+        const mfa = (req.user as { mfa?: boolean }).mfa === true;
+        // The claim only counts while 2FA is still on for the user (a reset ends it).
+        if (!mfa || !(await twoFactorServices.isEnabled(userId))) {
+          throw new AppError(
+            httpStatus.FORBIDDEN,
+            'Two-factor authentication is required for this action',
+            '',
+            'TWO_FACTOR_REQUIRED',
+          );
+        }
+      }
       res.locals.access = access;
       next();
     },
   );
   return (req, res, next) =>
     signIn(req, res, err => (err ? next(err) : check(req, res, next)));
+};
+
+/**
+ * 2FA check for a request that is already signed in (CD-65): the token needs
+ * `mfa` and 2FA must still be on for the user, while enforcement is on. For
+ * routes whose permission is only known after the request is read (approvals,
+ * settings proposals).
+ */
+export const assertTwoFactorSession = async (req: Request) => {
+  if (!(await getSetting('security.staffTwoFactorEnforced'))) return;
+  const userId = (req.user as { userId: string }).userId;
+  const mfa = (req.user as { mfa?: boolean }).mfa === true;
+  if (!mfa || !(await twoFactorServices.isEnabled(userId))) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Two-factor authentication is required for this action',
+      '',
+      'TWO_FACTOR_REQUIRED',
+    );
+  }
 };
 
 /** Same as requirePermission but only resolves access (any staff member). */

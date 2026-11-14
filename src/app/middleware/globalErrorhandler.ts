@@ -128,6 +128,8 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
     errorSources: errorSources,
   };
 
+  if (err instanceof AppError && err.code) response.code = err.code;
+
   // Only include stack trace and error object in development
   if (config.NODE_ENV === 'development') {
     response.stack = err?.stack;

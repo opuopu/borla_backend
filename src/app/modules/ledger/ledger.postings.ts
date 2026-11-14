@@ -681,7 +681,9 @@ export const postRiderCommissionWriteOff = async (
       { account: platformAccount(ACCOUNT.badDebtExpense), side: 'DEBIT', amountPesewas: a.commissionOutstandingPesewas },
       { account: riderAccount(ACCOUNT.commissionReceivable, a.riderId), side: 'CREDIT', amountPesewas: a.commissionOutstandingPesewas },
     ],
-    bookingId: p.bookingId,
+    // The allocation's own bookingId: equal to p.bookingId for a job, and the
+    // legacy wallet id for a legacy debt row ("legacy:<walletId>", P1-MON-7).
+    bookingId: a.bookingId,
     riderId: a.riderId,
     actor: p.actor,
     data: { approvalId: p.approvalId },

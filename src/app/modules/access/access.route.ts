@@ -4,6 +4,7 @@ import validateRequest from '../../middleware/validateRequest';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission, resolveStaffAccess } from './access.middleware';
+import { twoFactorServices } from '../auth/twofactor.service';
 import { accessServices } from './access.service';
 import { accessValidations } from './access.validation';
 
@@ -72,6 +73,27 @@ router.put(
       statusCode: httpStatus.OK,
       success: true,
       message: 'Profiles assigned successfully',
+      data: result,
+    });
+  }),
+);
+
+// P2-SEC-1: lost device. SYS clears another user's 2FA (never their own).
+router.post(
+  '/staff/:userId/2fa-reset',
+  requirePermission('admin.staff:do'),
+  validateRequest(accessValidations.twoFactorResetZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const result = await twoFactorServices.reset(
+      String(req.params.userId),
+      actorOf(req),
+      getAccess(res),
+      req.body?.reason,
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Two-factor authentication reset',
       data: result,
     });
   }),

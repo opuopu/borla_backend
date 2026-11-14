@@ -20,6 +20,15 @@ const signup = catchAsync(async (req: Request, res: Response) => {
 // login
 const login = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.login(req.body, req);
+  // P2-SEC-1: a 2FA challenge carries no tokens and sets no cookies.
+  if ('twoFactorRequired' in result) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Two-factor authentication required',
+      data: result,
+    });
+  }
   const { refreshToken } = result;
   const cookieOptions: any = {
     secure: false,
@@ -40,6 +49,27 @@ const login = catchAsync(async (req: Request, res: Response) => {
     data: result,
   });
 });
+// P2-SEC-1: second step of a staff login; same response as a normal login.
+const verifyTwoFactor = catchAsync(async (req: Request, res: Response) => {
+  const result = await authServices.verifyTwoFactorLogin(req.body, req);
+  const cookieOptions: any = {
+    secure: false,
+    httpOnly: true,
+    maxAge: 31536000000,
+  };
+  if (config.NODE_ENV === 'production') {
+    cookieOptions.sameSite = 'none';
+  }
+  res.cookie('refreshToken', result.refreshToken, cookieOptions);
+  res.cookie('token', result.refreshToken, cookieOptions);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Logged in successfully',
+    data: result,
+  });
+});
+
 const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.registerWithGoogle(req.body, req);
   const { refreshToken } = result;
@@ -152,6 +182,7 @@ export const authControllers = {
   logout,
   signup,
   login,
+  verifyTwoFactor,
   changePassword,
   forgotPassword,
   resetPassword,

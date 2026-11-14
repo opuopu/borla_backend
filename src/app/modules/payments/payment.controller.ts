@@ -5,6 +5,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { paymentServices } from './payment.service';
+import { hubtelCallbackRefs } from './payment.callback';
 import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
@@ -83,11 +84,13 @@ const initiatePayment = catchAsync(async (req: Request, res: Response) => {
 const handleBookingCallback = catchAsync(
   async (req: Request, res: Response) => {
     console.log('Payment callback:', summariseProviderPayload(req.body));
-    // 1. Extract data from Hubtel's payload
-    const { ResponseCode, Data, Message } = req.body;
-    const clientReference = Data?.ClientReference;
+    // 1. Extract data from Hubtel's payload (wrapped in Data or flat, see
+    // payment.callback.ts). Only the reference is used; Hubtel decides.
+    const cb = hubtelCallbackRefs(req.body);
+    const clientReference = cb.clientReference;
+    const Message = cb.message;
     // 0000 = Success
-    if (ResponseCode === '0000') {
+    if (cb.responseCode === '0000' || /^(success|paid)$/i.test(cb.status ?? '')) {
       if (!clientReference) {
         console.error(
           'Callback received success but no ClientReference found in Data',
@@ -99,7 +102,7 @@ const handleBookingCallback = catchAsync(
       // the payment settles (once) only if Hubtel confirms Paid for the
       // amount we charged.
       const verified = await paymentServices.syncTransactionStatus(clientReference, {
-        checkoutId: Data?.CheckoutId,
+        fromCallback: true,
       });
       const result = verified.settlement ?? { settled: false as const, reason: verified.status };
       if (!result.settled) {
@@ -145,7 +148,7 @@ const handleBookingCallback = catchAsync(
       // payment is marked failed only when Hubtel's status check says it was
       // not paid; a failure never overwrites a success.
       const verified = clientReference
-        ? await paymentServices.syncTransactionStatus(clientReference)
+        ? await paymentServices.syncTransactionStatus(clientReference, { fromCallback: true })
         : null;
       const notPaid = verified?.status === 'Unpaid' || verified?.status === 'Failed';
       const moved = clientReference && notPaid
@@ -226,10 +229,14 @@ const initiateRefund = catchAsync(async (_req: Request, res: Response) => {
 const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
   console.log('Refund callback:', summariseProviderPayload(req.body));
 
-  const { responseCode, data, message } = req.body;
-  // responseCode "0000" means the refund is complete
-  if (responseCode === '0000' && data?.orderId) {
-    const orderId = data.orderId;
+  // Hubtel has not yet shared a refund failure callback (2026-11-14), so any
+  // callback that names an order only triggers the status check below; the
+  // refund completes only when the payment's status check reads `Refunded`.
+  const cb = hubtelCallbackRefs(req.body);
+  const responseCode = cb.responseCode;
+  const message = cb.message;
+  const orderId = cb.orderId ?? cb.checkoutId;
+  if (orderId) {
 
     // Find the original transaction using the SalesInvoiceId (orderId)
     const transaction = await prisma.transaction.findFirst({
@@ -260,7 +267,7 @@ const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
     }
   } else {
     console.warn(
-      `Refund callback returned non-success: ${responseCode} - ${message}`,
+      `Refund callback without an order id: ${responseCode} - ${message}`,
     );
   }
 

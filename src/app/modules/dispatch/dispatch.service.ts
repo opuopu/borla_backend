@@ -20,6 +20,8 @@ import {
   EXCLUSION,
   ON_BOARD_STATUSES,
   RIDER_STATE_EVENT,
+  VEHICLE_FULL_CLEARED_EVENT,
+  VEHICLE_FULL_EVENT,
   TExclusion,
   TRANSFER_STATUSES,
   TRiderAvailability,
@@ -46,6 +48,11 @@ const riderSelect = {
   onlineStatus: true,
   riderAvailability: true,
   vehicleType: true,
+  // P1-DSP-8 (CD-74): per-vehicle ratings (only lower the type limits) and "full".
+  vehicleRatedPayloadKg: true,
+  vehicleCargoVolumeL: true,
+  vehicleMaxBags: true,
+  vehicleFullAt: true,
   location: true,
   zone: { select: { id: true, name: true, isDeleted: true, boundary: true } },
 } satisfies Prisma.UserSelect;
@@ -249,6 +256,7 @@ export const deriveRiderState = (rider: TRiderRow, ctx: TContext) => {
   const transfer = jobs.some(j => has(j, TRANSFER_STATUSES));
   const collecting = jobs.some(j => has(j, COLLECTING_STATUSES));
   const assigned = jobs.some(j => has(j, ASSIGNED_STATUSES));
+  if (rider.vehicleFullAt) reasons.push(EXCLUSION.vehicleFull);
   if (transfer) reasons.push(EXCLUSION.transferBound);
   if (collecting) reasons.push(EXCLUSION.collecting);
   if (assigned) reasons.push(EXCLUSION.assigned);
@@ -303,10 +311,62 @@ export const deriveRiderState = (rider: TRiderRow, ctx: TContext) => {
   };
 };
 
-/** The rider's vehicle limits (default limits when the type is unknown). */
-const limitsFor = (rider: TRiderRow, ctx: TContext): TLimits =>
+/** The vehicle-type limits (default limits when the type is unknown). */
+const typeLimitsFor = (
+  rider: Pick<TRiderRow, 'vehicleType'>,
+  ctx: TContext,
+): TLimits =>
   ctx.limits[normaliseVehicleType(rider.vehicleType) ?? 'default'] ??
   ctx.limits.default;
+
+export type TBindingLimit = 'policy' | 'volume' | 'payload' | 'physical';
+
+type TRatedRider = Pick<
+  TRiderRow,
+  | 'vehicleType'
+  | 'vehicleRatedPayloadKg'
+  | 'vehicleCargoVolumeL'
+  | 'vehicleMaxBags'
+>;
+
+/**
+ * CD-74: the one bag limit used everywhere (matching, accept, the recheck in
+ * the accept transaction): the lowest of the policy bag count of the vehicle
+ * type, vehicle volume / bag volume, rated payload / bag weight and the
+ * vehicle's physical bag configuration. Per-rider ratings only lower the type
+ * values. These are nominal planning capacities, not verified safe loads.
+ * Ties go to the earlier name in the order policy, physical, volume, payload.
+ */
+export const effectiveLimit = (rider: TRatedRider, ctx: TContext) => {
+  const limits = typeLimitsFor(rider, ctx);
+  const volume = Math.min(limits.volumeLitres, rider.vehicleCargoVolumeL ?? Infinity);
+  const payload = Math.min(limits.weightKg, rider.vehicleRatedPayloadKg ?? Infinity);
+  const candidates: [TBindingLimit, number][] = [
+    ['policy', limits.bags],
+    ['physical', rider.vehicleMaxBags ?? Infinity],
+    ['volume', Math.floor(volume / ctx.bagVolumeLitres)],
+    ['payload', Math.floor(payload / ctx.bagWeightKg)],
+  ];
+  let [bindingLimit, effectiveBags] = candidates[0];
+  for (const [name, n] of candidates.slice(1)) {
+    if (n < effectiveBags) {
+      bindingLimit = name;
+      effectiveBags = n;
+    }
+  }
+  return { ...limits, effectiveBags: Math.max(0, effectiveBags), bindingLimit };
+};
+
+/** The exclusion code that names the binding limit. */
+const capacityExclusion = (binding: TBindingLimit): TExclusion =>
+  binding === 'volume'
+    ? EXCLUSION.overVolume
+    : binding === 'payload'
+      ? EXCLUSION.overWeight
+      : EXCLUSION.overCapacity;
+
+/** The rider's vehicle limits including the effective bag limit. */
+const limitsFor = (rider: TRatedRider, ctx: TContext) => effectiveLimit(rider, ctx);
 
 /** Full pipeline for one rider and one job: every failing check is listed. */
 const evaluate = (rider: TRiderRow, job: TJobForDispatch, ctx: TContext) => {
@@ -334,17 +394,10 @@ const evaluate = (rider: TRiderRow, job: TJobForDispatch, ctx: TContext) => {
     }
   }
   const bags = jobBags(job);
+  // CD-74: one effective bag limit; the reason names the limit that binds.
   const limit = limitsFor(rider, ctx);
-  if (derived.loadBags + bags > limit.bags) {
-    reasons.push(EXCLUSION.overCapacity);
-  }
-  // CD-49: bags are not the only limit. Weight and volume are planned from
-  // the standard bag (a declared kilogram figure is not trusted here).
-  if ((derived.loadBags + bags) * ctx.bagWeightKg > limit.weightKg) {
-    reasons.push(EXCLUSION.overWeight);
-  }
-  if ((derived.loadBags + bags) * ctx.bagVolumeLitres > limit.volumeLitres) {
-    reasons.push(EXCLUSION.overVolume);
+  if (derived.loadBags + bags > limit.effectiveBags) {
+    reasons.push(capacityExclusion(limit.bindingLimit));
   }
 
   const riderPoint = coordinatesOf(rider.location);
@@ -369,6 +422,8 @@ const evaluate = (rider: TRiderRow, job: TJobForDispatch, ctx: TContext) => {
     reasons,
     distanceKm,
     loadBags: derived.loadBags,
+    effectiveBags: limit.effectiveBags,
+    bindingLimit: limit.bindingLimit,
     walletPesewas: derived.walletPesewas,
   };
 };
@@ -436,8 +491,9 @@ const EXCLUSION_MESSAGE: Record<TExclusion, string> = {
     'the commission on this cash job would take your operating wallet below the minimum; top up to accept it',
   DEBT_LIMIT: 'you owe more commission than allowed; top up to settle it before taking new jobs',
   OVER_CAPACITY: 'this job does not fit your remaining vehicle capacity',
-  OVER_WEIGHT: 'this job would exceed the safe weight for your vehicle',
-  OVER_VOLUME: 'this job would exceed the safe volume for your vehicle',
+  OVER_WEIGHT: 'this job would exceed the planned payload of your vehicle',
+  OVER_VOLUME: 'this job would exceed the planned volume of your vehicle',
+  VEHICLE_FULL: 'you marked your vehicle full; empty it at the disposal site first',
 };
 
 /**
@@ -465,7 +521,8 @@ export const assertRiderCanTakeJob = async (
         .join('; ')} (${result.reasons.join(', ')})`,
     );
   }
-  return { capacityBags: limitsFor(rider, ctx).bags };
+  const limit = limitsFor(rider, ctx);
+  return { capacityBags: limit.effectiveBags, bindingLimit: limit.bindingLimit };
 };
 
 /**
@@ -479,11 +536,33 @@ export const recheckRiderInTransaction = async (
   job: TJobForDispatch,
   capacityBags: number,
 ) => {
-  await tx.user.update({
+  const row = await tx.user.update({
     where: { id: riderId },
     data: { riderStateChangedAt: new Date() },
-    select: { id: true },
+    select: {
+      id: true,
+      vehicleType: true,
+      vehicleRatedPayloadKg: true,
+      vehicleCargoVolumeL: true,
+      vehicleMaxBags: true,
+      vehicleFullAt: true,
+    },
   });
+  // CD-74: the same effective limit as matching and accept, read again inside
+  // the transaction so a rating or "full" change in between is honoured.
+  let limitBags = capacityBags;
+  let binding: TBindingLimit = 'policy';
+  if (row) {
+    if (row.vehicleFullAt) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `You cannot accept this job: ${EXCLUSION_MESSAGE.VEHICLE_FULL} (VEHICLE_FULL)`,
+      );
+    }
+    const eff = effectiveLimit(row, await loadContext([]));
+    limitBags = eff.effectiveBags;
+    binding = eff.bindingLimit;
+  }
   const others = await tx.booking.findMany({
     where: {
       riderId,
@@ -499,10 +578,11 @@ export const recheckRiderInTransaction = async (
     );
   }
   const load = others.reduce((sum, j) => sum + jobBags(j), 0);
-  if (load + jobBags(job) > capacityBags) {
+  if (load + jobBags(job) > limitBags) {
+    const code = capacityExclusion(binding);
     throw new AppError(
       httpStatus.CONFLICT,
-      `You cannot accept this job: ${EXCLUSION_MESSAGE.OVER_CAPACITY} (OVER_CAPACITY)`,
+      `You cannot accept this job: ${EXCLUSION_MESSAGE[code]} (${code})`,
     );
   }
 };
@@ -525,9 +605,18 @@ export const getRiderState = async (riderId: string) => {
     online: derived.online,
     zone: rider.zone ? { id: rider.zone.id, name: rider.zone.name } : null,
     loadBags: derived.loadBags,
-    capacityBags: limitsFor(rider, ctx).bags,
+    capacityBags: limitsFor(rider, ctx).effectiveBags,
+    effectiveBags: limitsFor(rider, ctx).effectiveBags,
+    bindingLimit: limitsFor(rider, ctx).bindingLimit,
+    vehicleFull: !!rider.vehicleFullAt,
+    vehicleFullAt: rider.vehicleFullAt,
+    vehicleRatings: {
+      ratedPayloadKg: rider.vehicleRatedPayloadKg,
+      cargoVolumeL: rider.vehicleCargoVolumeL,
+      maxBags: rider.vehicleMaxBags,
+    },
     vehicleType: normaliseVehicleType(rider.vehicleType),
-    limits: limitsFor(rider, ctx),
+    limits: typeLimitsFor(rider, ctx),
     walletGateEnabled: ctx.walletGateEnabled,
     walletPesewas: derived.walletPesewas,
     minimumBalancePesewas: ctx.minimumBalancePesewas,
@@ -586,6 +675,53 @@ export const setRiderVehicleType = async (
   return getRiderState(riderId);
 };
 
+/** The rider marks the vehicle full (or not full). Clears when a disposal trip completes. */
+export const setVehicleFull = async (riderId: string, full: boolean) => {
+  const updated = await prisma.user.updateMany({
+    where: { id: riderId, role: 'rider', isDeleted: false },
+    data: { vehicleFullAt: full ? new Date() : null, riderStateChangedAt: new Date() },
+  });
+  if (updated.count !== 1) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  }
+  await announceVehicleFull(riderId, full);
+  return getRiderState(riderId);
+};
+
+/** Event to the admin map room (also used when a disposal trip clears the flag). */
+export const announceVehicleFull = async (riderId: string, full: boolean) => {
+  const view = await getRiderState(riderId).catch(() => null);
+  emitToRooms(
+    [REALTIME_MONITOR_ADMINS_ROOM],
+    full ? VEHICLE_FULL_EVENT : VEHICLE_FULL_CLEARED_EVENT,
+    {
+      id: riderId,
+      state: view?.state ?? null,
+      reasons: view?.reasons ?? [],
+      timestamp: new Date().toISOString(),
+    },
+  );
+};
+
+/** Staff set the rider's vehicle ratings (null clears one). */
+export const setRiderVehicleRatings = async (
+  riderId: string,
+  ratings: {
+    vehicleRatedPayloadKg?: number | null;
+    vehicleCargoVolumeL?: number | null;
+    vehicleMaxBags?: number | null;
+  },
+) => {
+  const updated = await prisma.user.updateMany({
+    where: { id: riderId, role: 'rider', isDeleted: false },
+    data: { ...ratings, riderStateChangedAt: new Date() },
+  });
+  if (updated.count !== 1) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  }
+  return getRiderState(riderId);
+};
+
 /** Operations: why each rider in the pickup's zone is or is not eligible. */
 export const explainJobEligibility = async (bookingId: string) => {
   const booking = await prisma.booking.findUnique({
@@ -622,5 +758,8 @@ export const dispatchServices = {
   getRiderState,
   setRiderAvailability,
   setRiderVehicleType,
+  setRiderVehicleRatings,
+  setVehicleFull,
+  announceVehicleFull,
   explainJobEligibility,
 };

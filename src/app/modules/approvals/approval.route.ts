@@ -4,9 +4,15 @@ import httpStatus from 'http-status';
 import validateRequest from '../../middleware/validateRequest';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { getAccess, resolveStaffAccess } from '../access/access.middleware';
+import { assertTwoFactorSession, getAccess, resolveStaffAccess } from '../access/access.middleware';
+import AppError from '../../error/AppError';
+import { GOVERNANCE_CLASSES } from '../settings/settings.constants';
 import { approvalServices } from './approval.service';
 import { approvalValidations } from './approval.validation';
+
+const SETTING_APPROVAL_TYPES = new Set<string>(
+  Object.values(GOVERNANCE_CLASSES).map(c => c.approvalType),
+);
 
 const router = Router();
 
@@ -62,6 +68,14 @@ router.post(
   '/',
   validateRequest(approvalValidations.createApprovalZodSchema),
   catchAsync(async (req: Request, res: Response) => {
+    // Setting changes are prepared through POST /settings/:key/propose (it
+    // validates the value and zone and fixes the payload shape).
+    if (SETTING_APPROVAL_TYPES.has(req.body.type)) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Use POST /settings/:key/propose for setting changes',
+      );
+    }
     const header = req.headers['idempotency-key'];
     const key =
       (Array.isArray(header) ? header[0] : header) ?? req.body.idempotencyKey ?? randomUUID();
@@ -94,6 +108,8 @@ router.get(
 
 const decision = (kind: 'approve' | 'reject') =>
   catchAsync(async (req: Request, res: Response) => {
+    // Every approval permission needs a 2FA session (CD-65).
+    await assertTwoFactorSession(req);
     const data = await approvalServices.decide(
       String(req.params.id),
       kind,
@@ -135,6 +151,7 @@ router.post(
   '/:id/execute',
   validateRequest(approvalValidations.idParamZodSchema),
   catchAsync(async (req: Request, res: Response) => {
+    await assertTwoFactorSession(req);
     sendResponse(res, {
       statusCode: httpStatus.OK,
       success: true,

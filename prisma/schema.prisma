@@ -100,6 +100,12 @@ model User {
   // so two accepts by one rider conflict and are serialised.
   riderStateChangedAt DateTime?
   vehicleType         String? // P1-DSP-5: tricycle, motorbike, pickup, van (capacity limits per type)
+  // P1-DSP-8 (CD-74): per-vehicle ratings set by Fleet staff (only lower the type
+  // limits; nominal planning capacities) and the rider's "vehicle full" flag.
+  vehicleRatedPayloadKg Int?
+  vehicleCargoVolumeL   Int?
+  vehicleMaxBags        Int?
+  vehicleFullAt         DateTime?
   expireAt            DateTime?          @default(now())
   isDeleted           Boolean            @default(false)
 
@@ -556,6 +562,10 @@ model SystemSetting {
   reason        String
   changedById   String   @db.ObjectId
   changedByRole String
+  // P2-PRC-2: set when the version was published by an approved request
+  // (changedById is then the approver, proposedById the maker).
+  approvalRequestId String?  @db.ObjectId
+  proposedById      String?  @db.ObjectId
   createdAt     DateTime @default(now())
 
   @@unique([key, zoneKey, version])
@@ -745,6 +755,15 @@ model Booking {
   reassignmentPausedAt           DateTime?
   reassignmentPauseReason        String?
   riderSearchLockUntil           DateTime?
+  // P1-DSP-6 (CD-72): GPS movement evidence while `accepted`. Evidence only; the
+  // cancel stage still follows the 2-minute policy proxy.
+  riderAcceptLocation            Json?
+  riderFirstMovedAt              DateTime?
+  riderMovedDistanceM            Int?
+  // P1-DSP-7 (CD-73): first ETA (never changed), resume count, append-only pause log.
+  originalEtaAt                  DateTime?
+  resumeCount                    Int       @default(0)
+  pauseHistory                   Json[]
 
   // Timestamps
   requestedAt        DateTime  @default(now())
@@ -862,6 +881,28 @@ model StaffAccess {
   updatedAt       DateTime @updatedAt
 
   @@map("staff_access")
+}
+
+// P2-SEC-1 (CD-65): staff TOTP 2FA. The secret is AES-256-GCM encrypted;
+// recovery codes are stored as salted hashes. failedAttempts counts wrong codes
+// (atomic reservation before checking) and locks 2FA for a while at the limit.
+model TwoFactor {
+  id               String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId           String    @unique @db.ObjectId
+  secretEnc        String?
+  pendingSecretEnc String?
+  enabled          Boolean   @default(false)
+  recoveryCodes    String[]  @default([])
+  recoveryVersion  Int       @default(0)
+  lastUsedStep     Int       @default(0)
+  failedAttempts   Int       @default(0)
+  lockedUntil      DateTime?
+  challengeJti     String?
+  enabledAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@map("two_factor")
 }
 
 // P1-FND-3: append-only audit log. Written by audit.record(); there is no
@@ -1139,6 +1180,11 @@ model DisposalTrip {
   geofenceRadiusM       Int
   photoUrl              String?
   photoAt               DateTime?
+  // P1-DSP-9 (CD-75): evidence timing. photoAt/photoUploadedAt = server time.
+  photoUploadedAt       DateTime?
+  photoCapturedAt       DateTime? // device capture time corrected by the clock offset
+  photoLocation         Json?
+  deviceClockOffsetS    Int?
   receiptUrl            String?
   receiptAt             DateTime?
   validation            Json?
@@ -1194,4 +1240,37 @@ model ScheduledRun {
 
   @@index([kind, startedAt])
   @@map("scheduled_runs")
+}
+
+// P1-MON-7 / CD-76: one Finance review per legacy (pre-ledger) wallet. The
+// migration creates the row and posts nothing; a Finance maker classifies the
+// balance, a checker approves (ledger.legacy_opening), and only then the
+// opening journal is posted.
+model LegacyBalanceReview {
+  id                     String    @id @map("_id") // legacy:<walletId>
+  walletId               String    @db.ObjectId
+  riderId                String    @db.ObjectId // wallet owner (users._id)
+  ownerRole              String? // users.role at migration time
+  currency               String    @default("GHS")
+  legacyBalancePesewas   Int // may be negative (commission debt)
+  conversionExact        Boolean   @default(true)
+  history                Json // totals from the legacy transactions (evidence)
+  unexplainedPesewas     Int       @default(0) // legacy balance - history-derived balance
+  legacyJournalId        String? // an opening journal posted by the old migration (must be reversed first)
+  status                 String    @default("pending_review") // pending_review, submitted, posted
+  classification         Json? // last submitted {earningsPesewas, depositsPesewas, heldPesewas, commissionOwedPesewas}
+  note                   String?
+  preparedById           String?   @db.ObjectId
+  preparedAt             DateTime?
+  approvalRequestId      String?
+  journalId              String?
+  postedAt               DateTime?
+  heldOutstandingPesewas Int       @default(0) // legacy held amount not yet released
+  releaseRequestIds      String[]
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([riderId])
+  @@map("legacy_balance_reviews")
 }

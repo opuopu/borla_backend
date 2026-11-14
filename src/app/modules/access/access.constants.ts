@@ -169,3 +169,32 @@ export const LEGACY_ACCOUNT_PROFILES: Record<string, ProfileCode> = {
 
 export const isProfileCode = (v: string): v is ProfileCode =>
   (PROFILES as readonly string[]).includes(v);
+
+// P2-SEC-1 (CD-65): permissions that need a 2FA-verified session. From the
+// spec: refunds, ledger correction, payouts, write-off, pricing, money settings
+// and privileged profiles at P/A/X level; every approval permission; risk
+// freeze, restriction and appeal at X level.
+const TWO_FACTOR_MONEY_RESOURCES = [
+  'refunds',
+  'ledger.correction',
+  'payouts.manual',
+  'payouts.writeoff',
+  'pricing.tariff',
+  'pricing.override',
+  'settings.money',
+  'admin.privileged',
+];
+const TWO_FACTOR_RISK_RESOURCES = ['risk.freeze', 'risk.restriction', 'risk.appeal'];
+
+export const TWO_FACTOR_PERMISSIONS: ReadonlySet<string> = new Set<string>([
+  ...TWO_FACTOR_MONEY_RESOURCES.flatMap(r => [
+    permissionKey(r, 'do'),
+    permissionKey(r, 'prepare'),
+    permissionKey(r, 'approve'),
+    permissionKey(r, 'approve_over_threshold'),
+  ]),
+  ...TWO_FACTOR_RISK_RESOURCES.map(r => permissionKey(r, 'do')),
+  ...ALL_PERMISSIONS.filter(
+    k => k.endsWith(':approve') || k.endsWith(':approve_over_threshold'),
+  ),
+]);

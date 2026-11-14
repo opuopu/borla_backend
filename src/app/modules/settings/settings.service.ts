@@ -12,7 +12,11 @@ import {
   SettingValue,
   isSettingKey,
 } from './settings.constants';
-import { IPublishSettingPayload, ISettingActor } from './settings.interface';
+import {
+  IPublishSettingPayload,
+  IPublishSettingOptions,
+  ISettingActor,
+} from './settings.interface';
 
 type SettingRow = {
   key: string;
@@ -259,14 +263,13 @@ const isUniqueViolation = (error: unknown) =>
   (error as { code?: string })?.code === 'P2002';
 
 /**
- * Publishes a new version. Never updates or deletes an earlier row. The value
- * is validated against the registry; effectiveFrom defaults to now and may be
- * in the future (scheduled) but not in the past.
+ * Checks a publish request exactly as publishSetting does (key, zone, value
+ * rule, effectiveFrom window) without writing. Used by the propose flow so a
+ * proposal that could never publish is refused up front.
  */
-const publishSetting = async (
+const validatePublish = async (
   rawKey: string,
-  payload: IPublishSettingPayload,
-  actor: ISettingActor,
+  payload: Pick<IPublishSettingPayload, 'value' | 'zoneId' | 'effectiveFrom'>,
 ) => {
   const key = assertKey(rawKey);
   const def = SETTINGS[key];
@@ -313,6 +316,38 @@ const publishSetting = async (
   if (key === 'payout.minimumAmount' || key === 'payout.maximumPerDay') {
     await assertPayoutPair(key, value as number, effectiveFrom);
   }
+  return { key, zoneId, value, effectiveFrom };
+};
+
+/** Newest stored version number of a key and zone (0 = never published). */
+const latestVersion = async (key: SettingKey, zoneId?: string) => {
+  const last = await prisma.systemSetting.findFirst({
+    where: { key, zoneKey: zoneKeyOf(zoneId) },
+    orderBy: { version: 'desc' },
+    select: { version: true },
+  });
+  return last?.version ?? 0;
+};
+
+/**
+ * Publishes a new version. Never updates or deletes an earlier row. The value
+ * is validated against the registry; effectiveFrom defaults to now and may be
+ * in the future (scheduled) but not in the past. Governance (who may call
+ * this for which key) is enforced by the caller: technical keys directly, the
+ * others only from an approved request (settings.governance.ts).
+ * `options.expectedVersion` refuses the publish when the newest version is
+ * not that one (approved proposals).
+ */
+const publishSetting = async (
+  rawKey: string,
+  payload: IPublishSettingPayload,
+  actor: ISettingActor,
+  options: IPublishSettingOptions = {},
+) => {
+  const { key, zoneId, value, effectiveFrom } = await validatePublish(
+    rawKey,
+    payload,
+  );
 
   const zoneKey = zoneKeyOf(zoneId);
   const previous = await resolveSetting(key, zoneId, effectiveFrom);
@@ -323,6 +358,17 @@ const publishSetting = async (
       orderBy: { version: 'desc' },
       select: { version: true },
     });
+    if (
+      options.expectedVersion !== undefined &&
+      (last?.version ?? 0) !== options.expectedVersion
+    ) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'The setting changed after this proposal was made; propose it again',
+        '',
+        'SETTING_VERSION_MOVED',
+      );
+    }
     try {
       const row = await prisma.systemSetting.create({
         data: {
@@ -335,6 +381,8 @@ const publishSetting = async (
           reason: payload.reason,
           changedById: actor.userId,
           changedByRole: actor.role,
+          approvalRequestId: options.approvalRequestId ?? null,
+          proposedById: options.proposedById ?? null,
         },
       });
       clearSettingsCache();
@@ -360,5 +408,7 @@ export const settingsServices = {
   listSettings,
   getHistory,
   publishSetting,
+  validatePublish,
+  latestVersion,
   clearSettingsCache,
 };

@@ -24,4 +24,17 @@ const deputyZodSchema = z.object({
     .strict(),
 });
 
-export const accessValidations = { assignZodSchema, deputyZodSchema };
+const twoFactorResetZodSchema = z.object({
+  params: z.object({ userId: objectId }),
+  body: z
+    .object({ reason: z.string().trim().min(5).max(500).optional() })
+    .strict()
+    .optional()
+    .default({}),
+});
+
+export const accessValidations = {
+  assignZodSchema,
+  deputyZodSchema,
+  twoFactorResetZodSchema,
+};

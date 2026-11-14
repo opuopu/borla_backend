@@ -15,6 +15,8 @@ import { registerApprovalExecutor } from '../approvals/approval.registry';
 import { moneyPostings } from './ledger.postings';
 import { PAYOUT_CHANNELS, payoutServices } from '../wallets/payout.service';
 import { settingsServices } from '../settings/settings.service';
+import { getAccess } from '../access/access.middleware';
+import { executeLegacyApproval, legacyBalanceServices } from './legacy.service';
 
 // P1-MON-2 / CD-15 / CD-55: approval executors. Corrections are reversals
 // (a replacement posting, if needed, is a separate request); write-offs need
@@ -87,6 +89,11 @@ registerApprovalExecutor('payout.writeoff', async ({ request, actor }) => {
     return r;
   });
 });
+
+// P1-MON-7 / CD-76: legacy wallet balance opening and held-amount release.
+registerApprovalExecutor('ledger.legacy_opening', executeLegacyApproval);
+registerApprovalExecutor('ledger.legacy_opening_override', executeLegacyApproval);
+registerApprovalExecutor('ledger.legacy_release', executeLegacyApproval);
 
 // P1-MON-2: ledger reads. Riders see their own balances; staff with
 // ledger.view see accounts, entries, allocations and the drift check.
@@ -330,6 +337,101 @@ router.get(
     ]);
     ok(res, 'Withdrawals retrieved successfully', items, { page: p, limit: l, total, totalPage: Math.ceil(total / l) });
   }),
+);
+
+// P1-MON-7 / CD-76: Finance review of legacy (pre-ledger) wallet balances.
+const legacyId = z.string().regex(/^legacy:[a-f\d]{24}$/i, 'Invalid review id');
+const staffOf = (req: Request) => ({
+  userId: (req.user as { userId: string }).userId,
+  role: req.user.role as string,
+  ip: req.ip ?? null,
+});
+const pesewas = z.number().int().min(0).max(100_000_000);
+
+router.get(
+  '/legacy-balances',
+  VIEW,
+  validateRequest(
+    z.object({
+      query: z
+        .object({ status: z.enum(['pending_review', 'submitted', 'posted']).optional(), riderId: objectId.optional(), ...page })
+        .passthrough(),
+    }),
+  ),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, string | undefined>;
+    const r = await legacyBalanceServices.list({
+      status: q.status,
+      riderId: q.riderId,
+      page: Number(q.page ?? 1),
+      limit: Number(q.limit ?? 50),
+    });
+    ok(res, 'Legacy balance reviews retrieved successfully', r.items, r.meta);
+  }),
+);
+
+router.get(
+  '/legacy-balances/:id',
+  VIEW,
+  validateRequest(z.object({ params: z.object({ id: legacyId }) })),
+  catchAsync(async (req: Request, res: Response) =>
+    ok(res, 'Legacy balance review retrieved successfully', await legacyBalanceServices.getOne(String(req.params.id))),
+  ),
+);
+
+/** Maker: classify the legacy balance; creates the ledger.legacy_opening approval request. */
+router.patch(
+  '/legacy-balances/:id/classify',
+  requirePermission('ledger.correction:prepare'),
+  validateRequest(
+    z.object({
+      params: z.object({ id: legacyId }),
+      body: z
+        .object({
+          earningsPesewas: pesewas,
+          depositsPesewas: pesewas,
+          heldPesewas: pesewas,
+          commissionOwedPesewas: pesewas,
+          note: z.string().trim().min(10).max(1000),
+          idempotencyKey: z.string().min(8).max(100),
+          override: z.boolean().optional(),
+        })
+        .strict(),
+    }),
+  ),
+  catchAsync(async (req: Request, res: Response) =>
+    ok(
+      res,
+      'Classification submitted; waiting for approval',
+      await legacyBalanceServices.classify(String(req.params.id), req.body, staffOf(req), getAccess(res)),
+    ),
+  ),
+);
+
+/** Maker: release a posted legacy held amount (dispute resolved for the rider). */
+router.post(
+  '/legacy-balances/:id/release',
+  requirePermission('ledger.correction:prepare'),
+  validateRequest(
+    z.object({
+      params: z.object({ id: legacyId }),
+      body: z
+        .object({
+          amountPesewas: pesewas.min(1),
+          destination: z.enum(['withdrawable', 'operating']),
+          note: z.string().trim().min(10).max(1000),
+          idempotencyKey: z.string().min(8).max(100),
+        })
+        .strict(),
+    }),
+  ),
+  catchAsync(async (req: Request, res: Response) =>
+    ok(
+      res,
+      'Release requested; waiting for approval',
+      await legacyBalanceServices.requestRelease(String(req.params.id), req.body, staffOf(req), getAccess(res)),
+    ),
+  ),
 );
 
 router.get(

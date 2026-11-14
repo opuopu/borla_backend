@@ -1,11 +1,11 @@
 import { Request, Response } from 'express';
 import { summariseProviderPayload } from '../../utils/safeLog';
-import prisma from 'app/shared/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { walletServices } from './wallet.service';
 import { paymentServices } from '../payments/payment.service';
+import { hubtelCallbackRefs } from '../payments/payment.callback';
 
 // 1. Initiate Top Up (Customer/Rider)
 const topUp = catchAsync(async (req: Request, res: Response) => {
@@ -30,31 +30,25 @@ const topUp = catchAsync(async (req: Request, res: Response) => {
 const handleTopUpCallback = catchAsync(async (req: Request, res: Response) => {
   console.log('Top-up callback:', summariseProviderPayload(req.body));
 
-  const { ResponseCode, Data, Message } = req.body;
-  const clientReference = Data?.ClientReference;
-  console.log('clientReference:', clientReference);
-  console.log('ResponseCode:', ResponseCode);
-  console.log('Message:', Message);
+  const cb = hubtelCallbackRefs(req.body);
+  const clientReference = cb.clientReference;
   if (!clientReference) {
-    console.error(
-      'Callback received success but no ClientReference found in Data',
-    );
+    console.error('Top-up callback without a ClientReference');
     return res.sendStatus(200);
   }
 
-  // P0-MONEY-4 (K2): the callback is not signed; it only triggers a
-  // Transaction Status Check. The top-up is credited (once) only when Hubtel
-  // confirms Paid for the requested amount (paymentServices.syncTransactionStatus
-  // -> walletServices.settleVerifiedTopUp).
-  if (ResponseCode === '0000') {
-    try {
-      const verified = await paymentServices.syncTransactionStatus(clientReference, {
-        checkoutId: Data?.CheckoutId,
-      });
-      console.log('Top-up verification:', { status: verified.status, credited: verified.success });
-    } catch (error) {
-      console.error('Top-up verification failed:', (error as Error)?.name);
-    }
+  // P0-MONEY-4 (K2): the callback is not signed (confirmed by Hubtel
+  // 2026-11-14); whatever it reports, it only triggers a Transaction Status
+  // Check. The top-up is credited (once) only when Hubtel confirms Paid for
+  // the requested amount (paymentServices.syncTransactionStatus ->
+  // walletServices.settleVerifiedTopUp).
+  try {
+    const verified = await paymentServices.syncTransactionStatus(clientReference, {
+      fromCallback: true,
+    });
+    console.log('Top-up verification:', { status: verified.status, credited: verified.success });
+  } catch (error) {
+    console.error('Top-up verification failed:', (error as Error)?.name);
   }
 
   // Mandatory: Always return 200 to Hubtel
@@ -84,11 +78,11 @@ const withdraw = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-// Withdrawal callback (public, unauthenticated until P0-MONEY-4). The body is
+// Withdrawal callback (public; Hubtel does not sign callbacks). The body is
 // not trusted: the status is re-read from Hubtel's status API and settled
 // with atomic pending -> success/failed transitions (P0-MONEY-1).
 const handleSendCallback = catchAsync(async (req: Request, res: Response) => {
-  const clientReference = req.body?.Data?.ClientReference;
+  const clientReference = hubtelCallbackRefs(req.body).clientReference;
   console.log('Send callback:', summariseProviderPayload(req.body));
   if (typeof clientReference === 'string' && clientReference) {
     try {
@@ -129,37 +123,15 @@ const assignBonusToRider = catchAsync(async (req: Request, res: Response) => {
 const handleBonusCallback = catchAsync(async (req: Request, res: Response) => {
   console.log('Bonus callback:', summariseProviderPayload(req.body));
 
-  const { ResponseCode, Data, Message } = req.body;
-  const clientReference = Data?.ClientReference;
-
-  console.log('clientReference:', clientReference);
-  console.log('ResponseCode:', ResponseCode);
-  console.log('Message:', Message);
-
-  if (ResponseCode === '0000' && clientReference) {
-    // Bonus successfully reached the rider's phone
-    const transaction = await prisma.transaction.update({
-      where: { reference: clientReference },
-      data: { status: 'success' },
-    });
-    console.log(
-      `Bonus successfully disbursed for ClientReference: ${clientReference}, Transaction ID: ${transaction.id}`,
-    );
-    console.log(`transaction: ${JSON.stringify(transaction, null, 2)}`);
-    console.log(
-      `Bonus successfully disbursed for reference: ${clientReference}`,
-    );
-  } else {
-    // Log the failure reason (e.g., Network timeout, wrong number)
-    console.warn(`Bonus disbursement failed [${ResponseCode}]: ${Message}`);
-    if (clientReference) {
-      const transaction = await prisma.transaction.update({
-        where: { reference: clientReference },
-        data: { status: 'failed' },
-      });
-      console.log(
-        `Failed transaction logged: ${JSON.stringify(transaction, null, 2)}`,
-      );
+  // Hubtel does not sign callbacks (2026-11-14), so the body no longer sets
+  // the status: like withdrawals, the bonus is re-read from the send-money
+  // status API and moves pending -> success/failed once.
+  const clientReference = hubtelCallbackRefs(req.body).clientReference;
+  if (clientReference) {
+    try {
+      await walletServices.syncWithdrawalOrBonusStatus(clientReference);
+    } catch (error) {
+      console.error('Bonus status check failed:', (error as Error)?.name);
     }
   }
 

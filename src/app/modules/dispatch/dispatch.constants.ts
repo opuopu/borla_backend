@@ -48,6 +48,8 @@ export const EXCLUSION = {
   // P1-DSP-5 (CD-49): the load also respects the vehicle's weight and volume.
   overWeight: 'OVER_WEIGHT',
   overVolume: 'OVER_VOLUME',
+  // P1-DSP-8 (CD-74): the rider marked the vehicle full.
+  vehicleFull: 'VEHICLE_FULL',
 } as const;
 export type TExclusion = (typeof EXCLUSION)[keyof typeof EXCLUSION];
 
@@ -106,3 +108,6 @@ export const normaliseVehicleType = (
 
 /** Admin map room (same room as the location and offline events). */
 export const RIDER_STATE_EVENT = 'realtime:rider:state';
+// P1-DSP-8: the rider marked the vehicle full / the flag was cleared (admin map).
+export const VEHICLE_FULL_EVENT = 'rider.vehicle_full';
+export const VEHICLE_FULL_CLEARED_EVENT = 'rider.vehicle_full_cleared';

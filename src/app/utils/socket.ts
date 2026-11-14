@@ -7,6 +7,7 @@ import { corsOrigin } from '../middleware/security';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { randomUUID } from 'node:crypto';
 import { getRedis, TRedis } from './redis';
+import { recordRiderMovement } from '../modules/cancellation/cancellation.movement';
 import {
   PRESENCE,
   readLastLocation,
@@ -617,7 +618,8 @@ export const initializeSocket = (
 
           // K26: last-known position persisted at most every DB_WRITE_INTERVAL_MS
           // (dispatch reads it), not per packet.
-          if (locationTracker.takeDbWrite(userId, now)) {
+          const dbWriteTaken = locationTracker.takeDbWrite(userId, now);
+          if (dbWriteTaken) {
             await prisma.user.update({
               where: { id: userId },
               data: {
@@ -629,6 +631,14 @@ export const initializeSocket = (
               },
               select: { id: true },
             });
+          }
+
+          // P1-DSP-6 (CD-72): GPS movement evidence for an accepted job (largest
+          // distance from the accept position), written with the same throttle.
+          if (booking.status === 'accepted' && dbWriteTaken) {
+            await recordRiderMovement(booking.id, userId, loc.latitude, loc.longitude).catch(
+              error => console.error('Movement evidence failed:', (error as Error)?.name),
+            );
           }
 
           // Rider name/avatar loaded once per socket for the admin map.

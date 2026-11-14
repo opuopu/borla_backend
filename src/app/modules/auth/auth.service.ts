@@ -12,6 +12,8 @@ import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
 import { createToken, isPasswordMatched, verifyToken } from './user.utils';
+import { twoFactorServices } from './twofactor.service';
+import { ADMIN_ROLES } from '../users/user.constants';
 import config from 'app/config';
 import { Request } from 'express';
 import UAParser from 'ua-parser-js';
@@ -504,9 +506,31 @@ const login = async (payload: ILogin, req: Request) => {
 
   assertCanSignIn(user);
 
-  const jwtPayload: { userId: string; role: string } = {
+  // P2-SEC-1: a staff user with 2FA on gets a challenge, not tokens.
+  if (
+    (ADMIN_ROLES as string[]).includes(user.role as string) &&
+    (await twoFactorServices.isEnabled(user.id))
+  ) {
+    return {
+      twoFactorRequired: true as const,
+      challengeToken: await twoFactorServices.issueChallenge(user.id),
+    };
+  }
+
+  return issueSession(user, req, false);
+};
+
+// Creates the tokens and records the device. `mfa` marks a session that passed
+// 2FA; the claim is kept on the refresh token and on every renewed access token.
+const issueSession = async (
+  user: { id: string; role: string } & { password?: unknown },
+  req: Request,
+  mfa: boolean,
+) => {
+  const jwtPayload: { userId: string; role: string; mfa?: true } = {
     userId: user?.id?.toString() as string,
     role: user?.role,
+    ...(mfa ? { mfa: true as const } : {}),
   };
 
   const accessToken = createToken(
@@ -531,14 +555,6 @@ const login = async (payload: ILogin, req: Request) => {
   //@ts-ignore
   const parser = new UAParser(userAgent);
   const result = parser.getResult();
-  //   const device = {
-  //     userId: user.id?.toString() as string,
-  //     ip,
-  //     browser: result.browser.name,
-  //     os: result.os.name,
-  //     device: result.device.model || 'Desktop',
-  //     lastLogin: new Date().toISOString(),
-  //   };
 
   await prisma.user.update({
     where: { id: user.id },
@@ -562,6 +578,25 @@ const login = async (payload: ILogin, req: Request) => {
     accessToken,
     refreshToken,
   };
+};
+
+// P2-SEC-1: second step of a staff login (challenge from the password step).
+const verifyTwoFactorLogin = async (
+  payload: { challengeToken: string; code?: string; recoveryCode?: string },
+  req: Request,
+) => {
+  const userId = await twoFactorServices.verifyChallenge(
+    payload.challengeToken,
+    { code: payload.code, recoveryCode: payload.recoveryCode },
+    req.ip ?? null,
+  );
+  const user = await prisma.user.findFirst({
+    where: { id: userId },
+    include: { verification: { select: { status: true } } },
+  });
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, 'User not found');
+  assertCanSignIn(user);
+  return issueSession(user, req, true);
 };
 
 const changePassword = async (id: string, payload: IChangePassword) => {
@@ -740,9 +775,14 @@ const refreshToken = async (token: string) => {
   // A blocked user or a rider whose approval was withdrawn cannot renew.
   assertCanSignIn(user);
 
-  const jwtPayload: IJwtPayload = {
+  // P2-SEC-1: the 2FA claim survives a refresh only while 2FA is still on
+  // (a reset by the System Administrator ends it at the next refresh).
+  const keepMfa =
+    decoded.mfa === true && (await twoFactorServices.isEnabled(user.id));
+  const jwtPayload: IJwtPayload & { mfa?: true } = {
     userId: user?.id?.toString() as string,
     role: user.role,
+    ...(keepMfa ? { mfa: true as const } : {}),
   };
 
   const accessToken = createToken(
@@ -927,6 +967,7 @@ const registerWithApple = async (payload: ISocialAuth, req: Request) => {
 export const authServices = {
   signup,
   login,
+  verifyTwoFactorLogin,
   changePassword,
   forgotPassword,
   resetPassword,

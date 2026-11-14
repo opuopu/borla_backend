@@ -453,6 +453,14 @@ export const releaseRider = async (input: {
           ? {
               reassignmentPausedAt: now,
               reassignmentPauseReason: `${droppers.size} different riders dropped this job`,
+              // P1-DSP-7: append-only pause log (completed by resume or cancel).
+              pauseHistory: {
+                push: {
+                  pausedAt: now.toISOString(),
+                  reason: `${droppers.size} different riders dropped this job`,
+                  droppedRiderIds: [...droppers],
+                },
+              },
             }
           : {}),
       },

@@ -32,6 +32,8 @@ export default {
   // P0-SEC-5 signed KYC file links (optional)
   file_url_secret: process.env.FILE_URL_SECRET,
   file_url_ttl_seconds: process.env.FILE_URL_TTL_SECONDS,
+  // P2-SEC-1: key for staff 2FA secrets (optional; derived from the access secret with a warning)
+  two_factor_enc_key: process.env.TWO_FACTOR_ENC_KEY,
   bcrypt_salt_rounds: process.env.BCRYPT_SALT_ROUNDS,
   jwt_access_secret: process.env.JWT_ACCESS_SECRET,
   jwt_refresh_secret: process.env.JWT_REFRESH_SECRET,

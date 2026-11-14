@@ -20,6 +20,7 @@ import {
   stopRiderSearchJob,
 } from '@app/modules/cron/riderSearchCron';
 import { startMoneyJobs, stopMoneyJobs } from '@app/modules/cron/moneyCron';
+import { warnIfDerivedKey } from '@app/modules/auth/twofactor.totp';
 
 // P0-RT-6: must stay below the pod's terminationGracePeriodSeconds (30 s).
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -122,6 +123,7 @@ async function shutdown(reason: string, exitCode: number) {
   process.exit(exitCode);
 }
 
+warnIfDerivedKey();
 listen();
 
 process.on('SIGTERM', () => void shutdown('SIGTERM', 0));

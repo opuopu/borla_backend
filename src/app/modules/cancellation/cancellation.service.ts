@@ -23,11 +23,26 @@ import { settingsServices } from '../settings/settings.service';
 import { audit } from '../audit/audit.service';
 import { notificationService } from '../notifications/notification.service';
 import { ADMIN_ROLES } from '../users/user.constants';
+import { getRedis } from '../../utils/redis';
+import { readLastLocation } from '../../utils/presence';
+import { calculateDistance } from '../riders/rider.utils';
 
 export type CancelStage = 'before_assignment' | 'before_travel' | 'after_travel' | 'after_arrival';
 
+/** P1-DSP-6 (CD-72): GPS facts next to the policy stage. Evidence only. */
+export interface CancelGpsEvidence {
+  acceptLocation: unknown;
+  lastLocation: unknown;
+  movedDistanceM: number | null;
+  firstMovedAt: string | null;
+  moved: boolean;
+}
+
 export interface CancelAssessment {
   stage: CancelStage;
+  /** The stage is a time-based policy proxy, not proof of travel (CD-72). */
+  travelBasis: 'policy_2min';
+  gps: CancelGpsEvidence | null;
   feePesewas: number;
   feeEnabled: boolean;
   warning: string | null;
@@ -38,9 +53,55 @@ const ARRIVED_STATUSES = ['arrived_pickup', 'garbage_ready'];
 const setting = async (key: Parameters<typeof settingsServices.resolveSetting>[0]) =>
   (await settingsServices.resolveSetting(key)).value;
 
+type TGpsBooking = {
+  riderAcceptLocation?: unknown;
+  riderFirstMovedAt?: Date | null;
+  riderMovedDistanceM?: number | null;
+};
+
+const gpsEvidence = async (
+  booking: { riderId: string | null } & TGpsBooking,
+): Promise<CancelGpsEvidence | null> => {
+  if (!booking.riderId) return null;
+  try {
+    let last: { type: string; coordinates: number[] } | null = null;
+    const redis = getRedis();
+    const cached = redis ? await readLastLocation(redis, booking.riderId) : null;
+    if (cached) last = { type: 'Point', coordinates: [cached.lng, cached.lat] };
+    else {
+      const rider = await prisma.user.findUnique({
+        where: { id: booking.riderId },
+        select: { location: true },
+      });
+      const loc = rider?.location as { coordinates?: number[] } | null;
+      if (loc?.coordinates?.length === 2) last = { type: 'Point', coordinates: loc.coordinates };
+    }
+    const accept = booking.riderAcceptLocation as { coordinates?: number[] } | null | undefined;
+    let moved = booking.riderMovedDistanceM ?? null;
+    // The stored value is the largest seen; the last point may be newer.
+    if (accept?.coordinates?.length === 2 && last) {
+      const d = Math.round(
+        calculateDistance(accept.coordinates[1], accept.coordinates[0], last.coordinates[1], last.coordinates[0]) * 1000,
+      );
+      if (moved === null || d > moved) moved = d;
+    }
+    const threshold = (await setting('cancellation.movementThresholdMeters')) as number;
+    return {
+      acceptLocation: booking.riderAcceptLocation ?? null,
+      lastLocation: last,
+      movedDistanceM: moved,
+      firstMovedAt: booking.riderFirstMovedAt ? booking.riderFirstMovedAt.toISOString() : null,
+      moved: moved !== null && moved >= threshold,
+    };
+  } catch (error) {
+    console.error('Cancel GPS evidence failed:', describeError(error));
+    return null;
+  }
+};
+
 /** Decides the stage and fee; throws 409 when the fee must be acknowledged first. */
 export const assessCustomerCancel = async (
-  booking: { riderId: string | null; status: string; acceptedAt?: Date | null },
+  booking: { riderId: string | null; status: string; acceptedAt?: Date | null } & TGpsBooking,
   acknowledgeFee: boolean,
 ): Promise<CancelAssessment> => {
   const [feeEnabled, fee, graceMinutes] = await Promise.all([
@@ -64,9 +125,16 @@ export const assessCustomerCancel = async (
   }
   const warning =
     stage === 'after_travel'
-      ? 'Your rider was already on the way. Repeated late cancellations may limit your account.'
+      ? 'Your rider was already on the way. Repeated late cancellations are reviewed by Operations.'
       : null;
-  return { stage, feePesewas, feeEnabled: feeEnabled === true, warning };
+  return {
+    stage,
+    travelBasis: 'policy_2min',
+    gps: await gpsEvidence(booking),
+    feePesewas,
+    feeEnabled: feeEnabled === true,
+    warning,
+  };
 };
 
 /** After the cancel is committed: fee record and repeat-abuse flag. Never throws. */
@@ -118,7 +186,7 @@ export const afterCustomerCancel = async (
             type: 'dispatch_alert',
             title: 'Repeated late cancellations',
             message: `A customer cancelled ${late} jobs after the rider set off in the last ${windowDays} days.`,
-            data: { customerId: booking.userId, bookingId: booking.id, count: late },
+            data: { customerId: booking.userId, bookingId: booking.id, count: late, windowDays },
           },
         );
       }
@@ -172,7 +240,15 @@ const listFees = async (q: { status?: string; customerId?: string; riderId?: str
 const preview = async (bookingId: string, customerId: string) => {
   const b = await prisma.booking.findUnique({
     where: { id: bookingId },
-    select: { userId: true, riderId: true, status: true, acceptedAt: true },
+    select: {
+      userId: true,
+      riderId: true,
+      status: true,
+      acceptedAt: true,
+      riderAcceptLocation: true,
+      riderFirstMovedAt: true,
+      riderMovedDistanceM: true,
+    },
   });
   if (!b || b.userId !== customerId) throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
   const a = await assessCustomerCancel(b, true);

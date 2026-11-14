@@ -68,9 +68,13 @@ const initiateRiderTopUp = async (userId: string, amount: number) => {
       { headers: { Authorization: `Basic ${auth}` } },
     );
     console.log('Hubtel response:', summariseProviderPayload(response.data));
-    // Track the top-up intent in the transactions table
+    // Track the top-up intent in the transactions table. The CheckoutId (the
+    // refund order id) is stored from this trusted response, never from a
+    // callback.
+    const checkoutId = response.data?.data?.checkoutId;
     const transaction = await prisma.transaction.create({
       data: {
+        ...(typeof checkoutId === 'string' && checkoutId ? { checkoutId } : {}),
         userId,
         amount: pesewasToGhs(amountPesewas),
         amountPesewas,
@@ -513,7 +517,11 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
         });
         if (!txn) return 0;
         const moved = await tx.transaction.updateMany({
-          where: { reference: clientReference, status: 'pending' },
+          where: {
+            reference: clientReference,
+            status: 'pending',
+            type: { in: ['WITHDRAWAL', 'BONUS'] },
+          },
           data: { status: 'success', hubtelId: hubtelData.TransactionId },
         });
         if (moved.count === 1 && txn.type === 'WITHDRAWAL') {
@@ -572,7 +580,7 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
           where: {
             reference: clientReference,
             status: 'pending',
-            type: { not: 'WITHDRAWAL' },
+            type: 'BONUS',
           },
           data: { status: 'failed' },
         });

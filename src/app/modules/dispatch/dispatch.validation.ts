@@ -63,7 +63,20 @@ const resumeZodSchema = z.object({
 
 const vehicleTypeZodSchema = z.object({
   params: z.object({ id: objectId }),
-  body: z.object({ vehicleType: z.enum(VEHICLE_TYPES).nullable() }).strict(),
+  // P1-DSP-8: type and the three ratings (positive ints, null clears one).
+  body: z
+    .object({
+      vehicleType: z.enum(VEHICLE_TYPES).nullable().optional(),
+      vehicleRatedPayloadKg: z.number().int().min(1).max(5000).nullable().optional(),
+      vehicleCargoVolumeL: z.number().int().min(1).max(50000).nullable().optional(),
+      vehicleMaxBags: z.number().int().min(1).max(100).nullable().optional(),
+    })
+    .strict()
+    .refine(b => Object.keys(b).length > 0, 'Send at least one field'),
+});
+
+const vehicleFullZodSchema = z.object({
+  body: z.object({ full: z.boolean() }).strict(),
 });
 
 export const dispatchValidations = {
@@ -72,6 +85,7 @@ export const dispatchValidations = {
   extendEtaZodSchema,
   resumeZodSchema,
   vehicleTypeZodSchema,
+  vehicleFullZodSchema,
   releaseRiderZodSchema,
   listJobsZodSchema,
   setAvailabilityZodSchema,

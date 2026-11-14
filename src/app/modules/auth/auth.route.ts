@@ -9,6 +9,9 @@ import fileUpload from '../../middleware/fileUpload';
 import parseData from '../../middleware/parseData';
 import extractFilePaths from '../../middleware/extractFilePaths';
 
+import { twoFactorRoutes } from './twofactor.route';
+import { twoFactorValidations } from './twofactor.validation';
+
 const router = Router();
 const upload = multer();
 
@@ -48,6 +51,13 @@ router.post(
   validateRequest(authValidations.socialAuthZodSchema),
   authControllers.registerWithApple,
 );
+
+router.post(
+  '/2fa/verify',
+  validateRequest(twoFactorValidations.verifyZodSchema),
+  authControllers.verifyTwoFactor,
+);
+router.use('/2fa', twoFactorRoutes);
 
 router.post('/refresh-token', authControllers.refreshToken);
 

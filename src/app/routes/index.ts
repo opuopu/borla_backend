@@ -35,6 +35,7 @@ import { ledgerRoutes } from '@app/modules/ledger/ledger.route';
 import { kpiRoutes } from '@app/modules/kpi/kpi.route';
 import { refundRoutes } from '@app/modules/refunds/refund.route';
 import { cancellationRoutes } from '@app/modules/cancellation/cancellation.route';
+import { pricingRoutes } from '@app/modules/pricing/pricing.route';
 import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
 
 import { Router } from 'express';
@@ -47,6 +48,7 @@ const router = Router();
 const moduleRoutes = [
   { path: '/health', route: healthRoutes },
   { path: '/settings', route: settingsRoutes },
+  { path: '/pricing', route: pricingRoutes },
   { path: '/job-events', route: jobEventRoutes },
   { path: '/dispatch', route: dispatchRoutes },
   { path: '/disposal-trips', route: disposalRoutes },

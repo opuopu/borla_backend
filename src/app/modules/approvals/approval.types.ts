@@ -36,6 +36,26 @@ export const APPROVAL_TYPES = {
     amountRequired: true,
     thresholdApplies: true,
   }),
+  // P1-MON-7 / CD-76: legacy wallet balances. A classification inside the
+  // history-based suggestion follows the normal threshold; one that books more
+  // as earnings (or less as deposits) than the history supports, and every
+  // release of a held amount, always needs the Founder or a deputy.
+  'ledger.legacy_opening': t('Legacy wallet balance opening', 'ledger.correction', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
+  'ledger.legacy_opening_override': t(
+    'Legacy wallet balance opening outside the history-based suggestion',
+    'ledger.correction',
+    // thresholdApplies too, so the Founder (who has no ledger.correction cell)
+    // can approve; a deputy still needs ledger.correction:approve.
+    { amountRequired: true, founderAlways: true, thresholdApplies: true },
+  ),
+  'ledger.legacy_release': t('Release of a legacy held amount', 'ledger.correction', {
+    amountRequired: true,
+    founderAlways: true,
+    thresholdApplies: true,
+  }),
   'pricing.override': t('Per-job price override', 'pricing.override', { amountRequired: true }),
   'pricing.tariff': t('Tariff, commission %, pricing formula', 'pricing.tariff'),
   'settings.money': t('Money settings change', 'settings.money'),

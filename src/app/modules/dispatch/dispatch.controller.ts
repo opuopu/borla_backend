@@ -188,14 +188,29 @@ const cancelPausedJobUnassigned = catchAsync(async (req: Request, res: Response)
 });
 
 const setRiderVehicle = catchAsync(async (req: Request, res: Response) => {
-  const result = await dispatchServices.setRiderVehicleType(
-    String(req.params.id),
-    req.body.vehicleType,
-  );
+  const { vehicleType, ...ratings } = req.body;
+  const id = String(req.params.id);
+  let result;
+  if (vehicleType !== undefined) {
+    result = await dispatchServices.setRiderVehicleType(id, vehicleType);
+  }
+  if (Object.keys(ratings).length > 0) {
+    result = await dispatchServices.setRiderVehicleRatings(id, ratings);
+  }
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'Vehicle type updated',
+    message: 'Vehicle updated',
+    data: result,
+  });
+});
+
+const setMyVehicleFull = catchAsync(async (req: Request, res: Response) => {
+  const result = await dispatchServices.setVehicleFull(req.user.userId, req.body.full);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: req.body.full ? 'Vehicle marked full' : 'Vehicle no longer marked full',
     data: result,
   });
 });
@@ -207,6 +222,7 @@ export const dispatchControllers = {
   resumeJob,
   cancelPausedJobUnassigned,
   setRiderVehicle,
+  setMyVehicleFull,
   listJobOffers,
   releaseJobRider,
   listJobs,

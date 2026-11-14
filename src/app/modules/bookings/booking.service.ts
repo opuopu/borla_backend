@@ -27,6 +27,8 @@ import {
 } from '../pricing/pricing.service';
 import { describeError } from '../../utils/safeLog';
 import { emitToUser } from '../../utils/socket';
+import { getRedis } from '../../utils/redis';
+import { readLastLocation } from '../../utils/presence';
 import { notificationService } from '../notifications/notification.service';
 import { rewardPointServices } from '../rewards/rewardPoints.service';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
@@ -1441,6 +1443,22 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
   // P1-PRC-1: accepting never changes the price (it is the accepted quote);
   // distance and time are for display and ETA only.
 
+  // P1-DSP-6 (CD-72): the rider's last known position at accept, kept as the
+  // starting point for the movement evidence (Redis presence, else User.location).
+  let riderAcceptLocation: Prisma.InputJsonValue | undefined;
+  try {
+    const redis = getRedis();
+    const last = redis ? await readLastLocation(redis, riderId) : null;
+    const dbLoc = rider.location as { coordinates?: number[] } | null;
+    if (last) {
+      riderAcceptLocation = { type: 'Point', coordinates: [last.lng, last.lat] };
+    } else if (dbLoc?.coordinates?.length === 2) {
+      riderAcceptLocation = { type: 'Point', coordinates: dbLoc.coordinates };
+    }
+  } catch (error) {
+    console.error('Accept location not read:', describeError(error));
+  }
+
   // Update booking (and its job_event in the same transaction)
   let cancelledOffers: { id: string; riderId: string }[] = [];
   const updatedBooking = await transactionWithRetry(async tx => {
@@ -1468,6 +1486,9 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
         riderId,
         status: 'accepted',
         acceptedAt: new Date(),
+        riderAcceptLocation,
+        riderFirstMovedAt: null,
+        riderMovedDistanceM: null,
         estimatedDistance,
         estimatedTime,
         riderSearchStatus: 'accepted',
@@ -1735,6 +1756,9 @@ const declineBooking = async (
       isPaidByCustomer: true,
       acceptedAt: true,
       jobNumber: true,
+      riderAcceptLocation: true,
+      riderFirstMovedAt: true,
+      riderMovedDistanceM: true,
     },
   });
 
@@ -1827,6 +1851,8 @@ const declineBooking = async (
       reason: reason?.slice(0, 500) ?? null,
       data: {
         stage: assessment.stage,
+        travelBasis: assessment.travelBasis,
+        gps: assessment.gps,
         feePesewas: assessment.feePesewas,
       },
     },
