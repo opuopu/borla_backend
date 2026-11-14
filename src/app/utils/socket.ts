@@ -8,6 +8,7 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import { randomUUID } from 'node:crypto';
 import { getRedis, TRedis } from './redis';
 import { recordRiderMovement } from '../modules/cancellation/cancellation.movement';
+import { riskHooks } from '../modules/risk/risk.hooks';
 import {
   PRESENCE,
   readLastLocation,
@@ -18,6 +19,7 @@ import {
 import {
   LOCATION_LIMITS,
   RiderLocationTracker,
+  distanceMeters,
   locationPayloadSchema,
 } from './riderLocation';
 
@@ -509,6 +511,17 @@ export const initializeSocket = (
           if (verdict === 'throttled') return; // coalesced, no ack
           if (verdict === 'jump') {
             console.warn(`Location jump rejected for rider ${userId}`);
+            // P2-RSK-1: impossible-speed signal (never throws, not awaited).
+            const prevPoint = locationTracker.lastKnown(userId);
+            if (prevPoint) {
+              void riskHooks.onJump({
+                riderId: userId,
+                bookingId: loc.bookingId,
+                distanceM: distanceMeters(prevPoint, { lat: loc.latitude, lng: loc.longitude }),
+                dtMs: now - prevPoint.at,
+                now,
+              });
+            }
             emitOperationFailure(
               socket,
               'booking:location:update',
@@ -583,6 +596,10 @@ export const initializeSocket = (
           }
 
           locationTracker.accept(userId, loc.latitude, loc.longitude, now);
+          // P2-RSK-1: reported mock location (never throws, not awaited).
+          if (loc.isMockLocation === true) {
+            void riskHooks.onMockLocation({ riderId: userId, bookingId: booking.id, now });
+          }
           // P0-RT-4: last-known position in Redis (hash + GEO) for every pod.
           const redis = getRedis();
           if (redis) {

@@ -50,6 +50,9 @@ export const EXCLUSION = {
   overVolume: 'OVER_VOLUME',
   // P1-DSP-8 (CD-74): the rider marked the vehicle full.
   vehicleFull: 'VEHICLE_FULL',
+  // P2-RSK-2 (CD-17, CD-59): temporary safety restriction or freeze. Not an
+  // account exclusion: accept answers 409, and the rider can still log in.
+  riskRestricted: 'RISK_RESTRICTED',
 } as const;
 export type TExclusion = (typeof EXCLUSION)[keyof typeof EXCLUSION];
 

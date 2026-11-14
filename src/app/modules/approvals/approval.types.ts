@@ -56,6 +56,15 @@ export const APPROVAL_TYPES = {
     founderAlways: true,
     thresholdApplies: true,
   }),
+  // P2-FIN-1 / CD-28: daily reconciliation close. With open exceptions the
+  // close needs override + note and the Founder or a deputy (thresholdApplies so
+  // the Founder, who holds only finance.close:view, can approve; a deputy still
+  // needs finance.close:approve).
+  'finance.daily_close': t('Daily reconciliation close', 'finance.close'),
+  'finance.daily_close_override': t('Daily reconciliation close with open exceptions', 'finance.close', {
+    founderAlways: true,
+    thresholdApplies: true,
+  }),
   'pricing.override': t('Per-job price override', 'pricing.override', { amountRequired: true }),
   'pricing.tariff': t('Tariff, commission %, pricing formula', 'pricing.tariff'),
   'settings.money': t('Money settings change', 'settings.money'),

@@ -41,6 +41,8 @@ export default {
   jwt_refresh_expires_in: process.env.JWT_REFRESH_EXPIRES_IN,
   nodemailer_host_email: process.env.NODEMAILER_HOST_EMAIL,
   nodemailer_host_pass: process.env.NODEMAILER_HOST_PASS,
+  // P2-SUP-3: shared secret of the inbound support email webhook (optional; the route is off without it).
+  support_inbound_secret: process.env.SUPPORT_INBOUND_SECRET,
   socket_port: process.env.SOCKET_PORT,
   HUBTEL_POS_ID: process.env.HUBTEL_POS_ID,
   HUBTEL_PREPAID_ID: process.env.HUBTEL_PREPAID_ID,

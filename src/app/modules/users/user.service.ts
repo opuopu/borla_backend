@@ -324,7 +324,7 @@ const toggleUserStatus = async (userId: string) => {
   // Get current user status
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { onlineStatus: true, isDeleted: true, role: true },
+    select: { onlineStatus: true, isDeleted: true, role: true, riskStatus: true },
   });
 
   if (!user) {
@@ -333,6 +333,20 @@ const toggleUserStatus = async (userId: string) => {
 
   if (user.isDeleted) {
     throw new AppError(httpStatus.FORBIDDEN, 'User is deleted');
+  }
+
+  // P2-RSK-2: a restricted or frozen rider cannot go online (going offline is fine).
+  if (
+    user.role === 'rider' &&
+    user.onlineStatus !== 'online' &&
+    (user.riskStatus === 'restricted' || user.riskStatus === 'frozen')
+  ) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Your account is restricted; you cannot go online',
+      '',
+      'RISK_RESTRICTED',
+    );
   }
 
   // Toggle the status

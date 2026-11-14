@@ -32,11 +32,16 @@ import { accessRoutes, meAccessRoutes } from '@app/modules/access/access.route';
 import { auditRoutes } from '@app/modules/audit/audit.route';
 import { approvalRoutes } from '@app/modules/approvals/approval.route';
 import { ledgerRoutes } from '@app/modules/ledger/ledger.route';
+import { reconciliationRoutes } from '@app/modules/reconciliation/reconciliation.route';
 import { kpiRoutes } from '@app/modules/kpi/kpi.route';
+import { reportRoutes } from '@app/modules/reports/reports.route';
 import { refundRoutes } from '@app/modules/refunds/refund.route';
 import { cancellationRoutes } from '@app/modules/cancellation/cancellation.route';
 import { pricingRoutes } from '@app/modules/pricing/pricing.route';
 import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
+import { supportInboxRoutes } from '@app/modules/supportCases/support.route';
+import { riskRoutes } from '@app/modules/risk/risk.route';
+import { customer360Routes, rider360Routes } from '@app/modules/person360/person360.route';
 
 import { Router } from 'express';
 import { feedbackRoutes } from '../modules/feedback/feedback.route';
@@ -57,10 +62,16 @@ const moduleRoutes = [
   { path: '/audit-logs', route: auditRoutes },
   { path: '/approvals', route: approvalRoutes },
   { path: '/ledger', route: ledgerRoutes },
+  { path: '/reconciliation', route: reconciliationRoutes },
   { path: '/kpi', route: kpiRoutes },
+  { path: '/reports', route: reportRoutes },
   { path: '/refunds', route: refundRoutes },
   { path: '/cancellation-fees', route: cancellationRoutes },
   { path: '/support-cases', route: supportCaseRoutes },
+  { path: '/support', route: supportInboxRoutes },
+  { path: '/risk', route: riskRoutes },
+  { path: '/customers', route: customer360Routes },
+  { path: '/riders', route: rider360Routes },
   { path: '/sanitation-checklist', route: sanitationChecklistRoutes },
   { path: '/safety-toolkit', route: safetyToolkitRoutes },
   { path: '/feedbacks', route: feedbackRoutes },

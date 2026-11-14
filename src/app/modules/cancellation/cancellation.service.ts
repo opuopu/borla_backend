@@ -26,6 +26,7 @@ import { ADMIN_ROLES } from '../users/user.constants';
 import { getRedis } from '../../utils/redis';
 import { readLastLocation } from '../../utils/presence';
 import { calculateDistance } from '../riders/rider.utils';
+import { riskHooks } from '../risk/risk.hooks';
 
 export type CancelStage = 'before_assignment' | 'before_travel' | 'after_travel' | 'after_arrival';
 
@@ -175,6 +176,13 @@ export const afterCustomerCancel = async (
         return stage === 'after_travel' || stage === 'after_arrival';
       }).length;
       if (late >= (threshold as number)) {
+        // P2-RSK-1: the same threshold raises a risk alert (never throws).
+        void riskHooks.onLateCancelPattern({
+          customerId: booking.userId,
+          bookingId: booking.id,
+          count: late,
+          windowDays: windowDays as number,
+        });
         const admins = await prisma.user.findMany({
           where: { role: { in: ADMIN_ROLES as never }, isDeleted: false },
           select: { id: true },

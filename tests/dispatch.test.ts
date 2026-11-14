@@ -239,3 +239,54 @@ describe('legacy PATCH /bookings/:id/status', () => {
     ).rejects.toMatchObject({ statusCode: 400 });
   });
 });
+
+// P2-RSK-2: a restricted or frozen account is excluded from dispatch, cannot
+// accept (also inside the accept transaction) and cannot create bookings.
+describe('risk restriction enforcement (P2-RSK-2)', () => {
+  it('excludes a restricted or frozen rider from offers with RISK_RESTRICTED', async () => {
+    db.user.findMany.mockResolvedValue([
+      rider(id(1), { riskStatus: 'restricted' }),
+      rider(id(2), { riskStatus: 'frozen' }),
+      rider(id(3), { riskStatus: 'none' }),
+      rider(id(4), { riskStatus: null }),
+    ]);
+    const byId = Object.fromEntries((await evaluateRidersForJob(job)).riders.map(r => [r.riderId, r]));
+    expect(byId[id(1)]).toMatchObject({ eligible: false, state: 'restricted', reasons: ['RISK_RESTRICTED'] });
+    expect(byId[id(2)]).toMatchObject({ eligible: false, reasons: ['RISK_RESTRICTED'] });
+    expect(byId[id(3)]).toMatchObject({ eligible: true });
+    expect(byId[id(4)]).toMatchObject({ eligible: true });
+  });
+
+  it('accept answers 409 RISK_RESTRICTED, also from the in-transaction recheck', async () => {
+    db.user.findUnique.mockResolvedValueOnce(rider(id(1), { riskStatus: 'restricted' }));
+    await expect(assertRiderCanTakeJob(id(1), job)).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringMatching(/RISK_RESTRICTED/),
+    });
+    // Restricted after matching, before the accept transaction.
+    const tx: any = { user: { update: jest.fn().mockResolvedValue({ id: id(1), riskStatus: 'frozen' }) }, booking: { findMany: jest.fn() } };
+    await expect(recheckRiderInTransaction(tx, id(1), job, 10)).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringMatching(/RISK_RESTRICTED/),
+    });
+    expect(tx.booking.findMany).not.toHaveBeenCalled();
+  });
+
+  it('a restricted rider cannot go online but can go offline', async () => {
+    const { setRiderAvailability } = await import('@app/modules/dispatch/dispatch.service');
+    db.user.findUnique.mockResolvedValue({ riskStatus: 'restricted' });
+    await expect(setRiderAvailability(id(1), 'available')).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'RISK_RESTRICTED',
+    });
+    expect(db.user.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a restricted customer cannot create a booking (403 RISK_RESTRICTED)', async () => {
+    db.user.findUnique.mockResolvedValue({ role: 'user', isDeleted: false, riskStatus: 'restricted' });
+    await expect(bookingServices.createBooking(CUSTOMER, {} as any)).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'RISK_RESTRICTED',
+    });
+  });
+});

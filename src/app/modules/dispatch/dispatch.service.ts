@@ -53,11 +53,31 @@ const riderSelect = {
   vehicleCargoVolumeL: true,
   vehicleMaxBags: true,
   vehicleFullAt: true,
+  riskStatus: true,
   location: true,
   zone: { select: { id: true, name: true, isDeleted: true, boundary: true } },
 } satisfies Prisma.UserSelect;
 
 type TRiderRow = Prisma.UserGetPayload<{ select: typeof riderSelect }>;
+
+const isRiskRestricted = (s: string | null | undefined) =>
+  s === 'restricted' || s === 'frozen';
+
+/** P2-RSK-2: a restricted or frozen rider cannot go online (403, code RISK_RESTRICTED). */
+export const assertNotRiskRestricted = async (userId: string) => {
+  const row = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { riskStatus: true },
+  });
+  if (isRiskRestricted(row?.riskStatus)) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Your account is restricted; you cannot go online. Open "Account status" to see why and how to appeal.',
+      '',
+      'RISK_RESTRICTED',
+    );
+  }
+};
 
 type TActiveJob = {
   id: string;
@@ -257,6 +277,7 @@ export const deriveRiderState = (rider: TRiderRow, ctx: TContext) => {
   const collecting = jobs.some(j => has(j, COLLECTING_STATUSES));
   const assigned = jobs.some(j => has(j, ASSIGNED_STATUSES));
   if (rider.vehicleFullAt) reasons.push(EXCLUSION.vehicleFull);
+  if (isRiskRestricted(rider.riskStatus)) reasons.push(EXCLUSION.riskRestricted);
   if (transfer) reasons.push(EXCLUSION.transferBound);
   if (collecting) reasons.push(EXCLUSION.collecting);
   if (assigned) reasons.push(EXCLUSION.assigned);
@@ -295,7 +316,8 @@ export const deriveRiderState = (rider: TRiderRow, ctx: TContext) => {
   else if (choice === 'paused') state = 'paused';
   else if (
     reasons.includes(EXCLUSION.lowWallet) ||
-    reasons.includes(EXCLUSION.debtLimit)
+    reasons.includes(EXCLUSION.debtLimit) ||
+    reasons.includes(EXCLUSION.riskRestricted)
   )
     state = 'restricted';
   else state = 'available';
@@ -494,6 +516,7 @@ const EXCLUSION_MESSAGE: Record<TExclusion, string> = {
   OVER_WEIGHT: 'this job would exceed the planned payload of your vehicle',
   OVER_VOLUME: 'this job would exceed the planned volume of your vehicle',
   VEHICLE_FULL: 'you marked your vehicle full; empty it at the disposal site first',
+  RISK_RESTRICTED: 'your account is restricted; see Account status to learn why and how to appeal',
 };
 
 /**
@@ -546,8 +569,16 @@ export const recheckRiderInTransaction = async (
       vehicleCargoVolumeL: true,
       vehicleMaxBags: true,
       vehicleFullAt: true,
+      riskStatus: true,
     },
   });
+  // P2-RSK-2: a restriction placed after matching still stops the accept.
+  if (isRiskRestricted(row?.riskStatus)) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `You cannot accept this job: ${EXCLUSION_MESSAGE.RISK_RESTRICTED} (RISK_RESTRICTED)`,
+    );
+  }
   // CD-74: the same effective limit as matching and accept, read again inside
   // the transaction so a rating or "full" change in between is honoured.
   let limitBags = capacityBags;
@@ -638,6 +669,7 @@ export const setRiderAvailability = async (
   riderId: string,
   availability: TRiderAvailability,
 ) => {
+  if (availability !== 'offline') await assertNotRiskRestricted(riderId);
   const updated = await prisma.user.updateMany({
     where: { id: riderId, role: 'rider', isDeleted: false },
     data: {

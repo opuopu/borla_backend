@@ -1,7 +1,7 @@
 import nodemailer from 'nodemailer';
 import config from '../config';
 
-export const sendEmail = async (to: string, subject: string, html: string) => {
+export const sendEmail = async (to: string, subject: string, html: string, from?: string) => {
   console.log(to);
   const transporter = nodemailer.createTransport({
     host: 'smtp.gmail.com.',
@@ -15,7 +15,7 @@ export const sendEmail = async (to: string, subject: string, html: string) => {
   });
 
   await transporter.sendMail({
-    from: config.nodemailer_host_email, // sender address
+    from: from || config.nodemailer_host_email, // sender address
     to, // list of receivers
     subject,
     text: '', // plain text body

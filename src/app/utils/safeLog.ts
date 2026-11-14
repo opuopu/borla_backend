@@ -53,3 +53,11 @@ export const summariseProviderPayload = (payload: unknown) => {
     messageId: p.messageId ?? d.messageId,
   };
 };
+
+// ama.mensah@example.com -> a***@example.com
+export const maskEmail = (email: unknown) => {
+  if (typeof email !== 'string' || !email) return email;
+  const at = email.lastIndexOf('@');
+  if (at < 1) return '***';
+  return `${email[0]}***${email.slice(at)}`;
+};

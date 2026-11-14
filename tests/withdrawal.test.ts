@@ -207,6 +207,14 @@ describe('settling via Hubtel status (callback or verify)', () => {
     expect(inTransit()).toBe(0);
   });
 
+  it('a restricted or frozen rider can still withdraw verified earnings (CD-59)', async () => {
+    T().user.find(u => u.id === RIDER)!.riskStatus = 'frozen';
+    post.mockResolvedValue({ data: { ResponseCode: '0001' } });
+    const out = await walletServices.requestRiderWithdrawal(RIDER, 50, 'mtn-gh');
+    expect(out).toMatchObject({ status: 'pending', amount: 50 });
+    expect(withdrawable()).toBe(5000);
+  });
+
   it('a failed bonus is never credited to the rider ledger', async () => {
     T().transaction.push({ id: 'b1', reference: 'BNS-x', type: 'BONUS', status: 'pending', userId: RIDER, amount: 50 });
     get.mockResolvedValue({ data: { data: { transactionStatus: 'failed' } } });

@@ -9,6 +9,11 @@ import prisma from '../../shared/prisma';
 import { walletServices } from '../wallets/wallet.service';
 import { hubtelCollectionConfigured, paymentServices } from '../payments/payment.service';
 import { hubtelPayoutConfigured, payoutServices } from '../wallets/payout.service';
+import { runRiskSweep } from '../risk/risk.sweep';
+import { runMeasureSweep } from '../risk/risk.measures.service';
+import { runSlaSweep } from '../supportCases/supportCase.sweep';
+import { reportServices } from '../reports/reports.service';
+import { reconciliationServices } from '../reconciliation/reconciliation.service';
 
 // P1-MON-3/6: each minute the MoMo retry-window sweep (CD-52) and the refund
 // provider queue (no-op while refund.providerCallsEnabled is off); nightly at
@@ -16,6 +21,8 @@ import { hubtelPayoutConfigured, payoutServices } from '../wallets/payout.servic
 const tasks: ScheduledTask[] = [];
 let running: Promise<void> | null = null;
 let payoutRunning = false;
+let reconRunning = false;
+let reportRunning = false;
 
 export const startMoneyJobs = () => {
   if (tasks.length) return;
@@ -110,6 +117,66 @@ export const startMoneyJobs = () => {
         payoutRunning = false;
       }
     }),
+    // P2-FIN-1 (CD-28): daily reconciliation of yesterday at reconciliation.runTime;
+    // one run per day (reconciliation_runs id recon:<date>), never edits the ledger.
+    cron.schedule('* * * * *', async () => {
+      if (reconRunning) return;
+      reconRunning = true;
+      try {
+        await runWithContext('cron', async () => {
+          await reconciliationServices.runScheduledReconciliation();
+        });
+      } catch (error) {
+        console.error('Reconciliation run failed:', describeError(error));
+      } finally {
+        reconRunning = false;
+      }
+    }),
+    // P2-RPT-1: daily report snapshots for the previous day at 06:00 (claimed once in scheduled_runs).
+    cron.schedule('* * * * *', async () => {
+      if (reportRunning) return;
+      reportRunning = true;
+      try {
+        await runWithContext('cron', async () => {
+          await reportServices.runScheduledSnapshots();
+        });
+      } catch (error) {
+        console.error('Report snapshot run failed:', describeError(error));
+      } finally {
+        reportRunning = false;
+      }
+    }),
+    // P2-RSK-1: hourly risk-rule sweep (claimed once per hour in scheduled_runs).
+    cron.schedule('7 * * * *', async () => {
+      try {
+        await runWithContext('cron', async () => {
+          await runRiskSweep();
+        });
+      } catch (error) {
+        console.error('Risk sweep failed:', describeError(error));
+      }
+    }),
+    // P2-RSK-2: lift unconfirmed restrictions after risk.restrictionHours and flag
+    // overdue appeals (conditional updates: safe on every pod).
+    cron.schedule('*/5 * * * *', async () => {
+      try {
+        await runWithContext('cron', async () => {
+          await runMeasureSweep();
+        });
+      } catch (error) {
+        console.error('Risk measure sweep failed:', describeError(error));
+      }
+    }),
+    // P2-SUP-2: support SLA breach sweep (conditional updates, safe on every pod).
+    cron.schedule('* * * * *', async () => {
+      try {
+        await runWithContext('cron', async () => {
+          await runSlaSweep();
+        });
+      } catch (error) {
+        console.error('Support SLA sweep failed:', describeError(error));
+      }
+    }),
     cron.schedule(
       '0 2 * * *',
       async () => {
@@ -121,6 +188,8 @@ export const startMoneyJobs = () => {
               driftAccounts: r.drift.length,
             });
           }
+          // P2-FIN-1: keep the result on the previous day's open reconciliation run.
+          await reconciliationServices.recordNightlyDrift(r);
         } catch (error) {
           console.error('Ledger drift check failed:', describeError(error));
         }

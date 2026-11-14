@@ -36,6 +36,7 @@ const blanked = [
   'NODEMAILER_HOST_PASS',
   'ADMIN_MAIL',
   'ADMIN_PASSWORD',
+  'SUPPORT_INBOUND_SECRET',
 ];
 for (const key of blanked) process.env[key] = '';
 

@@ -4,28 +4,37 @@ import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
 import { Access, accessHelpers, accessServices } from '../access/access.service';
 import { audit } from '../audit/audit.service';
+import { getSetting } from '../settings/settings.service';
 import {
   CASE_EVENT,
   CASE_TRANSITIONS,
   CaseStatus,
   OPEN_STATUSES,
 } from './supportCase.constants';
+import {
+  DUE_SOON_MINUTES,
+  addBusinessMinutes,
+  businessMinutesBetween,
+  hoursFromSettings,
+  slaOf,
+} from './supportCase.sla';
 
 type Actor = { userId: string; role: string; ip?: string | null };
 
 const isUniqueViolation = (e: unknown) => (e as { code?: string })?.code === 'P2002';
 
-const newCaseNumber = () => {
+export const newCaseNumber = () => {
   const d = new Date().toISOString().slice(2, 10).replace(/-/g, '');
   return `SC-${d}-${randomBytes(3).toString('hex').toUpperCase()}`;
 };
 
-const addEvent = (
+export const addEvent = (
   caseId: string,
   kind: string,
   actor: { userId: string; role: string } | null,
   text?: string,
   data?: Record<string, unknown>,
+  messageId?: string,
 ) =>
   prisma.supportCaseEvent.create({
     data: {
@@ -35,8 +44,63 @@ const addEvent = (
       actorRole: actor?.role ?? null,
       text: text ?? null,
       data: (data ?? undefined) as never,
+      messageId: messageId ?? null,
     },
   });
+
+// ---- SLA (P2-SUP-2) ---------------------------------------------------------
+
+const loadHours = async () =>
+  hoursFromSettings(
+    String(await getSetting('support.hoursStart')),
+    String(await getSetting('support.hoursEnd')),
+  );
+
+/** Due times of a new case; empty when settings cannot be read (the sweep skips such cases). */
+export const initialDue = async (from: Date) => {
+  try {
+    const hours = await loadHours();
+    const firstMin = Number(await getSetting('support.firstResponseTargetMinutes'));
+    const resolutionH = Number(await getSetting('support.resolutionTargetHours'));
+    return {
+      firstResponseDueAt: addBusinessMinutes(from, firstMin, hours),
+      resolutionDueAt: addBusinessMinutes(from, resolutionH * 60, hours),
+    };
+  } catch (e) {
+    console.error('Support SLA due times not set:', (e as Error)?.message);
+    return {};
+  }
+};
+
+type ClockCase = {
+  pausedAt: Date | null;
+  pausedMinutes: number;
+  firstResponseAt: Date | null;
+  firstResponseDueAt: Date | null;
+  resolutionDueAt: Date | null;
+};
+
+/** Clock changes for a status move: pause on `awaiting`, resume (shift due times) on leaving it. */
+const clockChange = async (c: ClockCase, from: CaseStatus, to: CaseStatus, now: Date) => {
+  if (to === 'awaiting' && from !== 'awaiting') return { pausedAt: now };
+  if (from === 'awaiting' && c.pausedAt) {
+    const hours = await loadHours();
+    const paused = businessMinutesBetween(c.pausedAt, now, hours);
+    const shift = (d: Date | null) => (d && paused > 0 ? addBusinessMinutes(d, paused, hours) : d);
+    return {
+      pausedAt: null,
+      pausedMinutes: c.pausedMinutes + paused,
+      ...(c.firstResponseAt ? {} : { firstResponseDueAt: shift(c.firstResponseDueAt) }),
+      resolutionDueAt: shift(c.resolutionDueAt),
+    };
+  }
+  return {};
+};
+
+const withSla = <T extends Parameters<typeof slaOf>[0]>(c: T, now = new Date()) => ({
+  ...c,
+  sla: slaOf(c, now),
+});
 
 // ---- customer / rider ----------------------------------------------------
 
@@ -87,6 +151,7 @@ const openCase = async (
     try {
       const supportCase = await prisma.supportCase.create({
         data: {
+          ...(await initialDue(new Date())),
           caseNumber: newCaseNumber(),
           chatId: input.chatId,
           requesterId: actor.userId,
@@ -132,6 +197,7 @@ const myCase = async (userId: string, id: string) => {
       id: true, caseNumber: true, chatId: true, bookingId: true, jobNumber: true,
       category: true, priority: true, status: true, subject: true,
       createdAt: true, updatedAt: true, resolvedAt: true, closedAt: true,
+      csatScore: true, csatAt: true,
     },
   });
   if (!supportCase) throw new AppError(httpStatus.NOT_FOUND, 'Case not found');
@@ -142,12 +208,12 @@ const myCase = async (userId: string, id: string) => {
 
 // Zone scope: scoped staff see cases of their zones and cases without a zone
 // (customers have no zone; provisional).
-const zoneWhere = (access: Access) => {
+export const zoneWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
   return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
 };
 
-const loadCase = async (id: string, access: Access) => {
+export const loadCase = async (id: string, access: Access) => {
   const supportCase = await prisma.supportCase.findUnique({ where: { id } });
   if (!supportCase) throw new AppError(httpStatus.NOT_FOUND, 'Case not found');
   if (supportCase.zoneId) accessHelpers.assertZoneAccess(access, supportCase.zoneId);
@@ -158,15 +224,37 @@ const loadCase = async (id: string, access: Access) => {
 const listCases = async (
   q: {
     status?: string; priority?: string; category?: string; assigneeId?: string;
-    requesterId?: string; chatId?: string; page?: number; limit?: number;
+    requesterId?: string; chatId?: string; slaState?: string; channel?: string;
+    inboxOrder?: boolean; page?: number; limit?: number;
   },
   access: Access,
 ) => {
   const page = q.page ?? 1;
   const limit = Math.min(q.limit ?? 20, 100);
+  const now = new Date();
+  const soon = new Date(now.getTime() + DUE_SOON_MINUTES * 60_000);
+  const breached = { OR: [{ firstResponseBreachedAt: { not: null } }, { resolutionBreachedAt: { not: null } }] };
+  const dueSoon = {
+    status: { in: OPEN_STATUSES },
+    pausedAt: null,
+    OR: [
+      { firstResponseAt: null, firstResponseDueAt: { gt: now, lte: soon } },
+      { resolvedAt: null, resolutionDueAt: { gt: now, lte: soon } },
+    ],
+  };
+  const slaWhere =
+    q.slaState === 'breached'
+      ? breached
+      : q.slaState === 'due_soon'
+        ? { AND: [{ NOT: breached }, dueSoon] }
+        : q.slaState === 'ok'
+          ? { AND: [{ NOT: breached }, { NOT: dueSoon }] }
+          : {};
   const where = {
     ...zoneWhere(access),
+    ...slaWhere,
     ...(q.status ? { status: q.status } : {}),
+    ...(q.channel ? { channel: q.channel } : {}),
     ...(q.priority ? { priority: q.priority } : {}),
     ...(q.category ? { category: q.category } : {}),
     ...(q.requesterId ? { requesterId: q.requesterId } : {}),
@@ -183,12 +271,15 @@ const listCases = async (
     prisma.supportCase.count({ where }),
     prisma.supportCase.findMany({
       where,
-      orderBy: [{ createdAt: 'desc' }],
+      orderBy: q.inboxOrder ? [{ lastMessageAt: 'desc' }, { createdAt: 'desc' }] : [{ createdAt: 'desc' }],
       skip: (page - 1) * limit,
       take: limit,
     }),
   ]);
-  return { data, meta: { page, limit, total, totalPage: Math.max(Math.ceil(total / limit), 1) } };
+  return {
+    data: data.map(c => withSla(c, now)),
+    meta: { page, limit, total, totalPage: Math.max(Math.ceil(total / limit), 1) },
+  };
 };
 
 const getCase = async (id: string, access: Access) => {
@@ -197,7 +288,9 @@ const getCase = async (id: string, access: Access) => {
     where: { caseId: id },
     orderBy: { createdAt: 'asc' },
   });
-  return { ...supportCase, events };
+  // P2-SUP-3: opening the case marks it read for the inbox unread count.
+  await prisma.supportCase.updateMany({ where: { id }, data: { staffReadAt: new Date() } });
+  return { ...withSla(supportCase), events };
 };
 
 const auditCase = (
@@ -225,9 +318,12 @@ const moveStatus = async (
   id: string,
   from: CaseStatus,
   to: CaseStatus,
-  firstResponseAt: Date | null,
+  c: ClockCase,
 ) => {
   const now = new Date();
+  const clock = await clockChange(c, from, to, now);
+  // Leaving a final-ish state also drops any pause.
+  const settle = to === 'resolved' || to === 'closed' ? { pausedAt: null } : {};
   const res = await prisma.supportCase.updateMany({
     where: { id, status: from },
     data: {
@@ -236,7 +332,9 @@ const moveStatus = async (
       ...(to === 'closed' ? { closedAt: now } : {}),
       // Provisional proxy until agent replies are linked: the first move out
       // of `new` marks the first response.
-      ...(from === 'new' && !firstResponseAt ? { firstResponseAt: now } : {}),
+      ...(from === 'new' && !c.firstResponseAt ? { firstResponseAt: now } : {}),
+      ...clock,
+      ...settle,
     },
   });
   if (res.count === 0) {
@@ -259,7 +357,7 @@ const changeStatus = async (
   if (to === 'assigned' && !c.assigneeId) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Assign the case to someone first');
   }
-  await moveStatus(id, from, to, c.firstResponseAt);
+  await moveStatus(id, from, to, c);
   await addEvent(id, CASE_EVENT.status, actor, note, { from, to });
   await auditCase(actor, access, 'support.case_status', id, { status: from }, { status: to });
   return loadCase(id, access);

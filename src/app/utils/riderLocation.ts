@@ -32,6 +32,8 @@ export const locationPayloadSchema = z.object({
   speed: finite.min(0).max(100).optional().nullable(),
   accuracy: finite.min(0).max(10_000).optional().nullable(),
   timestamp: z.string().max(40).optional().nullable(),
+  // P2-RSK-1: the device reports a mocked location (risk signal only).
+  isMockLocation: z.boolean().optional(),
 });
 
 export type TLocationPayload = z.infer<typeof locationPayloadSchema>;

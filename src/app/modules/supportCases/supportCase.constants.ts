@@ -50,4 +50,21 @@ export const CASE_EVENT = {
   status: 'status',
   assigned: 'assigned',
   priority: 'priority',
+  firstResponse: 'first_response',
+  slaBreach: 'sla_breach',
+  csat: 'csat',
+  qa: 'qa',
+  emailIn: 'email_in',
+  emailOut: 'email_out',
+  callIn: 'call_in',
+  callOut: 'call_out',
 } as const;
+
+// P2-SUP-2
+export const CSAT_WINDOW_DAYS = 7;
+export const QA_SAMPLE_DAYS = 7;
+export const SLA_PROFILE = 'CXS';
+
+// P2-SUP-3
+export const CASE_CHANNELS = ['in_app', 'email', 'phone'] as const;
+export type CaseChannel = (typeof CASE_CHANNELS)[number];

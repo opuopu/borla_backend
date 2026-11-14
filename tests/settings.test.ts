@@ -448,6 +448,8 @@ describe('governance classes', () => {
       'security.staffTwoFactorEnforced',
       'support.email',
       'support.firstResponseTargetMinutes',
+      'support.hoursEnd',
+      'support.hoursStart',
       'support.phone',
       'support.resolutionTargetHours',
     ]);

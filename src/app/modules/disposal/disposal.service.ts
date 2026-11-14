@@ -8,6 +8,7 @@ import { uploadToS3 } from '../../utils/s3';
 import { emitToRooms, emitToUser, REALTIME_MONITOR_ADMINS_ROOM } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
 import { JOB_EVENT, JobEventActorType } from '../jobEvents/jobEvent.constants';
+import { riskHooks } from '../risk/risk.hooks';
 import {
   recordJobEvent,
   transactionWithRetry,
@@ -435,6 +436,8 @@ export const submitEvidence = async (
       : 'Your disposal was sent for review. You can resume pickup unless Compliance blocks it.',
   );
   if (!ok) {
+    // P2-RSK-1: risk alert from the automatic checks (never throws).
+    void riskHooks.onDisposalFlagged({ riderId, tripId, bookingIds: trip.bookingIds, failed });
     emitToRooms([REALTIME_MONITOR_ADMINS_ROOM], 'disposal:trip:flagged', {
       tripId,
       riderId,

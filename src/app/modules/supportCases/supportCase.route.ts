@@ -6,7 +6,10 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission } from '../access/access.middleware';
 import { USER_ROLE } from '../users/user.constants';
+import { supportInboxServices } from './supportCase.inbox';
+import { supportQualityServices } from './supportCase.quality';
 import { supportCaseServices } from './supportCase.service';
+import { supportTemplateServices } from './supportTemplate.service';
 import { supportCaseValidations as v } from './supportCase.validation';
 
 const router = Router();
@@ -68,7 +71,138 @@ router.get(
   }),
 );
 
+router.post(
+  '/mine/:id/csat',
+  customerAuth,
+  validateRequest(v.csatZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Thank you for your feedback',
+      data: await supportQualityServices.submitCsat(actorOf(req).userId, idOf(req), req.body),
+    });
+  }),
+);
+
 // ---- staff -----------------------------------------------------------------
+
+// Fixed paths first, so "templates" and "qa-sample" are not read as an id.
+router.get(
+  '/templates',
+  requirePermission('support.cases:view'),
+  validateRequest(v.templateListZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Templates retrieved successfully',
+      data: await supportTemplateServices.list(
+        { category: (req.query as Record<string, string>).category, includeInactive: (req.query as Record<string, string>).includeInactive === 'true' },
+        getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.post(
+  '/templates',
+  requirePermission('support.escalations:do'),
+  validateRequest(v.templateCreateZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Template created',
+      data: await supportTemplateServices.create(req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.patch(
+  '/templates/:id',
+  requirePermission('support.escalations:do'),
+  validateRequest(v.templateUpdateZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Template updated',
+      data: await supportTemplateServices.update(idOf(req), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.delete(
+  '/templates/:id',
+  requirePermission('support.escalations:do'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Template deactivated',
+      data: await supportTemplateServices.remove(idOf(req), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/templates/:id/render',
+  requirePermission('support.cases:view'),
+  validateRequest(v.templateRenderZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Template rendered',
+      data: await supportTemplateServices.render(idOf(req), req.body.caseId, getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/calls',
+  requirePermission('support.cases:do'),
+  validateRequest(v.callZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const r = await supportInboxServices.logCall(req.body, actorOf(req), getAccess(res));
+    sendResponse(res, {
+      statusCode: r.created ? httpStatus.CREATED : httpStatus.OK,
+      success: true,
+      message: r.created ? 'Phone case opened' : 'Call logged',
+      data: r,
+    });
+  }),
+);
+
+router.get(
+  '/qa-sample',
+  requirePermission('support.escalations:do'),
+  validateRequest(v.qaSampleZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'QA sample retrieved successfully',
+      data: await supportQualityServices.qaSample(Number((req.query as Record<string, string>).count ?? 10), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/qa',
+  requirePermission('support.escalations:do'),
+  validateRequest(v.qaZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'QA review saved',
+      data: await supportQualityServices.qaReview(idOf(req), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
 
 router.get(
   '/',
@@ -94,6 +228,20 @@ router.get(
       success: true,
       message: 'Case retrieved successfully',
       data: await supportCaseServices.getCase(idOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/email',
+  requirePermission('support.cases:do'),
+  validateRequest(v.emailOutZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Email sent',
+      data: await supportInboxServices.sendCaseEmail(idOf(req), req.body, actorOf(req), getAccess(res)),
     });
   }),
 );

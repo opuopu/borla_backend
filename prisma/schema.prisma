@@ -106,6 +106,7 @@ model User {
   vehicleCargoVolumeL   Int?
   vehicleMaxBags        Int?
   vehicleFullAt         DateTime?
+  riskStatus            String? // P2-RSK-2: cached none|restricted|frozen (null = none); the risk_measures rows are the source
   expireAt            DateTime?          @default(now())
   isDeleted           Boolean            @default(false)
 
@@ -968,13 +969,20 @@ model ApprovalRequest {
 model SupportCase {
   id              String    @id @default(auto()) @map("_id") @db.ObjectId
   caseNumber      String    @unique
-  chatId          String    @db.ObjectId
-  requesterId     String    @db.ObjectId
+  chatId          String?   @db.ObjectId // empty for email and phone cases
+  requesterId     String?   @db.ObjectId // empty when the sender is not a known user
   requesterRole   String
   zoneId          String?   @db.ObjectId
   bookingId       String?   @db.ObjectId
   jobNumber       String?
-  channel         String    @default("in_app")
+  channel         String    @default("in_app") // in_app | email | phone
+  // P2-SUP-3: inbox (email and phone cases, last message, unread marker)
+  requesterEmail  String?
+  requesterPhone  String?
+  lastMessageAt   DateTime?
+  lastMessagePreview String?
+  lastInboundAt   DateTime? // last message from the customer side (email in, call)
+  staffReadAt     DateTime? // a staff member opened the case after lastInboundAt
   category        String
   priority        String    @default("normal")
   status          String    @default("new")
@@ -983,13 +991,31 @@ model SupportCase {
   firstResponseAt DateTime?
   resolvedAt      DateTime?
   closedAt        DateTime?
+  // P2-SUP-2: SLA clock (support hours), CSAT and QA review
+  firstResponseDueAt        DateTime?
+  resolutionDueAt           DateTime?
+  pausedAt                  DateTime? // set while status is awaiting
+  pausedMinutes             Int       @default(0) // support-hour minutes paused so far
+  firstResponseBreachedAt   DateTime?
+  resolutionBreachedAt      DateTime?
+  csatScore                 Int?
+  csatComment               String?
+  csatAt                    DateTime?
+  qaScore                   Int?
+  qaNote                    String?
+  qaById                    String?   @db.ObjectId
+  qaAt                      DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
+  @@index([status, firstResponseDueAt])
+  @@index([status, resolutionDueAt])
+  @@index([status, closedAt])
   @@index([status, priority, createdAt])
   @@index([chatId, status])
   @@index([requesterId, createdAt])
   @@index([assigneeId, status])
+  @@index([channel, lastMessageAt])
   @@map("support_cases")
 }
 
@@ -1002,10 +1028,28 @@ model SupportCaseEvent {
   actorRole String?
   text      String?
   data      Json?
+  messageId String? // P2-SUP-3: inbound email Message-ID, for de-duplication
   createdAt DateTime @default(now())
 
   @@index([caseId, createdAt])
+  @@index([messageId])
   @@map("support_case_events")
+}
+
+// P2-SUP-2: canned replies with {customerName} and {jobNumber} placeholders.
+model SupportTemplate {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  title       String
+  body        String
+  category    String?
+  active      Boolean  @default(true)
+  createdById String   @db.ObjectId
+  updatedById String?  @db.ObjectId
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([active, category])
+  @@map("support_templates")
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,6 +1286,21 @@ model ScheduledRun {
   @@map("scheduled_runs")
 }
 
+// P2-RPT-1: daily report snapshot (all zones, previous Ghana day), one row per
+// report and day (id = "<date>:<key>"); the claim is scheduled_runs reports:<date>.
+model ReportSnapshot {
+  id          String   @id @map("_id")
+  key         String
+  date        String // YYYY-MM-DD
+  rows        Json
+  totals      Json
+  generatedAt DateTime @default(now())
+
+  @@index([date])
+  @@index([key, date])
+  @@map("report_snapshots")
+}
+
 // P1-MON-7 / CD-76: one Finance review per legacy (pre-ledger) wallet. The
 // migration creates the row and posts nothing; a Finance maker classifies the
 // balance, a checker approves (ledger.legacy_opening), and only then the
@@ -1273,4 +1332,207 @@ model LegacyBalanceReview {
   @@index([status, createdAt])
   @@index([riderId])
   @@map("legacy_balance_reviews")
+}
+
+// ---------------------------------------------------------------------------
+// P2-RSK-1: risk alerts, rule-based v1 (support-and-risk.md "Risk alerts").
+// One open alert per subject and queue: `openKey` is "<kind>:<subjectType>:
+// <subjectId>" while open and "closed:<id>" afterwards (unique index; needs
+// `prisma db push`). No rule acts on a person; alerts only feed the queue.
+// `evidence` is a JSON array of { type, id, note?, at }, `features` holds the
+// values the rules saw and the per-code signal counts. Status: detected,
+// triaged, investigating, decided, closed. Decision outcome: no_action,
+// warning, restriction_requested, freeze_requested (P2-RSK-2 attaches here).
+model RiskAlert {
+  id           String    @id @default(auto()) @map("_id") @db.ObjectId
+  openKey      String    @unique
+  kind         String
+  subjectType  String // rider, customer, job
+  subjectId    String    @db.ObjectId
+  bookingId    String?   @db.ObjectId
+  jobNumber    String?
+  zoneId       String?   @db.ObjectId
+  score        Int
+  band         String // low, medium, high, critical
+  ruleVersion  String
+  reasonCodes  String[]
+  features     Json?
+  evidence     Json?
+  status       String    @default("detected")
+  assigneeId   String?   @db.ObjectId
+  decision     String?
+  decidedById  String?   @db.ObjectId
+  decidedAt    DateTime?
+  decisionNote String?
+  closedAt     DateTime?
+  version      Int       @default(0)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([status, band, createdAt])
+  @@index([kind, status])
+  @@index([subjectType, subjectId, createdAt])
+  @@index([assigneeId, status])
+  @@map("risk_alerts")
+}
+
+// P2-RSK-1: append-only alert timeline (created, signal, assigned, status,
+// note, evidence, decided, closed).
+model RiskAlertEvent {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  alertId   String   @db.ObjectId
+  kind      String
+  actorId   String?  @db.ObjectId
+  actorRole String?
+  text      String?
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([alertId, createdAt])
+  @@map("risk_alert_events")
+}
+
+// P2-RSK-2: temporary safety restriction or permanent freeze of a rider or
+// customer (support-and-risk.md "Restrictions, freezes and appeals"). status:
+// active, expired (unconfirmed restriction after risk.restrictionHours),
+// lifted, superseded (restriction turned into a freeze). `openKey` is
+// `<kind>:<subjectId>` while active (one active measure of a kind per
+// subject) and `ended:<id>` afterwards. User.riskStatus is the cache.
+model RiskMeasure {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  openKey           String    @unique
+  kind              String // restriction, freeze
+  subjectId         String    @db.ObjectId
+  subjectType       String // rider, customer
+  zoneId            String?   @db.ObjectId
+  status            String    @default("active")
+  reasonCode        String
+  reason            String?
+  evidence          Json?
+  alertId           String?   @db.ObjectId
+  placedById        String    @db.ObjectId
+  placedByRole      String?
+  confirmedAt       DateTime?
+  confirmedById     String?   @db.ObjectId
+  confirmApprovalId String?   @db.ObjectId
+  freezeApprovalId  String?   @db.ObjectId
+  freezeDeciderId   String?   @db.ObjectId
+  expiresAt         DateTime?
+  endedAt           DateTime?
+  liftedById        String?   @db.ObjectId
+  liftReason        String?
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([subjectId, status])
+  @@index([status, expiresAt])
+  @@index([kind, status, createdAt])
+  @@index([alertId])
+  @@map("risk_measures")
+}
+
+// P2-RSK-2: appeal against a measure. status: open, decided, closed (the
+// measure ended first). `openKey` = measureId while open (one open appeal per
+// measure), `done:<id>` afterwards.
+model RiskAppeal {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  openKey           String    @unique
+  measureId         String    @db.ObjectId
+  subjectId         String    @db.ObjectId
+  statement         String
+  attachments       Json?
+  status            String    @default("open")
+  dueAt             DateTime
+  overdueAt         DateTime?
+  outcome           String? // upheld, overturned, moot
+  decidedById       String?   @db.ObjectId
+  decidedAt         DateTime?
+  decisionNote      String?
+  decisionRequestId String?   @db.ObjectId
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([status, dueAt])
+  @@index([measureId, createdAt])
+  @@index([subjectId, createdAt])
+  @@map("risk_appeals")
+}
+
+// P2-FIN-1 / CD-28: daily reconciliation of the ledger against Hubtel and the
+// bank, per Ghana day (= UTC day). id = "recon:<YYYY-MM-DD>". The run never
+// edits the ledger. status: open, closed (closed only by the approved
+// finance.daily_close request; a closed day is never re-run).
+model ReconciliationRun {
+  id                String    @id @map("_id")
+  date              String // YYYY-MM-DD
+  status            String // open, closed
+  runCount          Int       @default(0) // bumped by every (re)run; a close approval is bound to it
+  runningSince      DateTime? // claim while a run is in progress
+  startedAt         DateTime
+  finishedAt        DateTime?
+  triggeredBy       String? // "cron" or staff user id
+  totals            Json? // per source: ledger, provider, bank, jobs
+  drift             Json? // last drift check { balanced, driftAccounts, checkedAt }
+  uploads           Json? // upload history [{ source, rows, totalPesewas, at, by, sha256 }]
+  openExceptions    Int       @default(0)
+  closeApprovalId   String?   @db.ObjectId
+  closedAt          DateTime?
+  closedById        String?
+  closeOverride     Boolean   @default(false)
+  closeNote         String?
+  closeSnapshot     Json? // journal count and total at close (late-posting check)
+  latePostings      Json? // postings found later in this closed day [{ detectedInRun, count, totalPesewas, at }]
+  dirty             Boolean   @default(false) // a statement was uploaded after the last run; close needs a re-run
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([date])
+  @@map("reconciliation_runs")
+}
+
+// One row per exception, id = "<runId>:<kind>:<ref>" so a re-run updates the
+// same row. status: open, explained, corrected, cleared (no longer detected).
+// events is the append-only status history.
+model ReconciliationException {
+  id                   String   @id @map("_id")
+  runId                String
+  date                 String
+  kind                 String
+  reference            String
+  ledgerPesewas        Int?
+  providerPesewas      Int?
+  bankPesewas          Int?
+  diffPesewas          Int      @default(0)
+  details              Json?
+  status               String
+  note                 String?
+  correctionApprovalId String?  @db.ObjectId
+  events               Json     @default("[]")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([runId, status])
+  @@index([status, date])
+  @@map("reconciliation_exceptions")
+}
+
+// Parsed lines of an uploaded provider or bank statement CSV (kept so a
+// re-run of an open day can match again). Replaced on a new upload of the same
+// source; the upload itself is recorded on the run.
+model ReconciliationStatementLine {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  runId           String
+  source          String // provider, bank
+  lineNo          Int
+  date            String
+  reference       String
+  transactionId   String?
+  type            String? // collection, payout, refund
+  amountPesewas   Int
+  chargesPesewas  Int?
+  createdAt       DateTime @default(now())
+
+  @@unique([runId, source, lineNo])
+  @@map("reconciliation_statement_lines")
 }

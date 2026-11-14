@@ -373,7 +373,7 @@ const createBooking = async (
   // Verify user exists and is not a rider
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { role: true, isDeleted: true },
+    select: { role: true, isDeleted: true, riskStatus: true },
   });
 
   if (!user) {
@@ -382,6 +382,17 @@ const createBooking = async (
 
   if (user.isDeleted) {
     throw new AppError(httpStatus.FORBIDDEN, 'User account is deleted');
+  }
+
+  // P2-RSK-2 (CD-59): a restricted or frozen customer cannot create bookings
+  // (login, the account-status view, appeals and support still work).
+  if (user.riskStatus === 'restricted' || user.riskStatus === 'frozen') {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Your account is restricted, so you cannot book a pickup right now. Open "Account status" to see why and how to appeal, or contact support.',
+      '',
+      'RISK_RESTRICTED',
+    );
   }
 
   if (user.role === 'rider') {

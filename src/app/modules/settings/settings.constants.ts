@@ -104,6 +104,24 @@ export const SETTINGS = {
     default: '18:00',
     source: 'CD-39',
   },
+  'reconciliation.runTime': {
+    description:
+      'Daily reconciliation run time (Ghana time = UTC), HH:mm; reconciles the previous day (CD-28, provisional)',
+    unit: 'time_of_day',
+    zoneOverridable: false,
+    schema: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm (24 h)'),
+    default: '01:00',
+    source: 'CD-28 (P2-FIN-1, provisional)',
+  },
+  'reconciliation.tolerancePesewas': {
+    description:
+      'Largest difference (pesewas) between the ledger, Hubtel and the bank that is still treated as a match (0 = exact)',
+    unit: 'pesewas',
+    zoneOverridable: false,
+    schema: pesewas(10_000),
+    default: 0,
+    source: 'CD-28 (P2-FIN-1, provisional)',
+  },
   'payout.scheduledEnabled': {
     description:
       'Run the daily scheduled payout of withdrawable earnings; off until the owner configures Hubtel (send money)',
@@ -551,6 +569,22 @@ export const SETTINGS = {
     default: 24,
     source: 'CD-71 (owner)',
   },
+  'support.hoursStart': {
+    description: 'Support hours start, Ghana time (= UTC), HH:mm; the SLA clock runs only inside support hours (provisional)',
+    unit: 'time_of_day',
+    zoneOverridable: false,
+    schema: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm (24 h)'),
+    default: '08:00',
+    source: 'P2-SUP-2 (provisional)',
+  },
+  'support.hoursEnd': {
+    description: 'Support hours end, Ghana time (= UTC), HH:mm (24:00 allowed); must be after the start (provisional)',
+    unit: 'time_of_day',
+    zoneOverridable: false,
+    schema: z.string().regex(/^(([01]\d|2[0-3]):[0-5]\d|24:00)$/, 'Use HH:mm (24 h)'),
+    default: '20:00',
+    source: 'P2-SUP-2 (provisional)',
+  },
   'rider.dailyPickupTarget': {
     description: 'Rider productivity target per day (a target, not a guarantee)',
     unit: 'count',
@@ -567,6 +601,166 @@ export const SETTINGS = {
     schema: z.boolean(),
     default: true,
     source: 'CD-65',
+  },
+  'risk.weight.lateCancelPattern': {
+    description: 'Risk score added by repeated late cancellations (customer)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 30,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.repeatedDrops': {
+    description: 'Risk score added when a rider drops several jobs in the window',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 30,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.mockLocation': {
+    description: 'Risk score added by a mocked location report',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 50,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.impossibleSpeed': {
+    description: 'Risk score added by travel faster than risk.maxSpeedKmh between two pings',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 50,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.disposalFlag': {
+    description: 'Risk score added by each automatic disposal flag reason',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 40,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.fastCompletion': {
+    description: 'Risk score added when a job is completed faster than risk.minJobMinutes',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 30,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.amountMismatch': {
+    description: 'Risk score added by a collection amount mismatch',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 50,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.frequentRefunds': {
+    description: 'Risk score added when a customer is refunded on many recent jobs',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 30,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.debtAboveBlock': {
+    description: 'Risk score added when a rider owes more undisputed commission than wallet.debtBlockThreshold',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 30,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.weight.sharedDevice': {
+    description: 'Risk score added when one device is used on several accounts',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(100),
+    default: 40,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.maxSpeedKmh': {
+    description: 'Speed between two location pings above which the movement is flagged (km/h)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(20).max(400),
+    default: 120,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.minJobMinutes': {
+    description: 'Pickup to completion faster than this many minutes is flagged',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(120),
+    default: 3,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.dropsThreshold': {
+    description: 'Jobs dropped by one rider in the window that raise an alert',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(100),
+    default: 3,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.dropsWindowDays': {
+    description: 'Window for counting dropped jobs, days',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(365),
+    default: 7,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.refundJobsWindow': {
+    description: 'Number of the latest jobs of a customer checked for refunds',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(100),
+    default: 10,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.refundJobsThreshold': {
+    description: 'Refunded jobs among the latest jobs that raise an alert (more than 2 = 3)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(100),
+    default: 3,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.deviceAccountsThreshold': {
+    description: 'Accounts on one device that raise an alert',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(2).max(100),
+    default: 3,
+    source: 'P2-RSK-1 (provisional)',
+  },
+  'risk.restrictionHours': {
+    description: 'Hours a temporary safety restriction lasts unless a different manager confirms it (CD-59)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(720),
+    default: 72,
+    source: 'CD-59',
+  },
+  'risk.appealWindowDays': {
+    description: 'Calendar days after a restriction or freeze in which the person may appeal (CD-59)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(60),
+    default: 7,
+    source: 'CD-59',
+  },
+  'risk.appealDecisionWorkingDays': {
+    description: 'Working days (Mon-Fri) to decide an appeal before the case is flagged overdue (CD-59)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(30),
+    default: 5,
+    source: 'CD-59 (working-day calendar provisional)',
   },
 } satisfies Record<string, SettingDefinition>;
 
@@ -630,6 +824,7 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     key.startsWith('payout.') ||
     key.startsWith('refund.') ||
     key.startsWith('payment.') ||
+    key.startsWith('reconciliation.') ||
     key.startsWith('approvals.') ||
     key === 'dispatch.walletGateEnabled' ||
     key === 'cancellation.feeEnabled' ||
@@ -641,6 +836,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     key.startsWith('dispatch.') ||
     key.startsWith('cancellation.') ||
     key.startsWith('disposal.') ||
+    // P2-RSK-1: risk weights and thresholds tune alerts only, no money effect.
+    key.startsWith('risk.') ||
     key === 'rider.dailyPickupTarget'
   ) {
     return 'dispatch';

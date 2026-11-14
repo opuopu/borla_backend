@@ -351,6 +351,8 @@ const findAvailableRiders = async (userId: string, query: IFindRidersQuery) => {
       isDeleted: false,
       onlineStatus: 'online',
       location: { not: null },
+      // P2-RSK-2: restricted or frozen riders are not offered to customers.
+      NOT: { riskStatus: { in: ['restricted', 'frozen'] } },
     },
     select: {
       id: true,

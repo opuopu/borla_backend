@@ -10,6 +10,7 @@ import {
 } from './message.interface';
 
 import { ALLOWED_BOOKING_STATUSES_FOR_CHAT } from './message.constants';
+import { markFirstResponse } from '../supportCases/supportCase.response';
 
 const SUPPORT_ADMIN_ROLES = [
   'admin',
@@ -1040,6 +1041,9 @@ const replySupportMessageByAdmin = async (
     text: payload.text,
     imagePaths: payload.imagePaths,
   });
+
+  // P2-SUP-2: the first staff message in the chat is the case's first response.
+  await markFirstResponse({ chatId: chat.id }, 'chat');
 
   return {
     chatId: chat.id,

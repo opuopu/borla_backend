@@ -15,6 +15,7 @@ import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
 import crypto from 'crypto';
+import { riskHooks } from '../risk/risk.hooks';
 import config from 'app/config';
 
 interface ICustomerPaymentHistoryQuery {
@@ -566,6 +567,16 @@ const syncTransactionStatus = async (
     if (reported === null || reported !== expected) {
       const reason = reported === null ? 'AMOUNT_NOT_CONFIRMED' : 'AMOUNT_MISMATCH';
       console.error(`ALERT COLLECTION_${reason}`, { transactionId: txn.id, expected, reported });
+      // P2-RSK-1: also a risk alert in the payment_anomaly queue (never throws).
+      void riskHooks.onCollectionMismatch({
+        transactionId: txn.id,
+        userId: txn.userId,
+        isTopup: txn.type === 'TOPUP',
+        bookingId: txn.bookingId,
+        reason,
+        expected,
+        reported,
+      });
       await prisma.transaction.updateMany({
         where: { id: txn.id, status: { in: ['pending', 'failed'] } },
         data: { description: `${reason}: Hubtel reported ${reported ?? 'no amount'} pesewas, expected ${expected}. Finance to check.` },
