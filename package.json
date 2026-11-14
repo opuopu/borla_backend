@@ -25,7 +25,8 @@
     "prisma:migrate": "npx prisma db push && node scripts/ensure-contact-indexes.cjs",
     "prisma:studio": "npx prisma studio",
     "prisma:contact-indexes": "node scripts/ensure-contact-indexes.cjs",
-    "db:snapshot": "node scripts/db-snapshot.cjs"
+    "db:snapshot": "node scripts/db-snapshot.cjs",
+    "seed:demo": "ts-node -T -r tsconfig-paths/register scripts/seed-demo-data.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.844.0",
