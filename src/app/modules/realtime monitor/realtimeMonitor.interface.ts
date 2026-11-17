@@ -19,6 +19,8 @@ export interface IRealtimeRiderItem {
   avatar: string | null;
   status: 'Busy' | 'Available' | 'Offline';
   mapStatus: 'active' | 'available' | 'pending';
+  /** tricycle | motorbike | pickup | van; null means tricycle (CD-74). */
+  vehicleType: string | null;
   latitude: number | null;
   longitude: number | null;
 }

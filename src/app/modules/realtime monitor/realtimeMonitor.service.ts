@@ -240,6 +240,7 @@ const getRealtimeRiders = async (query: {
         profilePicture: true,
         onlineStatus: true,
         location: true,
+        vehicleType: true,
       },
       orderBy: {
         updatedAt: 'desc',
@@ -289,6 +290,7 @@ const getRealtimeRiders = async (query: {
       avatar: rider.profilePicture || null,
       status: mappedStatus.status,
       mapStatus: mappedStatus.mapStatus,
+      vehicleType: rider.vehicleType ?? null,
       latitude,
       longitude,
     };

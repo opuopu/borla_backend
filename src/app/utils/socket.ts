@@ -662,12 +662,13 @@ export const initializeSocket = (
           if (!socket.data.riderProfile) {
             socket.data.riderProfile = await prisma.user.findUnique({
               where: { id: userId },
-              select: { name: true, profilePicture: true },
+              select: { name: true, profilePicture: true, vehicleType: true },
             });
           }
           const profile = socket.data.riderProfile as {
             name?: string | null;
             profilePicture?: string | null;
+            vehicleType?: string | null;
           } | null;
 
           getIO()
@@ -676,6 +677,7 @@ export const initializeSocket = (
               id: userId,
               name: profile?.name ?? null,
               avatar: profile?.profilePicture || null,
+              vehicleType: profile?.vehicleType ?? null,
               status: 'Busy',
               mapStatus: 'active',
               latitude: loc.latitude,
