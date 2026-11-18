@@ -6,17 +6,25 @@ import { messageServices } from './message.service';
 import { IGetChatsQuery, IGetMessagesQuery } from './message.interface';
 import { ADMIN_SUPPORT_ROOM, emitToRooms } from '../../utils/socket';
 import { toPublicUploadPath } from '@app/utils/filePathSanitizer';
+import { removeUploadedFiles } from './message.cleanup';
 
 const sendMessage = catchAsync(async (req: Request, res: Response) => {
   const imagePaths = Array.isArray(req.files)
     ? req.files.map((file: any) => toPublicUploadPath(file.path))
     : [];
 
-  const result = await messageServices.sendMessage(req.user.userId, {
-    bookingId: req.params.bookingId as string,
-    text: req.body.text,
-    imagePaths,
-  });
+  let result;
+  try {
+    result = await messageServices.sendMessage(req.user.userId, {
+      bookingId: req.params.bookingId as string,
+      text: req.body.text,
+      imagePaths,
+    });
+  } catch (error) {
+    // MA-1z2: refused send (403/409/400): do not keep the uploaded images.
+    removeUploadedFiles(req.files);
+    throw error;
+  }
 
   // K25: one delivery per socket (chat room and the receiver's user room).
   emitToRooms(
@@ -32,6 +40,35 @@ const sendMessage = catchAsync(async (req: Request, res: Response) => {
     data: result,
   });
 });
+
+// MA-1z: unread count and mark-seen for one booking's chat.
+const getBookingUnreadCount = catchAsync(async (req: Request, res: Response) => {
+  const result = await messageServices.getBookingUnreadCount(
+    req.user.userId,
+    req.params.bookingId as string,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Unread count retrieved successfully',
+    data: result,
+  });
+});
+
+const markBookingMessagesSeen = catchAsync(
+  async (req: Request, res: Response) => {
+    const result = await messageServices.markBookingMessagesSeen(
+      req.user.userId,
+      req.params.bookingId as string,
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Messages marked as seen',
+      data: result,
+    });
+  },
+);
 
 const getBookingMessages = catchAsync(async (req: Request, res: Response) => {
   const result = await messageServices.getBookingMessages(
@@ -230,6 +267,8 @@ const replySupportMessageByAdmin = catchAsync(
 
 export const messageControllers = {
   sendMessage,
+  getBookingUnreadCount,
+  markBookingMessagesSeen,
   getBookingMessages,
   getMyChats,
   sendSupportMessageByUser,

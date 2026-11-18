@@ -154,7 +154,9 @@ const resetPassword = catchAsync(async (req: Request, res: Response) => {
 
 // refresh token
 const refreshToken = catchAsync(async (req: Request, res: Response) => {
-  const { refreshToken } = req.cookies;
+  // MA-0r: cookie (dashboard) first, then the JSON body (mobile app).
+  const refreshToken: string | undefined =
+    req.cookies?.refreshToken || req.body?.refreshToken;
   const result = await authServices.refreshToken(refreshToken);
   sendResponse(res, {
     statusCode: httpStatus.OK,

@@ -106,6 +106,11 @@ model User {
   vehicleCargoVolumeL   Int?
   vehicleMaxBags        Int?
   vehicleFullAt         DateTime?
+  // MA-0s: rider's acceptance of the Safety & Sanitation Toolkit (null = not yet).
+  // Version = latest section updatedAt at acceptance; ids = the sections shown.
+  safetyToolkitAcceptedAt         DateTime?
+  safetyToolkitAcceptedVersion    String?
+  safetyToolkitAcceptedSectionIds String[]  @default([])
   riskStatus            String? // P2-RSK-2: cached none|restricted|frozen (null = none); the risk_measures rows are the source
   expireAt            DateTime?          @default(now())
   isDeleted           Boolean            @default(false)
@@ -412,6 +417,9 @@ model Messages {
   senderId   String  @db.ObjectId
   receiverId String  @db.ObjectId
   chatId     String  @db.ObjectId
+  // MA-1z: booking the message belongs to (one chat is shared per customer/rider pair).
+  // Older rows have no bookingId; reads fall back to the booking's accept..final window.
+  bookingId  String? @db.ObjectId
   text       String?
   seen       Boolean @default(false)
 
@@ -419,6 +427,8 @@ model Messages {
   updatedAt DateTime @updatedAt
 
   images Images[]
+
+  @@index([chatId, bookingId, createdAt])
 }
 
 model Images {

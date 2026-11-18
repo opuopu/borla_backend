@@ -1,15 +1,22 @@
-import { sendHubtelSMS } from '../auth/auth.service';
+import { Request } from 'express';
+import {
+  issueSession,
+  sendHubtelSMS,
+  signInBlock,
+  toPublicUser,
+} from '../auth/auth.service';
 import AppError from '../../error/AppError';
 import httpStatus from 'http-status';
 import { status } from '../../../generated/prisma';
 import { generateOtp } from '../../utils/otpGenerator';
 import moment from 'moment';
 import config from '../../config';
-import jwt, { JwtPayload, Secret } from 'jsonwebtoken';
+import jwt, { JwtPayload, Secret, SignOptions } from 'jsonwebtoken';
 import path from 'path';
 import { sendEmail } from '../../utils/mailSender';
 import fs from 'fs';
 import prisma from '../../shared/prisma';
+import { PASSWORD_RESET_PURPOSE } from '../auth/user.utils';
 
 const resendOtp = async (payload: {
   email?: string | null;
@@ -127,7 +134,16 @@ const resendOtp = async (payload: {
 // Wrong codes allowed per issued OTP before it is voided (P0-SEC-4).
 export const MAX_OTP_ATTEMPTS = 5;
 
-const verifyOtp = async (token: string, otp: string | number) => {
+// Life of the password-reset token and of the reset window it opens
+// (MA-0t, MA-0u).
+const RESET_WINDOW_MINUTES = 10;
+const RESET_TOKEN_EXPIRES_IN = `${RESET_WINDOW_MINUTES}m`;
+
+const verifyOtp = async (
+  token: string,
+  otp: string | number,
+  req?: Request,
+) => {
   if (!token)
     throw new AppError(httpStatus.UNAUTHORIZED, 'You are not authorized');
 
@@ -206,7 +222,15 @@ const verifyOtp = async (token: string, otp: string | number) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'OTP did not match');
   }
 
-  // Update verification record - mark status true, reset OTP & expiresAt
+  // MA-0s: `expireAt` is set when the account is created and cleared by its
+  // first successful verification, so a value here means sign-up verification
+  // (a password-reset OTP on a verified account has none).
+  const isSignupVerification = user.expireAt != null;
+  const isReset = !isSignupVerification || !req;
+
+  // Update verification record - mark status true, reset OTP. For a password
+  // reset, `expiredAt` becomes the reset window: /auth/reset-password needs it
+  // in the future and clears it, so each verified OTP allows one reset (MA-0u).
   const updateUser = await prisma.user.update({
     where: { id: user.id },
     omit: { password: true },
@@ -217,7 +241,9 @@ const verifyOtp = async (token: string, otp: string | number) => {
           where: { userId: user.id },
           data: {
             otp: 0,
-            expiredAt: null,
+            expiredAt: isReset
+              ? moment().add(RESET_WINDOW_MINUTES, 'minute').toDate()
+              : null,
             status: true,
             attempts: 0,
           },
@@ -226,17 +252,54 @@ const verifyOtp = async (token: string, otp: string | number) => {
     },
   });
 
-  const jwtPayload = {
-    email: updateUser.email,
-    role: updateUser.role,
-    userId: updateUser.id,
-  };
+  const publicUser = toPublicUser(updateUser);
+  // K15: an account /auth/login would refuse (rider awaiting approval,
+  // blocked, deleted) never gets a role-bearing token here either.
+  const block = signInBlock(updateUser);
 
-  const jwtToken = jwt.sign(jwtPayload, config.jwt_access_secret as Secret, {
-    expiresIn: '30d',
-  });
+  // MA-0t: the legacy `token` is kept because the Flutter app in the field
+  // reads it (as its session after sign-up and as the `token` header of
+  // /auth/reset-password). It now lasts as long as a login access token
+  // (it was 30 days).
+  const legacyToken = () =>
+    jwt.sign(
+      {
+        email: updateUser.email,
+        role: updateUser.role,
+        userId: updateUser.id,
+      },
+      config.jwt_access_secret as Secret,
+      { expiresIn: config.jwt_access_expires_in as SignOptions['expiresIn'] },
+    );
 
-  return { user: updateUser, token: jwtToken };
+  // Password reset (and any caller without a request): no session. Every
+  // account, refused or not, gets the same role-less purpose token: auth()
+  // refuses it and only /auth/reset-password accepts it (MA-0u). A refused
+  // account can still finish the reset; `sessionCode` says why it cannot
+  // sign in afterwards.
+  if (isReset) {
+    const resetToken = jwt.sign(
+      {
+        email: updateUser.email,
+        userId: updateUser.id,
+        purpose: PASSWORD_RESET_PURPOSE,
+      },
+      config.jwt_access_secret as Secret,
+      { expiresIn: RESET_TOKEN_EXPIRES_IN as SignOptions['expiresIn'] },
+    );
+    return block
+      ? { user: publicUser, token: resetToken, sessionCode: block.code }
+      : { user: publicUser, token: resetToken };
+  }
+
+  // MA-0s: sign-up verification signs the account in exactly as /auth/login
+  // would. A refused account gets no session and no token; `sessionCode`
+  // says why.
+  if (block) {
+    return { user: publicUser, sessionCode: block.code };
+  }
+  const session = await issueSession(updateUser, req, false);
+  return { ...session, token: legacyToken() };
 };
 
 export const otpServices = {

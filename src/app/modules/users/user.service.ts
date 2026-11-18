@@ -193,6 +193,10 @@ const getById = async (
       tricycleLicense: true,
       sanitationPermit: true,
       wasteCapacity: true,
+      riderVerified: true,
+      safetyToolkitAcceptedAt: true,
+      safetyToolkitAcceptedVersion: true,
+      safetyToolkitAcceptedSectionIds: true,
       ghanaCardIdS3: true,
       referralProfile: {
         select: {

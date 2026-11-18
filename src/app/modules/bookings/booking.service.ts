@@ -5,6 +5,12 @@ import { STATUS_MAP } from './booking.constants';
 import { Prisma, bookingStatus } from '../../../generated/prisma';
 import { getHistoryRange, HistoryFilter } from './booking.history';
 import {
+  myBookingsStatusWhere,
+  PUBLIC_RIDER_SELECT,
+  toPublicRider,
+  toCustomerViewForRider,
+} from './booking.publicRider';
+import {
   ICreateBooking,
   IGetBookingsQuery,
   IUpdateBookingStatus,
@@ -437,7 +443,12 @@ const createBooking = async (
   // P1-PRC-1: price = standard bags x bag price (no distance, no weight
   // formula). Legacy app: each binQuantity unit is one standard bag; a
   // declared weight above bags x 13 kg only flags a revised quote at the door.
-  const quote = await quoteForBags(payload.bagCount ?? payload.binQuantity);
+  const bags = payload.bagCount ?? payload.binQuantity;
+  if (bags == null) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Number of bags is required');
+  }
+  const quote = await quoteForBags(bags);
+  const STANDARD_BAG_BIN_SIZE = 'Standard bag';
   // P1-MON-3 (CD-52): an unpaid job (MoMo failed after pickup) blocks new bookings.
   await moneyPostings.assertCustomerCanBook(userId);
   const rates = await resolveMoneyRates();
@@ -452,10 +463,13 @@ const createBooking = async (
       userId,
       wasteCategory: payload.wasteCategory,
       wasteImages: payload.wasteImages,
-      binSize: payload.binSize,
+      binSize: payload.binSize ?? STANDARD_BAG_BIN_SIZE,
       // Kept equal to the priced bags so riders see what was quoted.
       binQuantity: quote.bagCount,
-      wasteSize: payload.wasteSize,
+      // MA-1b: without a declared weight, plan each bag at the standard bag
+      // weight setting (CD-74), used by capacity and kg reports.
+      wasteSize:
+        payload.wasteSize ?? quote.bagCount * quote.maxWeightPerBagKg,
       pickupLocation,
       pickupAddress: payload.pickupAddress,
       dropoffLocation,
@@ -972,25 +986,15 @@ const getHistoryPage = async (
 
 // Get user's own bookings
 const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
-  const { page = 1, limit = 10 } = query;
-  let { status } = query;
+  const { page = 1, limit = 10, status } = query;
   const skip = (page - 1) * limit;
 
-  const whereCondition: any = {
+  // MA-1z: `open` = every non-final status; `scheduled` = isScheduled jobs not
+  // started yet. Other keys map through STATUS_MAP as before.
+  const whereCondition: Prisma.BookingWhereInput = {
     userId,
+    ...myBookingsStatusWhere(status, STATUS_MAP),
   };
-
-  if (status) {
-    status = STATUS_MAP[status] || status; // Map to internal status if needed
-  }
-
-  if (status && typeof status === 'string') {
-    whereCondition.status = status;
-  }
-
-  if (status && typeof status === 'object' && Array.isArray(status)) {
-    whereCondition.status = { in: status };
-  }
 
   const [bookings, total] = await Promise.all([
     prisma.booking.findMany({
@@ -1007,17 +1011,8 @@ const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
             profilePicture: true,
           },
         },
-        rider: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            phoneNumber: true,
-            profilePicture: true,
-            location: true,
-            locationName: true,
-          },
-        },
+        // MA-1z: public rider view only (no email).
+        rider: { select: PUBLIC_RIDER_SELECT },
       },
       orderBy: {
         createdAt: 'desc',
@@ -1043,15 +1038,11 @@ const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
   // Attach rider stats to bookings
   const bookingsWithStats = bookings.map(booking => ({
     ...booking,
-    rider: booking.rider
-      ? {
-          ...booking.rider,
-          averageRating: riderStatsMap.get(booking.riderId)?.averageRating || 0,
-          totalRatings: riderStatsMap.get(booking.riderId)?.totalRatings || 0,
-          completedBookings:
-            riderStatsMap.get(booking.riderId)?.completedBookings || 0,
-        }
-      : null,
+    rider: toPublicRider(
+      booking.rider,
+      booking.status,
+      riderStatsMap.get(booking.riderId),
+    ),
   }));
 
   return {
@@ -1259,17 +1250,8 @@ const getBookingById = async (bookingId: string, userId: string) => {
           profilePicture: true,
         },
       },
-      rider: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phoneNumber: true,
-          profilePicture: true,
-          location: true,
-          locationName: true,
-        },
-      },
+      // MA-1z: public rider view only (no email).
+      rider: { select: PUBLIC_RIDER_SELECT },
     },
   });
 
@@ -1285,23 +1267,29 @@ const getBookingById = async (bookingId: string, userId: string) => {
     );
   }
 
+  // MA-1z2: a rider sees the customer's id, name, photo and (while open) phone only.
+  const isRiderView = booking.riderId === userId && booking.userId !== userId;
+  const detail = isRiderView
+    ? { ...booking, user: toCustomerViewForRider(booking.user, booking.status) }
+    : booking;
+
+  // MA-1y: whether the customer already rated this job (hides the rating form).
+  const ratedByMe =
+    booking.userId === userId
+      ? (await prisma.rating.count({ where: { bookingId } })) > 0
+      : false;
+
   // Add rider stats if rider exists
   if (booking.riderId) {
     const riderStats = await getRiderStats(booking.riderId);
     return {
-      ...booking,
-      rider: booking.rider
-        ? {
-            ...booking.rider,
-            averageRating: riderStats.averageRating,
-            totalRatings: riderStats.totalRatings,
-            completedBookings: riderStats.completedBookings,
-          }
-        : null,
+      ...detail,
+      ratedByMe,
+      rider: toPublicRider(booking.rider, booking.status, riderStats),
     };
   }
 
-  return booking;
+  return { ...detail, ratedByMe };
 };
 
 // Accept booking (Rider)

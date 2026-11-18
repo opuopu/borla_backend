@@ -16,6 +16,8 @@ router.post(
   validateRequest(validations.createSchema),
   controllers.createSection,
 );
+// MA-0s: a rider records that they accept the toolkit (idempotent).
+router.post('/accept', auth('rider'), controllers.acceptToolkit);
 router.patch(
   '/:sectionId',
   auth(...admins),

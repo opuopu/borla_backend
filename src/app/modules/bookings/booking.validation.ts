@@ -70,7 +70,11 @@ const createBookingZodSchema = z.object({
   body: z.object({
     wasteCategory: z.enum(['organic', 'metal', 'plastic', 'general', 'paper']),
     wasteImages: z.array(z.string()).optional().default([]),
-    binSize: z.string().nonempty('Bin size is required'),
+    // MA-1b: the bag app sends only `bagCount`; the legacy bin/kg fields are
+    // optional and the server fills them (binQuantity = bags, wasteSize =
+    // bags x pricing.standardBagMaxWeightKg). One of bagCount/binQuantity is
+    // required (checked below).
+    binSize: z.string().nonempty('Bin size is required').optional(),
     binQuantity: z
       .union([z.number(), z.string()])
       .transform(val => {
@@ -78,9 +82,10 @@ const createBookingZodSchema = z.object({
         if (isNaN(num)) throw new Error('Invalid bin quantity');
         return num;
       })
-      .refine(val => val > 0, 'Bin quantity must be greater than 0'),
+      .refine(val => val > 0, 'Bin quantity must be greater than 0')
+      .optional(),
     bagCount: bagCountField.optional(),
-    wasteSize: z.coerce.number().finite().positive(),
+    wasteSize: z.coerce.number().finite().positive().optional(),
     pickupLatitude: z
       .union([z.number(), z.string()])
       .transform(val => {
@@ -214,6 +219,9 @@ const createBookingZodSchema = z.object({
     //     return num;
     //   })
     //   .refine(val => val >= 0, 'Price must be non-negative'),
+  }).refine(body => body.bagCount != null || body.binQuantity != null, {
+    message: 'Number of bags is required',
+    path: ['bagCount'],
   }),
 });
 
@@ -256,6 +264,7 @@ const getBookingsQueryZodSchema = z.object({
             [
               'pending',
               'accepted',
+              'open',
               'ongoing',
               'scheduled',
               'history',
@@ -269,7 +278,7 @@ const getBookingsQueryZodSchema = z.object({
             ].includes(val),
           {
             message:
-              'Status must be one of: pending, accepted, ongoing, scheduled, history, arrived_pickup, garbage_ready, garbage_collected, payment_collected, heading_to_station, completed, cancelled',
+              'Status must be one of: pending, accepted, open, ongoing, scheduled, history, arrived_pickup, garbage_ready, garbage_collected, payment_collected, heading_to_station, completed, cancelled',
           },
         ),
       page: z.string().transform(val => {

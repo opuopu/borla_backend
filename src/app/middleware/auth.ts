@@ -30,7 +30,8 @@ const auth = (...userRoles: string[]) => {
     // Only session access tokens carry a role. OTP, signup-verification and
     // reset tokens are signed with the same secret but have no role; they must
     // never work as access tokens.
-    if (!decode.role) {
+    // A purpose token (password reset, MA-0u) is never a session either.
+    if (!decode.role || decode.purpose) {
       throw new AppError(httpStatus.UNAUTHORIZED, 'unauthorized');
     }
     const isUserExist = await prisma.user.findFirst({
@@ -58,6 +59,15 @@ const auth = (...userRoles: string[]) => {
 
     if (isUserExist.isDeleted) {
       throw new AppError(httpStatus.UNAUTHORIZED, 'your account is deleted');
+    }
+
+    // K15 (MA-0t): a rider not yet approved holds no session, whatever token
+    // is presented (approval withdrawn, or a token issued before this check).
+    if (role === 'rider' && isUserExist.riderVerified === false) {
+      throw new AppError(
+        httpStatus.UNAUTHORIZED,
+        'your rider account is pending approval',
+      );
     }
 
     if (!isUserExist.verification?.status) {

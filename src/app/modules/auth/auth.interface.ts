@@ -17,6 +17,7 @@ export type ISignup = {
   tricycleLicense?: string[];
   sanitationPermit?: string[];
   wasteCapacity?: number;
+  safetyToolkitAccepted?: boolean;
   password: string;
   confirmPassword: string;
   referralCode?: string;

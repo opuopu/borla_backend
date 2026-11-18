@@ -9,7 +9,11 @@ import {
   ISendSupportMessagePayload,
 } from './message.interface';
 
-import { ALLOWED_BOOKING_STATUSES_FOR_CHAT } from './message.constants';
+import {
+  ALLOWED_BOOKING_STATUSES_FOR_CHAT,
+  FINAL_BOOKING_STATUSES_FOR_CHAT,
+} from './message.constants';
+import { bookingMessageScope } from './message.scope';
 import { markFirstResponse } from '../supportCases/supportCase.response';
 
 const SUPPORT_ADMIN_ROLES = [
@@ -34,6 +38,7 @@ const isBookingCustomerRole = (role: string) =>
 const getBookingAndValidateParticipant = async (
   bookingId: string,
   authUserId: string,
+  mode: 'read' | 'write' = 'read',
 ) => {
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
@@ -42,6 +47,10 @@ const getBookingAndValidateParticipant = async (
       userId: true,
       riderId: true,
       status: true,
+      createdAt: true,
+      acceptedAt: true,
+      completedAt: true,
+      cancelledAt: true,
       user: {
         select: {
           id: true,
@@ -63,6 +72,14 @@ const getBookingAndValidateParticipant = async (
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
   }
 
+  // Check participation first so a stranger learns nothing about the booking state.
+  if (authUserId !== booking.userId && authUserId !== booking.riderId) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You are not allowed to access chat for this booking',
+    );
+  }
+
   if (!booking.riderId) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -70,17 +87,23 @@ const getBookingAndValidateParticipant = async (
     );
   }
 
+  // MA-1z: the chat is read-only once the job is final.
+  if (
+    mode === 'write' &&
+    FINAL_BOOKING_STATUSES_FOR_CHAT.includes(booking.status)
+  ) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Chat is closed because this booking is finished',
+      '',
+      'BOOKING_CHAT_CLOSED',
+    );
+  }
+
   if (!ALLOWED_BOOKING_STATUSES_FOR_CHAT.includes(booking.status)) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
       'Chat is not available for this booking status',
-    );
-  }
-
-  if (authUserId !== booking.userId && authUserId !== booking.riderId) {
-    throw new AppError(
-      httpStatus.FORBIDDEN,
-      'You are not allowed to access chat for this booking',
     );
   }
 
@@ -117,6 +140,7 @@ const findOrCreateChatForBookingParticipants = async (
 
 const createMessageWithImages = async (params: {
   chatId: string;
+  bookingId?: string;
   senderId: string;
   receiverId: string;
   text?: string;
@@ -135,6 +159,7 @@ const createMessageWithImages = async (params: {
   const message = await prisma.messages.create({
     data: {
       chatId: params.chatId,
+      bookingId: params.bookingId,
       senderId: params.senderId,
       receiverId: params.receiverId,
       text: normalizedText || null,
@@ -307,6 +332,7 @@ const sendMessage = async (
   const booking = await getBookingAndValidateParticipant(
     payload.bookingId,
     authUserId,
+    'write',
   );
 
   const userId = booking.userId;
@@ -316,6 +342,7 @@ const sendMessage = async (
   const chat = await findOrCreateChatForBookingParticipants(userId, riderId);
   const messageWithImages = await createMessageWithImages({
     chatId: chat.id,
+    bookingId: booking.id,
     senderId: authUserId,
     receiverId,
     text: payload.text,
@@ -373,11 +400,12 @@ const getBookingMessages = async (
     };
   }
 
+  // MA-1z: one chat is shared by the customer/rider pair across bookings, so
+  // only return (and mark seen) the messages of this booking.
+  const scope = bookingMessageScope(chat.id, booking);
   const [messages, total] = await Promise.all([
     prisma.messages.findMany({
-      where: {
-        chatId: chat.id,
-      },
+      where: scope,
       include: {
         images: true,
       },
@@ -388,18 +416,14 @@ const getBookingMessages = async (
       take: limit,
     }),
     prisma.messages.count({
-      where: {
-        chatId: chat.id,
-      },
+      where: scope,
     }),
   ]);
 
   if (messages.length) {
     await prisma.messages.updateMany({
       where: {
-        chatId: chat.id,
-        receiverId: authUserId,
-        seen: false,
+        AND: [scope, { receiverId: authUserId, seen: false }],
       },
       data: {
         seen: true,
@@ -420,6 +444,54 @@ const getBookingMessages = async (
       rider: booking.rider,
     },
   };
+};
+
+const findBookingChat = (userId: string, riderId: string) =>
+  prisma.chat.findFirst({
+    where: {
+      status: 'active',
+      AND: [
+        { participants: { some: { userId } } },
+        { participants: { some: { userId: riderId } } },
+      ],
+    },
+    select: { id: true },
+  });
+
+// MA-1z: unread messages of one booking for the signed-in participant.
+const getBookingUnreadCount = async (authUserId: string, bookingId: string) => {
+  const booking = await getBookingAndValidateParticipant(bookingId, authUserId);
+  const chat = await findBookingChat(booking.userId, booking.riderId as string);
+  if (!chat) return { bookingId: booking.id, unread: 0 };
+  const unread = await prisma.messages.count({
+    where: {
+      AND: [
+        bookingMessageScope(chat.id, booking),
+        { receiverId: authUserId, seen: false },
+      ],
+    },
+  });
+  return { bookingId: booking.id, unread };
+};
+
+// MA-1z: mark every message of one booking addressed to the caller as seen.
+const markBookingMessagesSeen = async (
+  authUserId: string,
+  bookingId: string,
+) => {
+  const booking = await getBookingAndValidateParticipant(bookingId, authUserId);
+  const chat = await findBookingChat(booking.userId, booking.riderId as string);
+  if (!chat) return { bookingId: booking.id, updated: 0 };
+  const result = await prisma.messages.updateMany({
+    where: {
+      AND: [
+        bookingMessageScope(chat.id, booking),
+        { receiverId: authUserId, seen: false },
+      ],
+    },
+    data: { seen: true },
+  });
+  return { bookingId: booking.id, updated: result.count };
 };
 
 const getMyChats = async (authUserId: string, query: IGetChatsQuery) => {
@@ -1054,6 +1126,8 @@ const replySupportMessageByAdmin = async (
 export const messageServices = {
   sendMessage,
   getBookingMessages,
+  getBookingUnreadCount,
+  markBookingMessagesSeen,
   getMyChats,
   sendSupportMessageByUser,
   getMySupportChats,

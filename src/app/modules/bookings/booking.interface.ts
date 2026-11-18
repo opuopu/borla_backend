@@ -1,11 +1,12 @@
 export interface ICreateBooking {
   wasteCategory: 'organic' | 'metal' | 'plastic' | 'general' | 'paper';
   wasteImages: string[];
-  binSize: string;
-  binQuantity: number;
+  // MA-1b: legacy bin/kg fields are optional; the server fills them.
+  binSize?: string;
+  binQuantity?: number;
   // P1-PRC-1: standard bags (RN app). Legacy clients omit it: binQuantity.
   bagCount?: number;
-  wasteSize: number;
+  wasteSize?: number;
   pickupLatitude: number;
   pickupLongitude: number;
   pickupAddress: string;

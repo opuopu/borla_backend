@@ -17,7 +17,6 @@
 //
 // Run with ts-node (transpile only; scripts/ is outside the tsconfig scope):
 //   ts-node -T -r tsconfig-paths/register scripts/seed-demo-data.ts
-/* eslint-disable @typescript-eslint/no-explicit-any, no-console */
 import 'dotenv/config';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
@@ -352,7 +351,6 @@ async function seed(db: any) {
     { k: 'C10', name: 'Demo Accra Mall Facilities', role: 'institute', area: [-0.1384, 5.6128], address: 'Tetteh Quarshie Link, Spintex' },
   ];
   const cid = (k: string) => oid(`customer:${k}`);
-  C.forEach((c, i) => c.k);
   for (let i = 0; i < C.length; i++) {
     const c = C[i];
     await put(

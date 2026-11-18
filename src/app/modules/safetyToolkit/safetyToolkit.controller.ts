@@ -43,7 +43,17 @@ const deleteSection = catchAsync(async (req: Request, res: Response) => {
     data,
   });
 });
+const acceptToolkit = catchAsync(async (req: Request, res: Response) => {
+  const data = await services.acceptToolkit(req.user?.userId as string);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Safety toolkit accepted',
+    data,
+  });
+});
 export const safetyToolkitControllers = {
+  acceptToolkit,
   createSection,
   getAllSections,
   updateSection,

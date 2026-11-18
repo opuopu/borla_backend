@@ -59,7 +59,11 @@ router.post(
 );
 router.use('/2fa', twoFactorRoutes);
 
-router.post('/refresh-token', authControllers.refreshToken);
+router.post(
+  '/refresh-token',
+  validateRequest(authValidations.refreshTokenZodSchema),
+  authControllers.refreshToken,
+);
 
 router.post(
   '/logout',
@@ -83,6 +87,7 @@ router.patch(
     USER_ROLE.admin,
     USER_ROLE.user,
     USER_ROLE.institute,
+    USER_ROLE.rider,
   ),
   validateRequest(authValidations.changePasswordZodSchema),
   authControllers.changePassword,

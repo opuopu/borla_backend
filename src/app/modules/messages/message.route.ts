@@ -6,6 +6,7 @@ import { messageControllers } from './message.controller';
 import { messageValidations } from './message.validation';
 import fileUpload from '../../middleware/fileUpload';
 import path from 'path';
+import { discardUploadsOnError } from './message.cleanup';
 
 const router = Router();
 const imageUpload = fileUpload(
@@ -26,11 +27,29 @@ router.get(
   messageControllers.getBookingMessages,
 );
 
+// MA-1z: unread messages of this booking for the caller.
+router.get(
+  '/booking/:bookingId/unread-count',
+  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  validateRequest(messageValidations.getMessagesZodSchema),
+  messageControllers.getBookingUnreadCount,
+);
+
+// MA-1z: mark this booking's messages addressed to the caller as seen.
+router.patch(
+  '/booking/:bookingId/seen',
+  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  validateRequest(messageValidations.getMessagesZodSchema),
+  messageControllers.markBookingMessagesSeen,
+);
+
 router.post(
   '/booking/:bookingId',
   auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
   imageUpload.array('images', 5),
-  validateRequest(messageValidations.sendMessageZodSchema),
+  discardUploadsOnError(
+    validateRequest(messageValidations.sendMessageZodSchema),
+  ),
   messageControllers.sendMessage,
 );
 

@@ -1,6 +1,7 @@
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
+import { emitToUser } from '../../utils/socket';
 import { settingsServices } from '../settings/settings.service';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import {
@@ -168,9 +169,44 @@ export const hasPendingQuote = async (bookingId: string) => {
   return !!booking?.pendingQuoteUntil && booking.pendingQuoteUntil > new Date();
 };
 
-/** Marks a lapsed proposed quote as expired (bookkeeping; idempotent). */
+type QuoteEvent = 'proposed' | 'accepted' | 'rejected' | 'withdrawn' | 'lapsed';
+
+/**
+ * MA-1y: tell the booking's customer and assigned rider that a revised quote
+ * changed, so the app refetches instead of waiting for its poll. Call after
+ * the transaction has committed. Sockets are best effort; a failure never
+ * affects the quote.
+ */
+const emitQuoteEvent = (
+  event: QuoteEvent,
+  booking: { id: string; userId: string; riderId?: string | null },
+  quote: { id: string; bagCount: number; totalPesewas: number } | null,
+) => {
+  if (!quote) return;
+  const payload = {
+    bookingId: booking.id,
+    quoteId: quote.id,
+    status: event,
+    bagCount: quote.bagCount,
+    totalPesewas: quote.totalPesewas,
+  };
+  for (const userId of [booking.userId, booking.riderId]) {
+    if (!userId) continue;
+    try {
+      emitToUser(userId, `booking:quote:${event}`, payload);
+    } catch {
+      // best effort
+    }
+  }
+};
+
+/**
+ * Marks a lapsed proposed quote as expired (bookkeeping; idempotent). Expiry
+ * is detected lazily (when the customer answers late or the rider proposes
+ * again); there is no scheduler. Returns the quote when it was moved now.
+ */
 const expireLapsed = async (tx: Tx, bookingId: string, quoteId: string | null) => {
-  if (!quoteId) return;
+  if (!quoteId) return null;
   const moved = await tx.jobQuote.updateMany({
     where: { id: quoteId, bookingId, status: 'proposed' },
     data: { status: 'expired', decidedAt: new Date() },
@@ -182,7 +218,12 @@ const expireLapsed = async (tx: Tx, bookingId: string, quoteId: string | null) =
       actor: { type: 'system' },
       data: { quoteId },
     });
+    return tx.jobQuote.findUnique({
+      where: { id: quoteId },
+      select: { id: true, bagCount: true, totalPesewas: true },
+    });
   }
+  return null;
 };
 
 const proposeRevisedQuote = async (
@@ -194,6 +235,7 @@ const proposeRevisedQuote = async (
     where: { id: bookingId },
     select: {
       id: true,
+      userId: true,
       riderId: true,
       status: true,
       bagCount: true,
@@ -250,8 +292,9 @@ const proposeRevisedQuote = async (
   ).value as number;
   const until = new Date(now.getTime() + timeout * 60_000);
 
-  return transactionWithRetry(async tx => {
-    await expireLapsed(tx, bookingId, booking.pendingQuoteId);
+  let lapsedQuote: Awaited<ReturnType<typeof expireLapsed>> = null;
+  const result = await transactionWithRetry(async tx => {
+    lapsedQuote = await expireLapsed(tx, bookingId, booking.pendingQuoteId);
     const created = await tx.jobQuote.create({
       data: {
         bookingId,
@@ -300,6 +343,9 @@ const proposeRevisedQuote = async (
     });
     return created;
   });
+  emitQuoteEvent('lapsed', booking, lapsedQuote);
+  emitQuoteEvent('proposed', booking, result);
+  return result;
 };
 
 const decideRevisedQuote = async (
@@ -313,6 +359,7 @@ const decideRevisedQuote = async (
     select: {
       id: true,
       userId: true,
+      riderId: true,
       status: true,
       quoteId: true,
       pendingQuoteId: true,
@@ -330,7 +377,10 @@ const decideRevisedQuote = async (
   }
   const now = new Date();
   if (!booking.pendingQuoteUntil || booking.pendingQuoteUntil <= now) {
-    await transactionWithRetry(tx => expireLapsed(tx, bookingId, quoteId));
+    const lapsed = await transactionWithRetry(tx =>
+      expireLapsed(tx, bookingId, quoteId),
+    );
+    emitQuoteEvent('lapsed', booking, lapsed);
     throw new AppError(
       httpStatus.CONFLICT,
       'This revised quote has expired; the original quote stays',
@@ -338,7 +388,7 @@ const decideRevisedQuote = async (
   }
 
   const rates = await resolveMoneyRates();
-  return transactionWithRetry(async tx => {
+  const decided = await transactionWithRetry(async tx => {
     const moved = await tx.jobQuote.updateMany({
       where: { id: quoteId, bookingId, status: 'proposed' },
       data: {
@@ -404,6 +454,8 @@ const decideRevisedQuote = async (
     });
     return tx.jobQuote.findUniqueOrThrow({ where: { id: quoteId } });
   });
+  emitQuoteEvent(decision === 'accept' ? 'accepted' : 'rejected', booking, decided);
+  return decided;
 };
 
 /** The rider takes back a revised quote (e.g. miscounted); original stays. */
@@ -411,8 +463,8 @@ const withdrawRevisedQuote = async (
   bookingId: string,
   riderId: string,
   quoteId: string,
-) =>
-  transactionWithRetry(async tx => {
+) => {
+  const withdrawn = await transactionWithRetry(async tx => {
     const moved = await tx.jobQuote.updateMany({
       where: { id: quoteId, bookingId, status: 'proposed', proposedById: riderId },
       data: { status: 'withdrawn', decidedById: riderId, decidedAt: new Date() },
@@ -432,6 +484,13 @@ const withdrawRevisedQuote = async (
     });
     return tx.jobQuote.findUniqueOrThrow({ where: { id: quoteId } });
   });
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, userId: true, riderId: true },
+  });
+  if (booking) emitQuoteEvent('withdrawn', booking, withdrawn);
+  return withdrawn;
+};
 
 /** Quotes of a job, newest first: customer, assigned rider or staff. */
 const listQuotes = async (

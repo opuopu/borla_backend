@@ -51,6 +51,8 @@ const signupZodSchema = z
         tricycleLicense: z.array(z.string().min(1)).max(1).optional(),
         sanitationPermit: z.array(z.string().min(1)).max(1).optional(),
         wasteCapacity: z.coerce.number().finite().positive().optional(),
+        // MA-0s: the rider agreed to the Safety & Sanitation Toolkit before the form.
+        safetyToolkitAccepted: z.boolean().optional(),
         password: z
           .string()
           .nonempty('Password is required')
@@ -191,7 +193,14 @@ const socialAuthZodSchema = z.object({
   }),
 });
 
+// MA-0r: the mobile app has no cookie jar, so the refresh token may also come
+// in the JSON body. Both are optional here; the controller prefers the cookie.
+const refreshTokenZodSchema = z.object({
+  body: z.object({ refreshToken: z.string().optional() }).optional(),
+});
+
 export const authValidations = {
+  refreshTokenZodSchema,
   signupZodSchema,
   loginZodSchema,
   changePasswordZodSchema,

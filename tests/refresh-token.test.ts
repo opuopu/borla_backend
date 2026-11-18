@@ -1,0 +1,110 @@
+// MA-0r: the refresh token is accepted from the cookie (dashboard) or from the
+// JSON body (mobile app). Same checks and same response either way.
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+
+jest.mock('@app/shared/prisma', () => ({
+  __esModule: true,
+  default: { user: { findFirst: jest.fn(), findUnique: jest.fn() } },
+}));
+
+import prisma from '@app/shared/prisma';
+import app from '../src/app';
+
+const USER_ID = '64b7f0c2a1b2c3d4e5f60741';
+const OTHER_ID = '64b7f0c2a1b2c3d4e5f60742';
+const findUnique = prisma.user.findUnique as unknown as jest.Mock;
+
+const account = (over: Record<string, unknown> = {}) => ({
+  id: USER_ID,
+  email: 'user@example.com',
+  role: 'user',
+  status: 'active',
+  isDeleted: false,
+  riderVerified: true,
+  verification: { status: true },
+  ...over,
+});
+
+const refreshFor = (
+  userId = USER_ID,
+  options: jwt.SignOptions = {},
+  secret = process.env.JWT_REFRESH_SECRET!,
+) => jwt.sign({ userId, role: 'user' }, secret, options);
+
+const post = () => request(app).post('/api/v1/auth/refresh-token');
+
+const expectAccessTokenFor = (res: request.Response, userId: string) => {
+  expect(res.status).toBe(200);
+  expect(res.body.success).toBe(true);
+  expect(Object.keys(res.body.data)).toEqual(['accessToken']);
+  const decoded = jwt.verify(
+    res.body.data.accessToken,
+    process.env.JWT_ACCESS_SECRET!,
+  ) as jwt.JwtPayload;
+  expect(decoded.userId).toBe(userId);
+};
+
+const expectRejected = (res: request.Response, status = 401) => {
+  expect(res.status).toBe(status);
+  expect(res.body.success).toBe(false);
+  expect(JSON.stringify(res.body)).not.toContain('accessToken');
+};
+
+describe('POST /auth/refresh-token', () => {
+  beforeEach(() => {
+    findUnique.mockImplementation(async ({ where }: { where: { id: string } }) =>
+      account({ id: where.id }),
+    );
+  });
+
+  it('renews from a JSON body token', async () => {
+    const res = await post().send({ refreshToken: refreshFor() });
+    expectAccessTokenFor(res, USER_ID);
+  });
+
+  it('still renews from the cookie with no body', async () => {
+    const res = await post().set('Cookie', `refreshToken=${refreshFor()}`);
+    expectAccessTokenFor(res, USER_ID);
+  });
+
+  it('prefers the cookie when both are sent', async () => {
+    const res = await post()
+      .set('Cookie', `refreshToken=${refreshFor(USER_ID)}`)
+      .send({ refreshToken: refreshFor(OTHER_ID) });
+    expectAccessTokenFor(res, USER_ID);
+  });
+
+  it('answers 401 without any token', async () => {
+    expectRejected(await post());
+    expectRejected(await post().send({}));
+    expectRejected(await post().send({ refreshToken: '' }));
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+
+  it('answers 401 for a malformed, wrongly signed or expired body token', async () => {
+    expectRejected(await post().send({ refreshToken: 'not-a-jwt' }));
+    expectRejected(
+      await post().send({ refreshToken: refreshFor(USER_ID, {}, 'wrong-secret') }),
+    );
+    expectRejected(
+      await post().send({ refreshToken: refreshFor(USER_ID, { expiresIn: -10 }) }),
+    );
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+
+  it('does not accept an access token as a refresh token', async () => {
+    const access = jwt.sign(
+      { userId: USER_ID, role: 'user' },
+      process.env.JWT_ACCESS_SECRET!,
+    );
+    expectRejected(await post().send({ refreshToken: access }));
+  });
+
+  it('refuses a blocked or deleted user with a valid body token', async () => {
+    findUnique.mockResolvedValue(account({ status: 'blocked' }));
+    expectRejected(await post().send({ refreshToken: refreshFor() }), 403);
+    findUnique.mockResolvedValue(account({ isDeleted: true }));
+    expectRejected(await post().send({ refreshToken: refreshFor() }), 403);
+  });
+});

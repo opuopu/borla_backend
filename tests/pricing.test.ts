@@ -23,6 +23,7 @@ jest.mock('@app/shared/prisma', () => {
 
 import prisma from '@app/shared/prisma';
 import { pricingServices, quoteForBags } from '@app/modules/pricing/pricing.service';
+import * as socket from '@app/utils/socket';
 import app from '../src/app';
 
 const db = prisma as any;
@@ -77,6 +78,65 @@ beforeEach(() => {
     where.id === OLD_QUOTE ? { unitPricePesewas: 4000, priceVersion: null } : proposed,
   );
   db.jobEvent.create.mockImplementation(async ({ data }: any) => data);
+});
+
+// MA-1y: socket events to the customer and the assigned rider.
+describe('quote socket events', () => {
+  let emit: jest.SpyInstance;
+  beforeEach(() => {
+    emit = jest.spyOn(socket, 'emitToUser').mockReturnValue(1);
+    db.jobQuote.findUnique = jest.fn().mockResolvedValue({ id: NEW_QUOTE, bagCount: 3, totalPesewas: 12000 });
+    db.jobQuote.findUniqueOrThrow.mockResolvedValue({ id: NEW_QUOTE, bagCount: 3, totalPesewas: 12000 });
+  });
+  afterEach(() => emit.mockRestore());
+  const body = (status: string) => ({
+    bookingId: BOOKING,
+    quoteId: NEW_QUOTE,
+    status,
+    bagCount: 3,
+    totalPesewas: 12000,
+  });
+
+  it('proposed goes to the customer and the rider', async () => {
+    db.booking.findUnique.mockResolvedValue(booking());
+    await pricingServices.proposeRevisedQuote(BOOKING, RIDER, { bagCount: 3, reason: 'heavier' });
+    expect(emit).toHaveBeenCalledWith(CUSTOMER, 'booking:quote:proposed', expect.objectContaining({ bookingId: BOOKING, status: 'proposed', bagCount: 3, totalPesewas: 12000 }));
+    expect(emit).toHaveBeenCalledWith(RIDER, 'booking:quote:proposed', expect.objectContaining({ status: 'proposed' }));
+  });
+
+  it.each([
+    ['accept', 'accepted'],
+    ['reject', 'rejected'],
+  ] as const)('%s emits %s with the quote summary', async (decision, status) => {
+    db.booking.findUnique.mockResolvedValue(pendingBooking());
+    await pricingServices.decideRevisedQuote(BOOKING, CUSTOMER, NEW_QUOTE, decision);
+    expect(emit).toHaveBeenCalledWith(CUSTOMER, `booking:quote:${status}`, body(status));
+    expect(emit).toHaveBeenCalledWith(RIDER, `booking:quote:${status}`, body(status));
+  });
+
+  it('withdrawn is emitted after the rider takes the quote back', async () => {
+    db.booking.findUnique.mockResolvedValue(pendingBooking());
+    await pricingServices.withdrawRevisedQuote(BOOKING, RIDER, NEW_QUOTE);
+    expect(emit).toHaveBeenCalledWith(CUSTOMER, 'booking:quote:withdrawn', body('withdrawn'));
+  });
+
+  it('lapsed is emitted when a late answer finds the quote expired (lazy detection)', async () => {
+    db.booking.findUnique.mockResolvedValue(pendingBooking({ pendingQuoteUntil: new Date(Date.now() - 1000) }));
+    await expect(
+      pricingServices.decideRevisedQuote(BOOKING, CUSTOMER, NEW_QUOTE, 'accept'),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(emit).toHaveBeenCalledWith(CUSTOMER, 'booking:quote:lapsed', body('lapsed'));
+    expect(emit).toHaveBeenCalledWith(RIDER, 'booking:quote:lapsed', body('lapsed'));
+  });
+
+  it('no event when the decision fails', async () => {
+    db.booking.findUnique.mockResolvedValue(pendingBooking());
+    db.jobQuote.updateMany.mockResolvedValue({ count: 0 });
+    await expect(
+      pricingServices.decideRevisedQuote(BOOKING, CUSTOMER, NEW_QUOTE, 'accept'),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(emit).not.toHaveBeenCalled();
+  });
 });
 
 describe('quoteForBags', () => {

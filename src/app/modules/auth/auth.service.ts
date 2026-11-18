@@ -11,7 +11,12 @@ import {
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
-import { createToken, isPasswordMatched, verifyToken } from './user.utils';
+import {
+  createToken,
+  isPasswordMatched,
+  PASSWORD_RESET_PURPOSE,
+  verifyToken,
+} from './user.utils';
 import { twoFactorServices } from './twofactor.service';
 import { ADMIN_ROLES } from '../users/user.constants';
 import config from 'app/config';
@@ -26,6 +31,7 @@ import fs from 'fs';
 import axios from 'axios';
 import { notificationService } from '../notifications/notification.service';
 import { generateUniqueReferralCode } from 'app/utils/referralCode';
+import { safetyToolkitServices } from '../safetyToolkit/safetyToolkit.service';
 
 const HUBTEL_DELIVERY_STATUS_DELAY_MS = 30_000;
 
@@ -265,6 +271,15 @@ const signup = async (payload: ISignup) => {
         ]
       : [];
 
+  // MA-0s: a rider who agreed to the toolkit before the form has it recorded
+  // with the account. An earlier acceptance is never overwritten.
+  const toolkitAcceptance =
+    userRole === 'rider' &&
+    payload.safetyToolkitAccepted === true &&
+    !existingUser?.safetyToolkitAcceptedAt
+      ? await safetyToolkitServices.buildAcceptance()
+      : {};
+
   // If user exists but not verified, update the user
   if (existingUser) {
     user = await prisma.user.update({
@@ -292,6 +307,7 @@ const signup = async (payload: ISignup) => {
             : [],
         wasteCapacity: userRole === 'rider' ? payload.wasteCapacity : null,
         riderVerified: userRole === 'rider' ? false : true, // Riders need admin approval
+        ...toolkitAcceptance,
         password: hashedPassword,
         verification: {
           update: {
@@ -334,6 +350,7 @@ const signup = async (payload: ISignup) => {
             : [],
         wasteCapacity: userRole === 'rider' ? payload.wasteCapacity : null,
         riderVerified: userRole === 'rider' ? false : true, // Riders need admin approval
+        ...toolkitAcceptance,
         password: hashedPassword,
         verification: {
           create: {
@@ -414,38 +431,74 @@ const signup = async (payload: ISignup) => {
   };
 };
 
-// K15 (P0-SEC-6): every way of getting a token (password login, refresh,
-// Google, Apple) refuses deleted and blocked accounts and riders not yet
-// approved by an admin.
-const assertCanSignIn = (user: {
+// MA-0s: machine-readable codes for a refused sign-in (returned as `code`).
+export const SIGN_IN_CODES = {
+  deleted: 'ACCOUNT_DELETED',
+  blocked: 'ACCOUNT_BLOCKED',
+  // A rider not yet approved by an admin.
+  riderPending: 'ACCOUNT_NOT_VERIFIED',
+  // Signed up but the OTP was never confirmed.
+  otpPending: 'OTP_NOT_VERIFIED',
+} as const;
+
+type SignInSubject = {
   isDeleted?: boolean | null;
   status?: string | null;
   role?: string | null;
   riderVerified?: boolean | null;
-}) => {
+};
+
+// Why this account may not hold a session, or null when it may.
+export const signInBlock = (
+  user: SignInSubject,
+): { code: string; message: string } | null => {
   if (user.isDeleted) {
-    throw new AppError(httpStatus.FORBIDDEN, 'This user is deleted');
+    return { code: SIGN_IN_CODES.deleted, message: 'This user is deleted' };
   }
   if (user.status === 'blocked') {
-    throw new AppError(
-      httpStatus.FORBIDDEN,
-      'Your account is blocked. Please contact support.',
-    );
+    return {
+      code: SIGN_IN_CODES.blocked,
+      message: 'Your account is blocked. Please contact support.',
+    };
   }
   if (user.role === 'rider' && !user.riderVerified) {
-    throw new AppError(
-      httpStatus.FORBIDDEN,
-      'Your rider account is pending admin approval. Please wait for verification.',
-    );
+    return {
+      code: SIGN_IN_CODES.riderPending,
+      message:
+        'Your rider account is pending admin approval. Please wait for verification.',
+    };
+  }
+  return null;
+};
+
+// K15 (P0-SEC-6): every way of getting a token (password login, refresh,
+// Google, Apple, sign-up OTP) refuses deleted and blocked accounts and riders
+// not yet approved by an admin.
+const assertCanSignIn = (user: SignInSubject) => {
+  const block = signInBlock(user);
+  if (block) {
+    throw new AppError(httpStatus.FORBIDDEN, block.message, '', block.code);
   }
 };
 
-// Never send the password hash to the client (login and social sign-in
-// responses returned the full user row, including the bcrypt hash).
-const toPublicUser = <T extends { password?: unknown }>(user: T) => {
-  const copy: Partial<T> = { ...user };
-  delete copy.password;
-  return copy as Omit<T, 'password'>;
+// The one sanitiser for a user row sent to a client by auth and OTP endpoints
+// (MA-0t). It drops the password hash and any 2FA record, and cuts the
+// verification record down to its status (no OTP, expiry or attempt count).
+type PrivateUserKey = 'password' | 'twoFactor' | 'verification';
+export const toPublicUser = <T extends object>(
+  user: T,
+): Omit<T, PrivateUserKey> & { verification?: { status: boolean } } => {
+  const { password, twoFactor, verification, ...rest } = user as T & {
+    password?: unknown;
+    twoFactor?: unknown;
+    verification?: { status?: boolean | null } | null;
+  };
+  void password;
+  void twoFactor;
+  return {
+    ...(rest as Omit<T, PrivateUserKey>),
+    ...(verification ? { verification: { status: !!verification.status } } : {}),
+  };
 };
 
 const login = async (payload: ILogin, req: Request) => {
@@ -486,7 +539,12 @@ const login = async (payload: ILogin, req: Request) => {
   }
 
   if (user?.isDeleted) {
-    throw new AppError(httpStatus.FORBIDDEN, 'This user is deleted');
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'This user is deleted',
+      '',
+      SIGN_IN_CODES.deleted,
+    );
   }
 
   //   if (user?.registerWith !== REGISTER_WITH.credentials) {
@@ -501,7 +559,12 @@ const login = async (payload: ILogin, req: Request) => {
   }
 
   if (!user?.verification?.status) {
-    throw new AppError(httpStatus.FORBIDDEN, 'User account is not verified');
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'User account is not verified',
+      '',
+      SIGN_IN_CODES.otpPending,
+    );
   }
 
   assertCanSignIn(user);
@@ -522,7 +585,7 @@ const login = async (payload: ILogin, req: Request) => {
 
 // Creates the tokens and records the device. `mfa` marks a session that passed
 // 2FA; the claim is kept on the refresh token and on every renewed access token.
-const issueSession = async (
+export const issueSession = async (
   user: { id: string; role: string } & { password?: unknown },
   req: Request,
   mfa: boolean,
@@ -629,7 +692,7 @@ const changePassword = async (id: string, payload: IChangePassword) => {
     },
   });
 
-  return result;
+  return toPublicUser(result);
 };
 
 const forgotPassword = async (email: string) => {
@@ -701,8 +764,17 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
       'Session has expired. Please try again',
     );
   }
+  // MA-0u: only the token verify-otp issues for a reset is accepted; a login
+  // access token, an OTP token or a sign-up token is not.
+  if (decode?.purpose !== PASSWORD_RESET_PURPOSE || !decode?.userId) {
+    throw new AppError(
+      httpStatus.UNAUTHORIZED,
+      'Session has expired. Please try again',
+    );
+  }
+
   const user = await prisma.user.findUnique({
-    where: { id: decode?.userId },
+    where: { id: decode.userId },
     include: {
       verification: {
         select: {
@@ -713,13 +785,9 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
     },
   });
 
-  if (!user) {
+  if (!user || user.isDeleted) {
     throw new AppError(httpStatus.NOT_FOUND, 'User not found');
   }
-
-  // if (new Date() > (user?.verification?.expiredAt as Date)) {
-  //   throw new AppError(httpStatus.FORBIDDEN, 'Session has expired');
-  // }
 
   if (!user?.verification?.status) {
     throw new AppError(httpStatus.FORBIDDEN, 'OTP is not verified yet');
@@ -729,6 +797,23 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
     throw new AppError(
       httpStatus.BAD_REQUEST,
       'New password and confirm password do not match',
+    );
+  }
+
+  // MA-0u: consume the reset window atomically (verify-otp opened it), so a
+  // token works for one reset only, even under parallel requests.
+  const { count } = await prisma.verification.updateMany({
+    where: {
+      userId: user.id,
+      status: true,
+      expiredAt: { gt: new Date() },
+    },
+    data: { expiredAt: null },
+  });
+  if (count === 0) {
+    throw new AppError(
+      httpStatus.UNAUTHORIZED,
+      'Session has expired. Please try again',
     );
   }
 
@@ -751,12 +836,19 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
     },
   });
 
-  return result;
+  return toPublicUser(result);
 };
 
-const refreshToken = async (token: string) => {
-  // Checking if the given token is valid
-  const decoded = verifyToken(token, config.jwt_refresh_secret as string);
+const refreshToken = async (token: string | undefined) => {
+  // A missing, malformed, wrongly signed or expired token is a 401 (it used to
+  // surface as a 500, which a client cannot tell from a server fault).
+  let decoded;
+  try {
+    if (!token) throw new Error('missing');
+    decoded = verifyToken(token, config.jwt_refresh_secret as string);
+  } catch {
+    throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid or expired refresh token');
+  }
   const { userId } = decoded;
   const user = await prisma.user.findUnique({
     where: { id: userId },

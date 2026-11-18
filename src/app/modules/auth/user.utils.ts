@@ -20,3 +20,7 @@ export const createToken = (
 export const verifyToken = (token: string, secret: string) => {
   return jwt.verify(token, secret) as JwtPayload;
 };
+
+// `purpose` claim of the token that only /auth/reset-password accepts (MA-0u).
+// auth() refuses any token that carries a purpose.
+export const PASSWORD_RESET_PURPOSE = 'password_reset';
