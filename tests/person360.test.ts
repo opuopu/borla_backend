@@ -11,6 +11,7 @@ jest.mock('@app/shared/prisma', () => {
     cancellationCharge: m(), paymentAllocation: m(), supportCase: m(), riskAlert: m(),
     riskMeasure: m(), deviceHistory: m(), jobEvent: m(), jobOffer: m(), documents: m(),
     disposalTrip: m(), rating: m(), staffAccess: { findUnique: jest.fn() },
+    consentRecord: m(), contactPreference: { findUnique: jest.fn(async () => null) },
   };
   return { __esModule: true, default: db };
 });

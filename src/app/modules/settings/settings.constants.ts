@@ -57,6 +57,16 @@ const slaResolution = (label: string, minutes: number, source = 'CD-78') => ({
   source,
 });
 
+// P2-SUP-14 (CD-90): follow-up deadline by priority (support-hour minutes).
+const followUpMinutes = (label: string, minutes: number) => ({
+  description: `Support follow-up, ${label} case: a promised follow-up (or a wait on the customer, rider or provider) is due within this many support-hour minutes unless the agent sets an earlier time (provisional)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(43_200),
+  default: minutes,
+  source: 'CD-90 (value provisional)',
+});
+
 // P2-SUP-5 (CD-80): internal team task deadlines (support-hour minutes) and who is notified.
 const taskAck = (label: string, minutes: number) => ({
   description: `Support team task, ${label}: acknowledge within this many support-hour minutes`,
@@ -71,6 +81,15 @@ const taskAction = (label: string, minutes: number, source = 'CD-80') => ({
   unit: 'minutes' as const,
   zoneOverridable: false,
   schema: z.number().int().min(1).max(43_200),
+  default: minutes,
+  source,
+});
+// P2-SUP-10 (CD-92): minutes an agent has to accept an auto-assigned case, by priority.
+const acceptMinutes = (label: string, minutes: number, source: string) => ({
+  description: `Support-hour minutes an agent has to accept ${label} priority auto-assigned case; after that it returns to the shared queue and the CX Supervisor is alerted`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(1440),
   default: minutes,
   source,
 });
@@ -613,7 +632,7 @@ export const SETTINGS = {
     source: 'CD-41 (pending client confirmation)',
   },
   'support.firstResponseTargetMinutes': {
-    description: 'Legacy (KPI report only): the case SLA now uses support.sla.<priority>.firstReplyMinutes (P2-SUP-4)',
+    description: 'Legacy, no longer read (the case SLA and the KPI use support.sla.<priority>.firstReplyMinutes since P2-SUP-4 / P2-SUP-14)',
     unit: 'minutes',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(1440),
@@ -621,7 +640,7 @@ export const SETTINGS = {
     source: 'CD-71 (owner)',
   },
   'support.resolutionTargetHours': {
-    description: 'Legacy (KPI report only): the case SLA now uses support.sla.<priority>.resolutionMinutes (P2-SUP-4)',
+    description: 'Legacy, no longer read (the case SLA and the KPI use support.sla.<priority>.resolutionMinutes since P2-SUP-4 / P2-SUP-14)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(720),
@@ -688,15 +707,11 @@ export const SETTINGS = {
     default: 2,
     source: 'CD-83',
   },
-  'support.assignment.acceptMinutes': {
-    description:
-      'Support-hour minutes an agent has to accept an auto-assigned case; after that it returns to the shared queue (provisional)',
-    unit: 'minutes',
-    zoneOverridable: false,
-    schema: z.number().int().min(1).max(1440),
-    default: 10,
-    source: 'CD-83 (value provisional)',
-  },
+  // P2-SUP-10 (CD-92): acceptance timeout by priority. Urgent 2, Normal 10; High and Low follow Normal (provisional).
+  'support.assignment.acceptMinutes.urgent': acceptMinutes('an urgent', 2, 'CD-92'),
+  'support.assignment.acceptMinutes.high': acceptMinutes('a high', 10, 'CD-92 (High follows Normal, provisional)'),
+  'support.assignment.acceptMinutes.normal': acceptMinutes('a normal', 10, 'CD-92'),
+  'support.assignment.acceptMinutes.low': acceptMinutes('a low', 10, 'CD-92 (Low follows Normal, provisional)'),
   'support.task.finance_routine.ackMinutes': taskAck('Finance routine payment verification', 15),
   'support.task.finance_routine.actionMinutes': taskAction('Finance routine payment verification', 120),
   'support.task.finance_manual_refund.ackMinutes': taskAck('Finance manual refund decision', 15),
@@ -750,12 +765,21 @@ export const SETTINGS = {
   },
   'support.emergencyOnCallEnabled': {
     description:
-      'A staffed emergency on-call rota exists. Off: customers are never told emergency help is available 24/7 (CD-81)',
+      'A staffed emergency on-call rota exists. On: the app may advertise 24/7 emergency help; off: customers are never told emergency help is available 24/7 (CD-81, CD-89)',
     unit: 'flag',
     zoneOverridable: false,
     schema: z.boolean(),
-    default: false,
-    source: 'CD-81, CD-87 (on-call rota open with the client)',
+    default: true,
+    source: 'CD-89 (24/7 on-call confirmed at launch)',
+  },
+  'support.reopenReviewThreshold': {
+    description:
+      'Reopen count at which a support case is flagged for CX Supervisor review and the supervisors are notified (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(50),
+    default: 2,
+    source: 'CD-93 (threshold provisional)',
   },
   'support.phoneReveal.maxPerHour': {
     description:
@@ -765,6 +789,28 @@ export const SETTINGS = {
     schema: z.number().int().min(1).max(500),
     default: 20,
     source: 'CD-85 (value provisional)',
+  },
+  'support.duplicate.windowHours': {
+    description:
+      'Look-back window (hours) for duplicate-case detection: open cases of the same customer and category opened within it are suggested as duplicates (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(720),
+    default: 72,
+    source: 'CD-90 (window provisional)',
+  },
+  'support.followUp.urgentMinutes': followUpMinutes('an urgent', 60),
+  'support.followUp.highMinutes': followUpMinutes('a high', 240),
+  'support.followUp.normalMinutes': followUpMinutes('a normal', 1440),
+  'support.followUp.lowMinutes': followUpMinutes('a low', 2880),
+  'support.repeatContact.windowDays': {
+    description:
+      'Repeat contact window (days): a new case or reopen by the same customer within this many days of an earlier contact on the same category or a linked job is a repeat contact (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(90),
+    default: 7,
+    source: 'CD-90 (window provisional)',
   },
   'rider.dailyPickupTarget': {
     description: 'Rider productivity target per day (a target, not a guarantee)',

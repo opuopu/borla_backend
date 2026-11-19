@@ -157,6 +157,44 @@ export const dueTimesFor = (
   };
 };
 
+// ---- breach rate for the KPI (P2-SUP-14) ---------------------------------------------
+
+type BreachCase = {
+  createdAt: Date;
+  priority: string;
+  slaProfile?: string | null;
+  firstResponseAt: Date | null;
+  resolvedAt: Date | null;
+  firstResponseDueAt?: Date | null;
+  resolutionDueAt?: Date | null;
+  firstResponseBreachedAt?: Date | null;
+  resolutionBreachedAt?: Date | null;
+  pastResolutionBreaches?: Date[] | null;
+  pausedAt?: Date | null;
+};
+
+/**
+ * Whether a case missed its per-priority target (CD-78), for the KPI. The stored due times
+ * (support hours, pause-adjusted) decide; a breach already marked counts. A case without
+ * stored due times (before P2-SUP-2) is measured against createdAt plus the target of its
+ * priority in plain minutes. An open case counts once it is past a target; a case waiting on
+ * the customer (paused) is not late on resolution.
+ */
+export const caseSlaBreached = (
+  c: BreachCase,
+  now: Date,
+  targets: SlaTargets,
+  institutional: SlaTarget | null = null,
+): boolean => {
+  if (c.firstResponseBreachedAt || c.resolutionBreachedAt || c.pastResolutionBreaches?.length) return true;
+  const t = slaTargetFor(c.priority, targets, { profile: c.slaProfile, institutional });
+  const firstDue = c.firstResponseDueAt ?? new Date(c.createdAt.getTime() + t.firstReplyMinutes * MIN);
+  const resolutionDue = c.resolutionDueAt ?? new Date(c.createdAt.getTime() + t.resolutionMinutes * MIN);
+  const first = (c.firstResponseAt ?? now).getTime() > firstDue.getTime();
+  const resolved = c.pausedAt && !c.resolvedAt ? false : (c.resolvedAt ?? now).getTime() > resolutionDue.getTime();
+  return first || resolved;
+};
+
 // ---- pause and clock moves (CD-82) -------------------------------------------
 
 /** Safety cases never pause: waiting on the customer must not stop the clock. */
@@ -167,10 +205,17 @@ export type ClockCase = {
   pausedAt: Date | null;
   pausedMinutes: number;
   resolutionDueAt: Date | null;
+  waitingOn?: string | null;
 };
 
 /**
- * Clock changes for a status move. Only `awaiting` (customer) pauses, and only
+ * Only a wait on the customer pauses (CD-82, CD-94); an unknown or missing reason
+ * (cases from before P2-SUP-10) counts as a customer wait.
+ */
+export const waitPauses = (waitingOn?: string | null) => !waitingOn || waitingOn === 'customer';
+
+/**
+ * Clock changes for a status move. Only `awaiting` on the customer pauses, and only
  * the resolution clock; `awaiting_internal` keeps both running. Resuming shifts
  * the resolution due time by the support minutes paused and adds them to the
  * running total. The first-reply due time is never touched.
@@ -181,8 +226,15 @@ export const clockChange = (
   to: string,
   now: Date,
   hours: SupportHours,
+  waitingOn: string | null | undefined = c.waitingOn,
 ): { pausedAt?: Date | null; pausedMinutes?: number; resolutionDueAt?: Date | null } => {
-  if (to === 'awaiting' && from !== 'awaiting' && c.category !== SAFETY_CATEGORY && !c.pausedAt) {
+  if (
+    to === 'awaiting' &&
+    from !== 'awaiting' &&
+    c.category !== SAFETY_CATEGORY &&
+    !c.pausedAt &&
+    waitPauses(waitingOn)
+  ) {
     return { pausedAt: now };
   }
   if (from === 'awaiting' && c.pausedAt) {

@@ -22,6 +22,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
 
 import prisma from '@app/shared/prisma';
 import { audit } from '@app/modules/audit/audit.service';
+import { notificationService } from '@app/modules/notifications/notification.service';
 import { getSetting } from '@app/modules/settings/settings.service';
 import { SETTINGS } from '@app/modules/settings/settings.constants';
 import {
@@ -62,7 +63,12 @@ describe('routing (pure)', () => {
     expect(d('support.assignment.autoEnabled')).toBe(true);
     expect(d('support.assignment.maxActiveCases')).toBe(15);
     expect(d('support.assignment.maxUrgentCases')).toBe(2);
-    expect(d('support.assignment.acceptMinutes')).toBeGreaterThan(0);
+    // P2-SUP-10 (CD-92): acceptance by priority.
+    expect(d('support.assignment.acceptMinutes.urgent')).toBe(2);
+    expect(d('support.assignment.acceptMinutes.normal')).toBe(10);
+    expect(d('support.assignment.acceptMinutes.high')).toBe(10);
+    expect(d('support.assignment.acceptMinutes.low')).toBe(10);
+    expect((SETTINGS as any)['support.assignment.acceptMinutes']).toBeUndefined();
   });
 
   it('orders the queue by urgency, then oldest first', () => {
@@ -111,7 +117,10 @@ const settings: Record<string, unknown> = {
   'support.assignment.autoEnabled': true,
   'support.assignment.maxActiveCases': 15,
   'support.assignment.maxUrgentCases': 2,
-  'support.assignment.acceptMinutes': 10,
+  'support.assignment.acceptMinutes.urgent': 2,
+  'support.assignment.acceptMinutes.high': 10,
+  'support.assignment.acceptMinutes.normal': 10,
+  'support.assignment.acceptMinutes.low': 10,
   'support.cxSupervisorIds': '',
   'support.operationsManagerIds': '',
 };
@@ -239,6 +248,35 @@ describe('acceptance timeout', () => {
     expect((audit.record as jest.Mock).mock.calls[0][0]).toMatchObject({ action: 'support.case_assignment_returned' });
   });
 
+  it('P2-SUP-10: an urgent case gets 2 minutes to accept; a timed-out urgent case returns and alerts the CX Supervisor', async () => {
+    setupAgents([AGENT]);
+    db.supportCase.findMany
+      .mockResolvedValueOnce([queuedCase({ priority: 'urgent' })])
+      .mockResolvedValueOnce([]);
+    const now = new Date('2026-11-19T10:00:00Z');
+    expect(await assignQueued(now)).toBe(1);
+    expect(db.supportCase.updateMany.mock.calls[0][0].data.acceptDueAt.getTime()).toBe(now.getTime() + 2 * 60_000);
+
+    jest.clearAllMocks();
+    db.supportCase.updateMany.mockResolvedValue({ count: 1 });
+    db.supportCaseEvent.create.mockResolvedValue({ id: 'e' });
+    const SUP = id(3);
+    settings['support.cxSupervisorIds'] = SUP;
+    db.supportCase.findMany.mockResolvedValueOnce([
+      {
+        id: id(50), caseNumber: 'SC-1', priority: 'urgent', assigneeId: AGENT, status: 'assigned',
+        assignedAt: now, firstResponseAt: null,
+      },
+    ]).mockResolvedValue([]);
+    const r = await runAssignmentSweep(new Date(now.getTime() + 2 * 60_000));
+    settings['support.cxSupervisorIds'] = '';
+    expect(r.returned).toBe(1);
+    const notify = notificationService.createNotificationForUsers as jest.Mock;
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toEqual([SUP]);
+    expect(notify.mock.calls[0][1]).toMatchObject({ type: 'support_case_unaccepted', data: { caseId: id(50), priority: 'urgent' } });
+  });
+
   it('a human reply since the assignment counts as accepting; the case is not returned', async () => {
     db.supportCase.findMany.mockResolvedValueOnce([
       {
@@ -331,6 +369,18 @@ describe('manual assignment and reassignment', () => {
       id(50), OTHER, 'Exception', actorOf(id(2)), access(id(2), ['OPM'], ['support.cases:view']),
     );
     expect(db.supportCase.updateMany).toHaveBeenCalled();
+  });
+
+  it('P2-SUP-10 (CD-91): the Founder cannot reassign or set agent skills', async () => {
+    db.supportCase.findUnique.mockResolvedValue(openCase({ status: 'assigned', assigneeId: AGENT }));
+    const founder = { ...access(id(4), ['FND']), role: 'super_admin', isFounder: true };
+    await expect(
+      supportAssignServices.manualAssign(id(50), OTHER, 'Founder wants it moved', actorOf(id(4)), founder),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(db.supportCase.updateMany).not.toHaveBeenCalled();
+    await expect(
+      supportAssignServices.updateAgent(AGENT, { skills: ['payment'] } as never, actorOf(id(4)), founder),
+    ).rejects.toMatchObject({ statusCode: 403 });
   });
 
   it('a manual pick respects the caps', async () => {

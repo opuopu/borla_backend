@@ -211,6 +211,23 @@ const claimAuto = async (
   return true;
 };
 
+// P2-SUP-10 (CD-92): acceptance timeout by priority (Urgent 2, Normal 10; High and Low follow Normal).
+const ACCEPT_PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const;
+export type AcceptMinutes = Record<(typeof ACCEPT_PRIORITIES)[number], number>;
+
+export const loadAcceptMinutes = async (): Promise<AcceptMinutes> => {
+  const values = await Promise.all(
+    ACCEPT_PRIORITIES.map(p => getSetting(`support.assignment.acceptMinutes.${p}` as never)),
+  );
+  return Object.fromEntries(ACCEPT_PRIORITIES.map((p, i) => [p, Number(values[i])])) as AcceptMinutes;
+};
+
+/** Minutes for a priority; an unknown priority uses Normal. */
+export const acceptMinutesFor = (priority: string, m: AcceptMinutes) =>
+  (ACCEPT_PRIORITIES as readonly string[]).includes(priority)
+    ? m[priority as keyof AcceptMinutes]
+    : m.normal;
+
 /**
  * Tries to assign queued (unassigned, new or triaged) cases, urgent first.
  * Cases nobody can take stay in the shared queue. Returns how many were assigned.
@@ -233,16 +250,12 @@ export const assignQueued = async (now = new Date(), onlyIds?: string[]): Promis
   if (!queued.length) return 0;
   const candidates = await loadCandidates();
   if (!candidates.length) return 0;
-  const [caps, minutes, hours] = await Promise.all([
-    loadCaps(),
-    getSetting('support.assignment.acceptMinutes'),
-    loadHours(),
-  ]);
-  const dueAt = addBusinessMinutes(now, Number(minutes), hours);
+  const [caps, minutes, hours] = await Promise.all([loadCaps(), loadAcceptMinutes(), loadHours()]);
   let assigned = 0;
   for (const c of sortQueue(queued)) {
     const pick = pickAgent(candidates, c, caps);
     if (!pick) continue;
+    const dueAt = addBusinessMinutes(now, acceptMinutesFor(c.priority, minutes), hours);
     if (await claimAuto(c, pick, caps, dueAt, now)) {
       assigned++;
       pick.active++;
@@ -263,7 +276,34 @@ export const autoAssignSafe = async (caseId: string) => {
 
 // ---- acceptance and return to the queue -------------------------------------------
 
-type PendingCase = { id: string; assigneeId: string | null; status: string };
+type PendingCase = {
+  id: string;
+  assigneeId: string | null;
+  status: string;
+  caseNumber?: string;
+  priority?: string;
+};
+
+/** CD-92: an unaccepted case that returns to the queue alerts the CX Supervisor(s). Never throws. */
+const alertSupervisorsOfReturn = async (c: PendingCase) => {
+  try {
+    const to = (await cxSupervisors()).filter(u => u !== c.assigneeId);
+    if (!to.length) {
+      console.warn('Unaccepted support case returned with no CX Supervisor to alert');
+      return 0;
+    }
+    await notificationService.createNotificationForUsers(to, {
+      type: 'support_case_unaccepted',
+      title: 'Support case not accepted',
+      message: `Case ${c.caseNumber ?? c.id}${c.priority ? ` (${c.priority})` : ''} was not accepted in time and is back in the queue.`,
+      data: { caseId: c.id, caseNumber: c.caseNumber ?? null, priority: c.priority ?? null },
+    } as never);
+    return to.length;
+  } catch (e) {
+    console.error('Unaccepted case alert failed:', describeError(e));
+    return 0;
+  }
+};
 
 /** An unaccepted assignment goes back to the shared queue; the previous agent is skipped next time. */
 const returnToQueue = async (
@@ -299,6 +339,7 @@ const returnToQueue = async (
     { assigneeId: null, reason },
     reason,
   );
+  if (reason === 'accept_timeout') await alertSupervisorsOfReturn(c);
   return true;
 };
 
@@ -338,6 +379,7 @@ export const runAssignmentSweep = async (now = new Date()) => {
     },
     select: {
       id: true, assigneeId: true, status: true, assignedAt: true, firstResponseAt: true,
+      caseNumber: true, priority: true,
     },
     take: 100,
   });
@@ -377,9 +419,8 @@ const returnPendingOf = async (userId: string) => {
 
 // ---- manual assignment ---------------------------------------------------------------
 
-/** CX Supervisor, an authorised Operations Manager (exceptions) or the Founder. */
+/** CX Supervisor or an authorised Operations Manager (exceptions); never the Founder (CD-91). */
 export const canReassign = async (access: Access) =>
-  access.isFounder ||
   access.profiles.includes('CXS') ||
   access.profiles.includes('OPM') ||
   (await cxSupervisors()).includes(access.userId) ||

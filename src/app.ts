@@ -4,6 +4,7 @@ import cors from 'cors';
 import router from './app/routes';
 import globalErrorHandler from './app/middleware/globalErrorhandler';
 import notFound from './app/middleware/notfound';
+import maskStaffPhones from './app/middleware/maskStaffPhones';
 import { paymentPagesRoutes } from '@app/modules/payments/payment.pages.route';
 import config from './app/config';
 import { protectUploads } from './app/utils/signedFiles';
@@ -48,6 +49,8 @@ app.use(cookieParser());
 
 app.use('/api/v1', apiRateLimiter);
 app.use(AUTH_LIMITED_PATHS, authRateLimiter);
+// P2-CX-2 (CD-85): staff responses carry masked customer and rider phones.
+app.use('/api/v1', maskStaffPhones);
 app.use('/api/v1', router);
 app.get('/', (req: Request, res: Response) => {
   res.status(200).json({

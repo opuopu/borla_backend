@@ -3,6 +3,7 @@ import { CASE_EVENT, OPEN_STATUSES } from './supportCase.constants';
 import { notificationService } from '../notifications/notification.service';
 import { autoAckText, isMeaningfulReply, isStaffedAt, nextStaffedAt } from './supportCase.sla';
 import { loadHours } from './supportCase.slaConfig';
+import { clearFollowUpOnReply } from './supportCase.followUp.service';
 
 /**
  * P2-SUP-2, P2-SUP-4 (CD-78): marks the first response of the open case(s) of a
@@ -11,7 +12,8 @@ import { loadHours } from './supportCase.slaConfig';
  * acknowledgement never counts (pass `reply` to have the content checked; email
  * and call notes (P2-SUP-3) call this with their own `source`). A conditional
  * update makes the first writer win; never throws (a failure must not break
- * sending the message).
+ * sending the message). Every meaningful staff reply (not only the first) also
+ * clears the case's follow-up deadline (P2-SUP-14).
  */
 export const markFirstResponse = async (
   match: { chatId?: string; caseId?: string },
@@ -44,6 +46,8 @@ export const markFirstResponse = async (
         });
       }
     }
+    // P2-SUP-14: a customer-facing staff reply clears the follow-up deadline (never throws).
+    await clearFollowUpOnReply(match, source);
     return marked;
   } catch (e) {
     console.error('First response marking failed:', (e as Error)?.message);

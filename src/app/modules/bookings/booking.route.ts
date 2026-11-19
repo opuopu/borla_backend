@@ -7,6 +7,7 @@ import { bookingValidations } from './booking.validation';
 import fileUpload from '../../middleware/fileUpload';
 import parseData from '../../middleware/parseData';
 import path from 'path';
+import { bookingPhoneRevealRoute } from '../person360/person360.route';
 
 const router = Router();
 
@@ -234,5 +235,9 @@ router.patch(
   validateRequest(bookingValidations.updateBookingStatusZodSchema),
   bookingControllers.updateBookingStatus,
 );
+
+// P2-CX-2 (CD-85): staff reveal of the customer's or rider's number on a job
+// (body: party, reason; audited, rate limited). Admin job views are in /dispatch.
+router.post('/:id/reveal-phone', ...bookingPhoneRevealRoute);
 
 export const bookingRoutes = router;

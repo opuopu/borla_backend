@@ -76,7 +76,26 @@ export const CASE_EVENT = {
   caseLinked: 'case_linked',
   caseUnlinked: 'case_unlinked',
   phoneRevealed: 'phone_revealed', // who and why; never the number
+  // P2-SUP-10 (CD-93)
+  reopenReview: 'reopen_review',
+  // P2-SUP-11 (CD-90): duplicate detection and controlled merge
+  duplicateSuggested: 'duplicate_suggested',
+  duplicateDismissed: 'duplicate_dismissed',
+  mergeProposed: 'merge_proposed',
+  merged: 'case_merged', // on the primary: the provenance of what came in
+  mergedInto: 'merged_into', // on the secondary: where it went
+  // P2-SUP-14 (CD-90): follow-up deadline and repeat contact
+  followUpSet: 'follow_up_set',
+  followUpCleared: 'follow_up_cleared',
+  followUpBreach: 'follow_up_breach',
+  repeatContact: 'repeat_contact', // data: repeatOf, reason, via (new | reopen); one per contact
 } as const;
+
+// P2-SUP-10 (CD-94, Recommended): what an `awaiting` case waits on. Only a customer
+// wait pauses the resolution clock (CD-82) until the client says otherwise (X49).
+export const WAITING_ON = ['customer', 'rider', 'provider'] as const;
+export type WaitingOn = (typeof WAITING_ON)[number];
+export const PAUSING_WAITS: readonly string[] = ['customer'];
 
 // P2-SUP-2
 export const CSAT_WINDOW_DAYS = 7;

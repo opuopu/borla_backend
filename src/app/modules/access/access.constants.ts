@@ -84,6 +84,10 @@ export const PERMISSION_TABLE: Record<string, { label: string; cells: Cell[] }> 
   'risk.freeze': { label: 'Permanent account freeze', cells: row('A - A - - - - - P P P - - - V') },
   'risk.appeal': { label: 'Appeal decision', cells: row('A - A - - - - - - P - - - - V') },
   'support.cases': { label: 'Support cases and customer messages', cells: row('- - V - - - X X - - - - - - V') },
+  // P2-SUP-10 (CD-91): read access to serious safety cases (the Founder reads; CXS/OPM act).
+  'support.safety': { label: 'Read serious safety cases (Emergency & Safety queue)', cells: row('V - V - - - - V - - - - - - V') },
+  // P2-SUP-12 (CD-90): knowledge base. CXS write, agents (CSA), OPM and audit read.
+  'support.kb': { label: 'Support knowledge base articles', cells: row('- - V - - - V X - - - - - - V') },
   'support.escalations': { label: 'Escalations, SLA monitoring, QA sampling', cells: row('- - V - - - - X - - - - - V V') },
   'growth.campaigns': { label: 'Campaigns, referral and loyalty rules', cells: row('A - - - V - - - - - - - P - V') },
   'growth.rewardBudget': { label: 'Reward budget change', cells: row('A - - - V - - - - - - - P - V') },

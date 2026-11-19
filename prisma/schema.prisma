@@ -1054,9 +1054,34 @@ model SupportCase {
   reviewedById              String?   @db.ObjectId
   reviewedAt                DateTime?
   reviewNote                String?
+  // P2-SUP-10 (CD-93, CD-94): reopen count, supervisor-review flag, earlier resolution
+  // breaches kept across reopens, and what an `awaiting` case waits on.
+  reopenCount               Int        @default(0)
+  reopenReviewAt            DateTime? // flagged for CX Supervisor review (reopenCount reached the threshold)
+  pastResolutionBreaches    DateTime[] @default([]) // resolution breach times of earlier resolution windows
+  waitingOn                 String?   // customer | rider | provider (last awaiting reason; only customer pauses)
+  // P2-SUP-11 (CD-90): controlled merge. The secondary is closed with mergedIntoId set;
+  // nothing is deleted. The primary lists the cases merged into it.
+  mergedIntoId              String?   @db.ObjectId
+  mergedAt                  DateTime?
+  mergedById                String?   @db.ObjectId
+  mergeReason               String?
+  mergedFromIds             String[]  @default([]) @db.ObjectId
+  // P2-SUP-14 (CD-90): follow-up deadline (set when an agent promises a follow-up or the
+  // case goes to awaiting; cleared by a staff reply or a status move; the breach is marked
+  // once per follow-up) and repeat contact (the earlier case, and why it counts as a repeat).
+  followUpDueAt             DateTime?
+  followUpSetAt             DateTime?
+  followUpSetById           String?   @db.ObjectId // empty = set automatically by a status move
+  followUpNote              String?
+  followUpBreachedAt        DateTime?
+  repeatOfId                String?   @db.ObjectId
+  repeatReason              String?   // category | job
+  repeatAt                  DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
+  @@index([status, followUpDueAt])
   @@index([category, status, createdAt])
   @@index([emergencyId])
   @@index([status, firstResponseDueAt])
@@ -1090,6 +1115,29 @@ model SupportAgent {
 }
 
 // P1-SUP-1: append-only case timeline (notes, status, assignment, priority).
+// P2-SUP-11 (CD-90): a stored duplicate suggestion for a pair of cases (never merges by itself).
+// An agent may turn it into a proposal; only CX Supervisor / Operations Manager merge.
+model SupportCaseDuplicate {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  pairKey           String    @unique // the two case ids, sorted, joined by ":"
+  caseId            String    @db.ObjectId // the case whose opening raised the suggestion
+  otherCaseId       String    @db.ObjectId
+  reasons           String[]  @default([]) // same_job | same_category
+  status            String    @default("suggested") // suggested | proposed | dismissed | merged
+  proposedById      String?   @db.ObjectId
+  proposedPrimaryId String?   @db.ObjectId
+  proposedReason    String?
+  proposedAt        DateTime?
+  decidedById       String?   @db.ObjectId
+  decidedAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([caseId, status])
+  @@index([otherCaseId, status])
+  @@map("support_case_duplicates")
+}
+
 model SupportCaseEvent {
   id        String   @id @default(auto()) @map("_id") @db.ObjectId
   caseId    String   @db.ObjectId
@@ -1154,6 +1202,82 @@ model SupportTemplate {
 
   @@index([active, category])
   @@map("support_templates")
+}
+
+// P2-SUP-12 (CD-90): basic knowledge base. The article row is the live copy;
+// each publish writes an immutable snapshot (version) that is never edited.
+model KnowledgeArticle {
+  id            String    @id @default(auto()) @map("_id") @db.ObjectId
+  title         String
+  body          String
+  category      String // support case category
+  tags          String[]  @default([])
+  audience      String // staff | customer | rider
+  language      String    @default("en")
+  status        String    @default("draft") // draft | published | archived
+  version       Int       @default(0) // last published version (0 = never published)
+  createdById   String    @db.ObjectId
+  updatedById   String?   @db.ObjectId
+  publishedById String?   @db.ObjectId
+  publishedAt   DateTime?
+  archivedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, audience, category])
+  @@index([status, language])
+  @@map("knowledge_articles")
+}
+
+model KnowledgeArticleVersion {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  articleId     String   @db.ObjectId
+  version       Int
+  title         String
+  body          String
+  category      String
+  tags          String[] @default([])
+  audience      String
+  language      String
+  publishedById String   @db.ObjectId
+  createdAt     DateTime @default(now())
+
+  @@unique([articleId, version])
+  @@map("knowledge_article_versions")
+}
+
+// P2-SUP-13 (CD-90, X53, BB-11/BB-14): customer consent by purpose and channel.
+// Append-only: a change is a new row; the current state is the latest row per
+// (purpose, channel). Rows are kept when the account is deleted (audit trail).
+model ConsentRecord {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String   @db.ObjectId
+  purpose        String // support_contact | service_notifications | marketing
+  channel        String // in_app | email | sms | whatsapp | phone
+  status         String // granted | withdrawn
+  source         String // app | agent_call | email
+  recordedById   String   @db.ObjectId
+  recordedByRole String
+  reason         String?
+  caseId         String?  @db.ObjectId
+  createdAt      DateTime @default(now())
+
+  @@index([userId, purpose, channel, createdAt])
+  @@map("consent_records")
+}
+
+// P2-SUP-13 (X53): ordered preferred channels for support replies (current
+// state; every change is also an audit row).
+model ContactPreference {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String   @unique @db.ObjectId
+  preferredChannels String[] @default([])
+  source            String
+  updatedById       String   @db.ObjectId
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("contact_preferences")
 }
 
 // ---------------------------------------------------------------------------

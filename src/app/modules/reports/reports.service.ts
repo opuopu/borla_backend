@@ -7,6 +7,7 @@ import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import { TRIP_STATUS } from '../disposal/disposal.constants';
 import { bookingIdsInZones, resolveZones, riderIdsInZones, scopeBookings } from '../kpi/kpi.zone';
 import { toCsv } from './reports.csv';
+import { contactBreakdowns, loadContactStats } from './reports.support';
 import { aggregateFinance, FINANCE_COLUMNS, FinOriginal } from './reports.finance';
 import {
   MAX_RANGE_DAYS,
@@ -197,8 +198,18 @@ const buildDisposal = async (def: ReportDef, zones: Zones, r: Range): Promise<Ta
   return finish(def, r.days, byDay);
 };
 
-const buildSupport = async (def: ReportDef, zones: Zones, r: Range): Promise<Table> => {
+type ContactStats = Awaited<ReturnType<typeof loadContactStats>>;
+
+const buildSupport = async (
+  def: ReportDef,
+  zones: Zones,
+  r: Range,
+  stats?: ContactStats,
+): Promise<Table> => {
   const byDay = emptyRows(def, r.days);
+  // P2-SUP-14: contacts, repeat contacts and follow-up breaches come from case events.
+  const contactStats = stats ?? (await loadContactStats(zones, r));
+  for (const d of r.days) Object.assign(byDay[d], contactStats.byDay[d]);
   const cases = capped(
     await prisma.supportCase.findMany({
       where: { createdAt: inWindow(r), ...(zones ? { zoneId: { in: zones } } : {}) },
@@ -290,7 +301,13 @@ const BUILDERS: Record<ReportKey, (d: ReportDef, z: Zones, r: Range) => Promise<
 const buildReport = async (key: string, zones: Zones, query: { from?: string; to?: string }) => {
   const def = definitionOf(key);
   const range = parseRange(query);
-  const table = await BUILDERS[def.key](def, zones, range);
+  // P2-SUP-14: the support report also splits contacts, repeats and follow-up breaches by category and agent.
+  const contactStats = def.key === 'support' ? await loadContactStats(zones, range) : undefined;
+  const table =
+    def.key === 'support'
+      ? await buildSupport(def, zones, range, contactStats)
+      : await BUILDERS[def.key](def, zones, range);
+  const breakdowns = contactStats ? await contactBreakdowns(contactStats) : undefined;
   return {
     key: def.key,
     title: def.title,
@@ -299,6 +316,7 @@ const buildReport = async (key: string, zones: Zones, query: { from?: string; to
     zoneIds: zones,
     columns: def.columns,
     ...table,
+    ...(breakdowns ? { breakdowns } : {}),
     generatedAt: new Date(),
   };
 };

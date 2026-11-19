@@ -7,8 +7,9 @@ import { ACCOUNT, PLATFORM_OWNER_ID } from '../ledger/ledger.constants';
 import { checkDrift } from '../ledger/ledger.service';
 import { SEARCH_PAUSED } from '../dispatch/dispatch.late.service';
 import { OPEN_STATUSES } from '../supportCases/supportCase.constants';
+import { caseSlaBreached } from '../supportCases/supportCase.sla';
+import { loadInstitutional, loadTargets } from '../supportCases/supportCase.slaConfig';
 import { TRIP_STATUS } from '../disposal/disposal.constants';
-import { settingsServices } from '../settings/settings.service';
 import { bookingIdsInZones, resolveZones, riderIdsInZones, scopeBookings } from './kpi.zone';
 
 // AP-4: read-only KPI strip and action list for the admin Overview (CD-66).
@@ -49,7 +50,7 @@ const DEFS: KpiDef[] = [
   { key: 'medianRefundTurnaround', label: 'Median refund turnaround', unit: 'seconds', higherIsBetter: false, definition: 'Median of (completed time - requested time) over refunds that succeeded in the period.' },
   { key: 'disposalVerifiedShare', label: 'Disposals verified', unit: 'percent', higherIsBetter: true, definition: 'Of the disposal trips started in the period that have a result, the share verified (the rest are flagged or rejected).' },
   { key: 'medianFirstResponse', label: 'Median support first response', unit: 'seconds', higherIsBetter: false, definition: 'Median of (first response - case created) over support cases created in the period that got a response.' },
-  { key: 'supportSlaBreachRate', label: 'Support SLA breaches', unit: 'percent', higherIsBetter: false, definition: 'Of the support cases created in the period, the share whose first response took longer than support.firstResponseTargetMinutes (15) or whose resolution took longer than support.resolutionTargetHours (24); open cases count once they are past a target.' },
+  { key: 'supportSlaBreachRate', label: 'Support SLA breaches', unit: 'percent', higherIsBetter: false, definition: 'Of the support cases created in the period, the share that missed the per-priority target of their priority (support.sla.<priority>.firstReplyMinutes / resolutionMinutes, counted in support hours, the awaiting-customer pause excluded); open cases count once they are past a target.' },
   { key: 'ridersOnline', label: 'Riders online now', unit: 'count', higherIsBetter: null, definition: 'Verified riders whose presence is online right now (point in time, no comparison).' },
 ];
 
@@ -123,12 +124,8 @@ const receivableOutstanding = async (zones: Zones): Promise<number> => {
 };
 
 const periodValues = async (zones: Zones, from: Date, to: Date): Promise<Values> => {
-  const [slaFirst, slaResolve] = await Promise.all([
-    settingsServices.resolveSetting('support.firstResponseTargetMinutes'),
-    settingsServices.resolveSetting('support.resolutionTargetHours'),
-  ]);
-  const slaFirstMs = Number(slaFirst.value) * 60_000;
-  const slaResolveMs = Number(slaResolve.value) * 3_600_000;
+  // P2-SUP-14: the per-priority targets (CD-78), not the legacy single targets.
+  const [slaTargets, slaInstitutional] = await Promise.all([loadTargets(), loadInstitutional()]);
   const riderIds = zones ? await riderIdsInZones(zones) : null;
   const refundBookingIds = zones
     ? await bookingIdsInZones(zones, { updatedAt: { gte: from } })
@@ -186,7 +183,11 @@ const periodValues = async (zones: Zones, from: Date, to: Date): Promise<Values>
           createdAt: { gte: from, lte: to },
           ...(zones ? { zoneId: { in: zones } } : {}),
         },
-        select: { createdAt: true, firstResponseAt: true, resolvedAt: true },
+        select: {
+          createdAt: true, firstResponseAt: true, resolvedAt: true, priority: true, slaProfile: true,
+          firstResponseDueAt: true, resolutionDueAt: true, firstResponseBreachedAt: true,
+          resolutionBreachedAt: true, pastResolutionBreaches: true, pausedAt: true,
+        },
         take: MAX_ROWS,
       }),
     ]);
@@ -224,12 +225,7 @@ const periodValues = async (zones: Zones, from: Date, to: Date): Promise<Values>
       cases.filter(c => c.firstResponseAt).map(c => secondsBetween(c.createdAt, c.firstResponseAt as Date)),
     ),
     supportSlaBreachRate: pct(
-      cases.filter(c => {
-        const now = Date.now();
-        const first = (c.firstResponseAt?.getTime() ?? now) - c.createdAt.getTime();
-        const resolved = (c.resolvedAt?.getTime() ?? now) - c.createdAt.getTime();
-        return first > slaFirstMs || resolved > slaResolveMs;
-      }).length,
+      cases.filter(c => caseSlaBreached(c, new Date(), slaTargets, slaInstitutional)).length,
       cases.length,
     ),
   };

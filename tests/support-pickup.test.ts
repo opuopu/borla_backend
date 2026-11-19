@@ -361,3 +361,23 @@ describe('job and case links', () => {
     });
   });
 });
+
+describe('case list keeps the zone scope with SLA and follow-up filters', () => {
+  const zoneAgent = access(AGENT_PERMS, [Z1]);
+  const zoneScope = { OR: [{ zoneId: expect.anything() }, { zoneId: null }] };
+  it.each([
+    [{ slaState: 'breached' }, { OR: [{ firstResponseBreachedAt: { not: null } }, { resolutionBreachedAt: { not: null } }] }],
+    [{ slaState: 'due_soon' }, expect.objectContaining({ AND: expect.any(Array) })],
+    [{ followUpState: 'late' }, expect.objectContaining({ followUpDueAt: { not: null } })],
+  ])('zone scope and %j filter are both in where.AND, not overwritten', async (q, slaFilter) => {
+    db.supportCase.count.mockResolvedValue(0);
+    db.supportCase.findMany.mockResolvedValue([]);
+    await supportCaseServices.listCases(q as any, zoneAgent);
+    const countWhere = db.supportCase.count.mock.calls[0][0].where;
+    const findWhere = db.supportCase.findMany.mock.calls[0][0].where;
+    expect(countWhere.AND).toContainEqual(zoneScope);
+    expect(countWhere.AND).toContainEqual(slaFilter);
+    expect(countWhere.OR).toBeUndefined();
+    expect(findWhere).toEqual(countWhere);
+  });
+});

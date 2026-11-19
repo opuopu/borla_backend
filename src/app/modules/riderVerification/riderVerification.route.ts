@@ -5,6 +5,7 @@ import auth from '../../middleware/auth';
 import { USER_ROLE } from '../users/user.constants';
 import validateRequest from '../../middleware/validateRequest';
 import { riderVerificationValidations } from './riderVerification.validation';
+import { riderVerificationPhoneRevealRoute } from '../person360/person360.route';
 
 const router = Router();
 const upload = multer();
@@ -39,6 +40,9 @@ router.patch(
   auth(USER_ROLE.super_admin, USER_ROLE.admin),
   riderVerificationControllers.rejectRider,
 );
+
+// P2-CX-2 (CD-85): reason-logged, audited phone reveal of the applicant.
+router.post('/:id/reveal-phone', ...riderVerificationPhoneRevealRoute);
 
 // Get single rider details
 router.get(

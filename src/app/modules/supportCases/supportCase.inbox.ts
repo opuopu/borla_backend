@@ -11,8 +11,11 @@ import { audit } from '../audit/audit.service';
 import { getSetting } from '../settings/settings.service';
 import { autoAssignSafe } from './supportCase.assign';
 import { CASE_EVENT } from './supportCase.constants';
+import { detectDuplicatesSafe } from './supportCase.merge';
+import { detectRepeatContactSafe } from './supportCase.followUp.service';
 import { acknowledgeOutOfHours, markFirstResponse } from './supportCase.response';
 import { maskedPhone } from '../person360/person360.masking';
+import { assertCanContact } from '../consents/consent.service';
 import {
   addEvent,
   initialDue,
@@ -93,6 +96,12 @@ const sendCaseEmail = async (
     to = u?.email ?? null;
   }
   if (!to) throw new AppError(httpStatus.BAD_REQUEST, 'The customer has no email address');
+  // P2-SUP-13: a reply on a case the customer opened by email is allowed; on any
+  // other case the customer's support-contact consent for email decides (403
+  // CONSENT_WITHDRAWN). Guest cases have no account and came in by email or phone.
+  if (c.requesterId) {
+    await assertCanContact(c.requesterId, 'support_contact', 'email', { caseChannel: c.channel });
+  }
 
   const from = String(await getSetting('support.email'));
   const subject = `${caseTag(c.caseNumber)} Re: ${c.subject}`;
@@ -135,7 +144,11 @@ const inboundEmail = async (input: {
   const meta = { from: sender, subject: input.subject, inReplyTo: input.inReplyTo ?? null };
   const tagged = extractCaseTag(input.subject);
   if (tagged) {
-    const c = await prisma.supportCase.findUnique({ where: { caseNumber: tagged } });
+    let c = await prisma.supportCase.findUnique({ where: { caseNumber: tagged } });
+    // P2-SUP-11: a merged case number resolves to the case it was merged into.
+    for (let hops = 0; c?.mergedIntoId && hops < 5; hops++) {
+      c = await prisma.supportCase.findUnique({ where: { id: c.mergedIntoId } });
+    }
     // A closed case is final: a late reply opens a fresh case instead.
     if (c && c.status !== 'closed') {
       await addEvent(c.id, CASE_EVENT.emailIn, null, input.text, meta, input.messageId);
@@ -168,6 +181,8 @@ const inboundEmail = async (input: {
   await touch(created.id, input.text, true, now);
   await acknowledgeOutOfHours({ id: created.id, caseNumber: created.caseNumber, requesterId: user?.id ?? null }, now);
   await autoAssignSafe(created.id);
+  await detectDuplicatesSafe(created.id);
+  await detectRepeatContactSafe(created.id, 'new'); // P2-SUP-14
   return { duplicate: false, caseId: created.id, created: true };
 };
 
@@ -211,6 +226,8 @@ const logCall = async (
     created = true;
     await addEvent(c.id, CASE_EVENT.created, actor, undefined, { category: 'other', channel: 'phone' });
     await autoAssignSafe(c.id);
+    await detectDuplicatesSafe(c.id);
+    await detectRepeatContactSafe(c.id, 'new'); // P2-SUP-14
   }
 
   const event = await addEvent(caseId, kind, actor, input.summary, data);

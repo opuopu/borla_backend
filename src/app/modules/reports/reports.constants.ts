@@ -75,8 +75,8 @@ export const REPORTS: ReportDef[] = [
   {
     key: 'support',
     title: 'Support',
-    description: 'Support cases created per day, response and resolution times, SLA breaches and CSAT.',
-    source: 'support_cases by creation day',
+    description: 'Support cases created per day, response and resolution times, SLA breaches, CSAT, contacts, repeat contacts and follow-up breaches (with a breakdown by category and by agent).',
+    source: 'support_cases by creation day; contacts, repeat contacts and follow-up breaches from support_case_events by event day',
     columns: [
       c('cases', 'Cases'),
       c('firstResponded', 'First responded'),
@@ -87,6 +87,9 @@ export const REPORTS: ReportDef[] = [
       c('resolutionBreaches', 'Resolution SLA breaches'),
       c('csatResponses', 'CSAT responses'),
       c('csatScoreSum', 'CSAT score (sum)', 'Divide by CSAT responses for the average'),
+      c('contacts', 'Contacts', 'New cases plus reopens, by event day (P2-SUP-14)'),
+      c('repeatContacts', 'Repeat contacts', 'Divide by contacts for the repeat-contact rate'),
+      c('followUpBreaches', 'Follow-up breaches', 'Follow-up deadlines missed, by breach day'),
     ],
   },
   {

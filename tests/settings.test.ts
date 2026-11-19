@@ -455,7 +455,8 @@ describe('governance classes', () => {
         k === 'support.emergencyResponderIds' ||
         k === 'support.emergencyOnCallEnabled',
     );
-    expect(supportTaskKeys).toHaveLength(33);
+    // P2-SUP-10: accept minutes by priority (4 keys replace 1).
+    expect(supportTaskKeys).toHaveLength(36);
     expect(SETTING_KEYS.filter(k => SETTING_GOVERNANCE[k] === 'technical').sort()).toEqual([
       ...supportTaskKeys,
       'app.latestVersion.android',
@@ -464,12 +465,19 @@ describe('governance classes', () => {
       'app.minimumVersion.ios',
       'app.storeUrl.ios',
       'security.staffTwoFactorEnforced',
+      'support.duplicate.windowHours',
       'support.email',
       'support.firstResponseTargetMinutes',
+      'support.followUp.highMinutes',
+      'support.followUp.lowMinutes',
+      'support.followUp.normalMinutes',
+      'support.followUp.urgentMinutes',
       'support.hoursEnd',
       'support.hoursStart',
       'support.phone',
       'support.phoneReveal.maxPerHour',
+      'support.reopenReviewThreshold',
+      'support.repeatContact.windowDays',
       'support.resolutionTargetHours',
       'support.sla.high.firstReplyMinutes',
       'support.sla.high.resolutionMinutes',

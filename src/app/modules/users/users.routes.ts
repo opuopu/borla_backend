@@ -8,6 +8,7 @@ import validateRequest from '../../middleware/validateRequest';
 import { userValidation } from './user.validation';
 import fileUpload, { fileUploadMulti } from '../../middleware/fileUpload';
 import path from 'path';
+import { userPhoneRevealRoute } from '../person360/person360.route';
 
 const router = Router();
 
@@ -125,6 +126,9 @@ router.patch(
   auth(USER_ROLE.admin, USER_ROLE.sub_admin, USER_ROLE.super_admin),
   userController.toggleAccountStatus,
 );
+
+// P2-CX-2 (CD-85): reason-logged, audited phone reveal (customers and riders).
+router.post('/:id/reveal-phone', ...userPhoneRevealRoute);
 
 // Dynamic parameter routes come LAST
 // Staff-only (K5): the dashboard uses it; the mobile app does not.

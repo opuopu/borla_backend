@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { CASE_CATEGORIES, CASE_CHANNELS, CASE_PRIORITIES, CASE_STATUSES } from './supportCase.constants';
+import {
+  CASE_CATEGORIES,
+  CASE_CHANNELS,
+  CASE_PRIORITIES,
+  CASE_STATUSES,
+  WAITING_ON,
+} from './supportCase.constants';
 import { SLA_STATES } from './supportCase.sla';
 import { TASK_STATUSES, TASK_TYPES, TEAMS } from './supportCase.tasks';
 
@@ -36,6 +42,9 @@ const listCasesZodSchema = z.object({
       chatId: objectId.optional(),
       slaState: z.enum(SLA_STATES).optional(),
       channel: z.enum(CASE_CHANNELS).optional(),
+      // P2-SUP-14: follow-up lists (late, due soon) and repeat contacts only.
+      followUpState: z.enum(['late', 'due_soon']).optional(),
+      repeat: z.enum(['true', 'false']).optional(),
       ...listPaging,
     })
     .passthrough(),
@@ -72,8 +81,14 @@ const statusZodSchema = z.object({
     .object({
       status: z.enum(CASE_STATUSES),
       note: z.string().trim().min(1).max(2000).optional(),
+      // P2-SUP-10 (CD-94): required with `awaiting`, refused otherwise.
+      waitingOn: z.enum(WAITING_ON).optional(),
     })
-    .strict(),
+    .strict()
+    .refine(b => (b.status === 'awaiting') === !!b.waitingOn, {
+      message: 'waitingOn (customer, rider or provider) is required with awaiting and only with awaiting',
+      path: ['waitingOn'],
+    }),
 });
 
 const priorityZodSchema = z.object({
@@ -240,17 +255,50 @@ const unlinkCaseZodSchema = z.object({
   params: z.object({ id: objectId, otherId: objectId }),
   body: z.object({ note }).strict().optional(),
 });
+// P2-SUP-14 (CD-90): an agent promises a follow-up; `dueAt` (optional) is an earlier custom time.
+const followUpZodSchema = z.object({
+  params: idParam,
+  body: z
+    .object({
+      dueAt: z.string().datetime({ offset: true }).optional(),
+      note: z.string().trim().min(1).max(500).optional(),
+    })
+    .strict(),
+});
+const followUpCancelZodSchema = z.object({
+  params: idParam,
+  body: z.object({ note: z.string().trim().min(1).max(500).optional() }).strict().optional(),
+});
 const revealPhoneZodSchema = z.object({
   params: idParam,
   body: z.object({ reason: z.string().trim().min(5).max(500), userId: objectId.optional() }).strict(),
 });
 
+// P2-SUP-11 (CD-90): duplicate suggestions, merge proposal and merge.
+const mergeBody = z
+  .object({
+    primaryCaseId: objectId,
+    secondaryCaseId: objectId,
+    reason: z.string().trim().min(5).max(500),
+  })
+  .strict();
+const mergeZodSchema = z.object({ body: mergeBody });
+const duplicateDismissZodSchema = z.object({ params: z.object({ id: objectId, dupId: objectId }) });
+const caseNumberZodSchema = z.object({
+  params: z.object({ caseNumber: z.string().trim().regex(/^SC-[A-Z0-9-]{6,40}$/i, 'Invalid case number') }),
+});
+
 export const supportCaseValidations = {
+  mergeZodSchema,
+  duplicateDismissZodSchema,
+  caseNumberZodSchema,
   linkJobZodSchema,
   unlinkJobZodSchema,
   linkCaseZodSchema,
   unlinkCaseZodSchema,
   revealPhoneZodSchema,
+  followUpZodSchema,
+  followUpCancelZodSchema,
   safetyQueueZodSchema,
   safetyReviewZodSchema,
   safetySeriousZodSchema,

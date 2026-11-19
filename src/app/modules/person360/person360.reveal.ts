@@ -15,7 +15,7 @@ export const REVEAL_ACTION = 'contact.phone_reveal';
 export const REVEAL_REASON_MIN = 5;
 const HOUR_MS = 60 * 60 * 1000;
 
-export type RevealVia = 'case' | 'customer360' | 'rider360';
+export type RevealVia = 'case' | 'customer360' | 'rider360' | 'user' | 'rider_verification' | 'booking';
 
 export const revealPhone = async (input: {
   access: Access;
@@ -26,6 +26,7 @@ export const revealPhone = async (input: {
   subjectUserId: string | null;
   phone: string | null | undefined;
   caseId?: string | null;
+  bookingId?: string | null;
 }) => {
   const { access } = input;
   const reason = (input.reason ?? '').trim();
@@ -63,7 +64,7 @@ export const revealPhone = async (input: {
     entityType: input.subjectUserId ? 'user' : 'support_case',
     entityId: input.subjectUserId ?? input.caseId ?? null,
     reason,
-    after: { via: input.via, caseId: input.caseId ?? null },
+    after: { via: input.via, caseId: input.caseId ?? null, bookingId: input.bookingId ?? null },
     ip: input.ip ?? null,
   });
   return { userId: input.subjectUserId, phone: input.phone, revealedAt: new Date() };

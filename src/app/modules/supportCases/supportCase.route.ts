@@ -7,7 +7,9 @@ import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission } from '../access/access.middleware';
 import { USER_ROLE } from '../users/user.constants';
 import { supportAssignServices } from './supportCase.assign';
+import { supportFollowUpServices } from './supportCase.followUp.service';
 import { supportInboxServices } from './supportCase.inbox';
+import { supportMergeServices } from './supportCase.merge';
 import { supportPickupServices } from './supportCase.pickup';
 import { REVEAL_KEYS } from '../person360/person360.masking';
 import { supportSafetyServices } from './supportCase.safety';
@@ -199,7 +201,7 @@ router.post(
 // P2-SUP-7 (CD-87): Emergency & Safety queue. Fixed path first so "safety" is not read as a case id.
 router.get(
   '/safety',
-  requirePermission('support.cases:view'),
+  requirePermission('support.cases:view', 'support.safety:view'),
   validateRequest(v.safetyQueueZodSchema),
   catchAsync(async (req: Request, res: Response) => {
     const q = req.query as Record<string, unknown>;
@@ -363,6 +365,92 @@ router.post(
   }),
 );
 
+// P2-SUP-11 (CD-90): duplicate cases and controlled merge. Fixed paths first.
+// An agent proposes; only the CX Supervisor or an Operations Manager merges (checked in the service).
+router.post(
+  '/merge-proposals',
+  requirePermission('support.cases:do'),
+  validateRequest(v.mergeZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Merge proposed',
+      data: await supportMergeServices.proposeMerge(req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/merge',
+  requirePermission('support.cases:view'),
+  validateRequest(v.mergeZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Cases merged',
+      data: await supportMergeServices.mergeCases(req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.get(
+  '/resolve/:caseNumber',
+  requirePermission('support.cases:view'),
+  validateRequest(v.caseNumberZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Case resolved',
+      data: await supportMergeServices.resolveCaseNumber(String(req.params.caseNumber), getAccess(res)),
+    });
+  }),
+);
+
+router.get(
+  '/:id/duplicates',
+  requirePermission('support.cases:view'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Duplicate suggestions retrieved successfully',
+      data: await supportMergeServices.listDuplicates(idOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/duplicates/detect',
+  requirePermission('support.cases:do'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Duplicate detection run',
+      data: await supportMergeServices.detectOnDemand(idOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/duplicates/:dupId/dismiss',
+  requirePermission('support.cases:do'),
+  validateRequest(v.duplicateDismissZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Suggestion dismissed',
+      data: await supportMergeServices.dismiss(idOf(req), String(req.params.dupId), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
 router.get(
   '/',
   requirePermission('support.cases:view'),
@@ -379,7 +467,7 @@ router.get(
 
 router.get(
   '/:id',
-  requirePermission('support.cases:view'),
+  requirePermission('support.cases:view', 'support.safety:view'),
   validateRequest(v.idZodSchema),
   catchAsync(async (req: Request, res: Response) => {
     sendResponse(res, {
@@ -464,7 +552,7 @@ router.post(
       success: true,
       message: 'Case status updated',
       data: await supportCaseServices.changeStatus(
-        idOf(req), req.body.status, req.body.note, actorOf(req), getAccess(res),
+        idOf(req), req.body.status, req.body.note, actorOf(req), getAccess(res), req.body.waitingOn,
       ),
     });
   }),
@@ -494,6 +582,35 @@ router.post(
       success: true,
       message: 'Note added',
       data: await supportCaseServices.addNote(idOf(req), req.body.text, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+// P2-SUP-14 (CD-90): follow-up deadline. Set = target by priority, or an earlier custom time.
+router.post(
+  '/:id/follow-up',
+  requirePermission('support.cases:do'),
+  validateRequest(v.followUpZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Follow-up set',
+      data: await supportFollowUpServices.setFollowUp(idOf(req), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.delete(
+  '/:id/follow-up',
+  requirePermission('support.cases:do'),
+  validateRequest(v.followUpCancelZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Follow-up cleared',
+      data: await supportFollowUpServices.cancelFollowUp(idOf(req), req.body?.note, actorOf(req), getAccess(res)),
     });
   }),
 );

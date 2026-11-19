@@ -12,6 +12,7 @@ import { hubtelPayoutConfigured, payoutServices } from '../wallets/payout.servic
 import { runRiskSweep } from '../risk/risk.sweep';
 import { runMeasureSweep } from '../risk/risk.measures.service';
 import { runSlaSweep } from '../supportCases/supportCase.sweep';
+import { runFollowUpSweep } from '../supportCases/supportCase.followUp.service';
 import { runAssignmentSweep } from '../supportCases/supportCase.assign';
 import { runTaskSweep } from '../supportCases/supportCase.tasks.service';
 import { reportServices } from '../reports/reports.service';
@@ -177,6 +178,14 @@ export const startMoneyJobs = () => {
         });
       } catch (error) {
         console.error('Support SLA sweep failed:', describeError(error));
+      }
+      // P2-SUP-14: follow-up deadline breaches (conditional update, safe on every pod).
+      try {
+        await runWithContext('cron', async () => {
+          await runFollowUpSweep();
+        });
+      } catch (error) {
+        console.error('Support follow-up sweep failed:', describeError(error));
       }
       // P2-SUP-5: team task escalation ladder (claimed per step, safe on every pod).
       try {

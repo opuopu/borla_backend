@@ -40,6 +40,8 @@ import { cancellationRoutes } from '@app/modules/cancellation/cancellation.route
 import { pricingRoutes } from '@app/modules/pricing/pricing.route';
 import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
 import { supportInboxRoutes } from '@app/modules/supportCases/support.route';
+import { knowledgeBaseRoutes } from '@app/modules/knowledgeBase/knowledgeBase.route';
+import { consentRoutes } from '@app/modules/consents/consent.route';
 import { riskRoutes } from '@app/modules/risk/risk.route';
 import { deviceRoutes } from '@app/modules/devices/device.route';
 import { appVersionRoutes } from '@app/modules/appVersion/appVersion.route';
@@ -72,6 +74,8 @@ const moduleRoutes = [
   { path: '/cancellation-fees', route: cancellationRoutes },
   { path: '/support-cases', route: supportCaseRoutes },
   { path: '/support', route: supportInboxRoutes },
+  { path: '/knowledge-base', route: knowledgeBaseRoutes },
+  { path: '/consents', route: consentRoutes },
   { path: '/risk', route: riskRoutes },
   { path: '/customers', route: customer360Routes },
   { path: '/riders', route: rider360Routes },

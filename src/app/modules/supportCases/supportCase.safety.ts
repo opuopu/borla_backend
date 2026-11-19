@@ -49,8 +49,27 @@ export const isSafetyCase = (c: { category: string }) => c.category === SAFETY_C
 export const reviewRequired = (c: { category: string; serious: boolean; reviewedAt: Date | null }) =>
   isSafetyCase(c) && c.serious && !c.reviewedAt;
 
-export const canReviewSafety = (access: Pick<Access, 'profiles' | 'isFounder'>) =>
-  access.isFounder || access.profiles.some(p => REVIEW_PROFILES.includes(p));
+/**
+ * CD-91: only the CX Supervisor and the Operations Manager review or lower a
+ * serious case. The Founder reads and is alerted, but does not review.
+ */
+export const canReviewSafety = (access: Pick<Access, 'profiles'>) =>
+  access.profiles.some(p => REVIEW_PROFILES.includes(p));
+
+/** Staff who see support cases fully; others (the Founder) see serious safety cases only. */
+export const seesAllCases = (access: Pick<Access, 'permissions'>) =>
+  access.permissions.has('support.cases:view');
+
+/** CD-91: a reader without support-case access may open only a serious safety case. */
+export const assertSafetyReadable = (
+  c: { category: string; serious: boolean },
+  access: Pick<Access, 'permissions'>,
+) => {
+  if (seesAllCases(access)) return;
+  if (!isSafetyCase(c) || !c.serious) {
+    throw new AppError(httpStatus.FORBIDDEN, 'You can read serious safety cases only', '', 'SAFETY_READ_ONLY');
+  }
+};
 
 /** Resolving or closing a serious safety case without a review is refused with 403. */
 export const assertReviewedBeforeClose = (
@@ -67,10 +86,10 @@ export const assertReviewedBeforeClose = (
   }
 };
 
-/** Customer-facing wording: no 24/7 promise unless an on-call rota is switched on (CD-81). */
+/** Customer-facing wording: 24/7 only while the on-call rota is switched on (CD-81, CD-89). */
 export const emergencyNoticeText = (onCallEnabled: boolean) =>
   onCallEnabled
-    ? 'Our emergency team is on call. Your report reaches them immediately. If anyone is in danger, call the emergency services (112).'
+    ? 'Our emergency team is on call 24/7. Your report reaches them immediately, day or night. If anyone is in danger, call the emergency services (112).'
     : 'Your report is sent to our team immediately. A person replies during support hours. If anyone is in danger, call the emergency services (112).';
 
 const unique = (ids: (string | null | undefined)[]) =>
@@ -96,6 +115,37 @@ export const emergencyResponders = async (): Promise<{ ids: string[]; fallback: 
   return { ids: unique(rows.map(r => r.userId)), fallback: true };
 };
 
+/** CD-91: Founders (FND profile or the legacy super_admin) get critical safety alerts. */
+export const founderIds = async (): Promise<string[]> => {
+  const [staff, legacy] = await Promise.all([
+    prisma.staffAccess.findMany({ where: { profiles: { has: 'FND' } }, select: { userId: true }, take: 20 }),
+    prisma.user.findMany({
+      where: { role: 'super_admin', isDeleted: false },
+      select: { id: true },
+      take: 20,
+    }),
+  ]);
+  return unique([...staff.map(r => r.userId), ...legacy.map(u => u.id)]);
+};
+
+/** Immediate Founder notice of a critical (serious) safety incident; read-only, never throws. */
+export const alertFounders = async (c: { id: string; caseNumber: string }) => {
+  try {
+    const to = await founderIds();
+    if (!to.length) return 0;
+    await notificationService.createNotificationForUsers(to, {
+      type: 'support_safety_critical',
+      title: 'Critical safety incident',
+      message: `Serious safety case ${c.caseNumber} was opened. The CX Supervisor and Operations Manager are handling it.`,
+      data: { caseId: c.id, caseNumber: c.caseNumber },
+    } as never);
+    return to.length;
+  } catch (e) {
+    console.error('Founder safety alert failed:', describeError(e));
+    return 0;
+  }
+};
+
 /**
  * Alert the responders once per case, at any hour. The claim is a conditional
  * update (`alertedAt` still empty), so a retry never alerts twice.
@@ -104,12 +154,15 @@ export const alertResponders = async (c: {
   id: string;
   caseNumber: string;
   assigneeId?: string | null;
+  serious?: boolean;
 }) => {
   const claim = await prisma.supportCase.updateMany({
     where: { id: c.id, alertedAt: null },
     data: { alertedAt: new Date() },
   });
   if (claim.count === 0) return 0;
+  // CD-91: a serious (critical) case also reaches the Founder at once.
+  const founders = c.serious === false ? 0 : await alertFounders(c);
   const { ids, fallback } = await emergencyResponders();
   const to = unique([...ids, c.assigneeId]);
   let failed = false;
@@ -130,6 +183,7 @@ export const alertResponders = async (c: {
   }
   await addEvent(c.id, SAFETY_EVENT.alert, null, undefined, {
     recipients: failed ? 0 : to.length,
+    founders,
     fallback,
     failed,
   });
@@ -266,6 +320,7 @@ const forbidReviewer = () =>
   );
 
 const review = async (id: string, note: string, actor: Actor, access: Access) => {
+  // CD-91: the Founder has read access only.
   if (!canReviewSafety(access)) throw forbidReviewer();
   const c = await loadCase(id, access);
   if (!isSafetyCase(c) || !c.serious) {
@@ -304,6 +359,8 @@ const setSerious = async (id: string, serious: boolean, note: string, actor: Act
   });
   await addEvent(id, SAFETY_EVENT.serious, actor, note, { from: c.serious, to: serious });
   await auditSafety(actor, access, 'support.safety_serious', id, { serious: c.serious }, { serious });
+  // CD-91: a case raised to serious is a critical incident for the Founder.
+  if (serious) await alertFounders(c);
   return loadCase(id, access);
 };
 
@@ -321,7 +378,12 @@ const queue = async (q: QueueQuery, access: Access) => {
   const page = q.page ?? 1;
   const limit = Math.min(q.limit ?? 20, 100);
   const state = q.state ?? 'open';
-  const base = { ...zoneWhere(access), category: SAFETY_CATEGORY };
+  // CD-91: the Founder (no support-case access) reads serious safety cases only.
+  const base = {
+    ...zoneWhere(access),
+    category: SAFETY_CATEGORY,
+    ...(seesAllCases(access) ? {} : { serious: true }),
+  };
   const where = {
     ...base,
     ...(state === 'open'
@@ -329,7 +391,7 @@ const queue = async (q: QueueQuery, access: Access) => {
       : state === 'closed'
         ? { status: { in: ['resolved', 'closed'] } }
         : {}),
-    ...(q.serious !== undefined ? { serious: q.serious } : {}),
+    ...(q.serious !== undefined && seesAllCases(access) ? { serious: q.serious } : {}),
     ...(q.awaitingReview ? { serious: true, reviewedAt: null } : {}),
   };
   const [total, rows, open, awaitingReview, enabled] = await Promise.all([
