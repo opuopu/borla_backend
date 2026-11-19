@@ -14,15 +14,16 @@ router.get(
 );
 
 router.patch(
-  '/:id/read',
-  auth('user', 'institute', 'rider', 'admin', 'sub_admin', 'super_admin'),
-  notificationController.markNotificationAsRead,
-);
-
-router.patch(
   '/read-all',
   auth('user', 'institute', 'rider', 'admin', 'sub_admin', 'super_admin'),
   notificationController.markAllNotificationsAsRead,
+);
+
+router.patch(
+  '/:id/read',
+  auth('user', 'institute', 'rider', 'admin', 'sub_admin', 'super_admin'),
+  validateRequest(notificationValidation.notificationIdZodSchema),
+  notificationController.markNotificationAsRead,
 );
 
 export const notificationRoutes = router;

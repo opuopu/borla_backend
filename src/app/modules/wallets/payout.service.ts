@@ -24,8 +24,9 @@ import { balanceOf, ledgerTransaction, riderAccount } from '../ledger/ledger.ser
 import { moneyPostings } from '../ledger/ledger.postings';
 import { settingsServices } from '../settings/settings.service';
 import { walletServices } from './wallet.service';
+import { PAYOUT_CHANNELS } from './wallet.constants';
 
-export const PAYOUT_CHANNELS = ['mtn-gh', 'vodafone-gh', 'tigo-gh'] as const;
+export { PAYOUT_CHANNELS };
 
 export const hubtelPayoutConfigured = () =>
   Boolean(config.HUBTEL_API_ID && config.HUBTEL_API_KEY && config.HUBTEL_PREPAID_ID);

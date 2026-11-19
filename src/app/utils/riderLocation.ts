@@ -20,6 +20,16 @@ export const LOCATION_LIMITS = {
   JUMP_REANCHOR_AFTER: 3,
   /** No socket for this long marks the rider offline (doc: 90 s heartbeat). */
   OFFLINE_GRACE_MS: 90_000,
+  /** RT-S1: idle online riders (no job) send `rider:location:update`; faster packets are dropped. */
+  IDLE_MIN_INTERVAL_MS: 10_000,
+  /** RT-S1: an idle rider's last-known position is persisted at most this often. */
+  IDLE_DB_WRITE_INTERVAL_MS: 60_000,
+  /** RT-S1: the idle rider's availability / active-job check is re-read after this long. */
+  IDLE_STATE_CACHE_MS: 60_000,
+  /** RT-S2: dispatch distance uses the Redis last-known point only when it is younger than this. */
+  FRESH_LOCATION_MS: 120_000,
+  /** RT-S3: the admin map gets buffered rider positions in one batch this often. */
+  ADMIN_MAP_BATCH_MS: 2_000,
 } as const;
 
 const finite = z.number().finite();
@@ -37,6 +47,11 @@ export const locationPayloadSchema = z.object({
 });
 
 export type TLocationPayload = z.infer<typeof locationPayloadSchema>;
+
+/** RT-S1: the same packet without a job (`rider:location:update`). */
+export const idleLocationPayloadSchema = locationPayloadSchema.omit({ bookingId: true });
+
+export type TIdleLocationPayload = z.infer<typeof idleLocationPayloadSchema>;
 
 export const distanceMeters = (
   a: { lat: number; lng: number },
@@ -68,11 +83,17 @@ export class RiderLocationTracker {
   private jumpStreak = new Map<string, number>();
 
   /** `throttled`: too soon; `jump`: impossible movement; `ok`: accept. */
-  check(riderId: string, lat: number, lng: number, now: number) {
+  check(
+    riderId: string,
+    lat: number,
+    lng: number,
+    now: number,
+    minIntervalMs: number = LOCATION_LIMITS.MIN_INTERVAL_MS,
+  ) {
     const prev = this.lastAccepted.get(riderId);
     if (prev) {
       const dt = now - prev.at;
-      if (dt < LOCATION_LIMITS.MIN_INTERVAL_MS) return 'throttled' as const;
+      if (dt < minIntervalMs) return 'throttled' as const;
       const d = distanceMeters(prev, { lat, lng });
       if (
         d > LOCATION_LIMITS.JUMP_MIN_DISTANCE_M &&
@@ -92,9 +113,13 @@ export class RiderLocationTracker {
   }
 
   /** True when the position should be written now (and records the write). */
-  takeDbWrite(riderId: string, now: number) {
+  takeDbWrite(
+    riderId: string,
+    now: number,
+    intervalMs: number = LOCATION_LIMITS.DB_WRITE_INTERVAL_MS,
+  ) {
     const last = this.lastDbWrite.get(riderId) ?? 0;
-    if (now - last < LOCATION_LIMITS.DB_WRITE_INTERVAL_MS) return false;
+    if (now - last < intervalMs) return false;
     this.lastDbWrite.set(riderId, now);
     return true;
   }

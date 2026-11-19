@@ -10,6 +10,7 @@ jest.mock('@app/shared/prisma', () => ({
 
 import prisma from '@app/shared/prisma';
 import app from '../src/app';
+import { sessionVersionOf } from '@app/modules/auth/user.utils';
 
 const USER_ID = '64b7f0c2a1b2c3d4e5f60741';
 const OTHER_ID = '64b7f0c2a1b2c3d4e5f60742';
@@ -30,7 +31,7 @@ const refreshFor = (
   userId = USER_ID,
   options: jwt.SignOptions = {},
   secret = process.env.JWT_REFRESH_SECRET!,
-) => jwt.sign({ userId, role: 'user' }, secret, options);
+) => jwt.sign({ userId, role: 'user', sv: sessionVersionOf(undefined) }, secret, options);
 
 const post = () => request(app).post('/api/v1/auth/refresh-token');
 
@@ -106,5 +107,15 @@ describe('POST /auth/refresh-token', () => {
     expectRejected(await post().send({ refreshToken: refreshFor() }), 403);
     findUnique.mockResolvedValue(account({ isDeleted: true }));
     expectRejected(await post().send({ refreshToken: refreshFor() }), 403);
+  });
+
+  // MA-3u: the session version must match the current password.
+  it('refuses a token from before a password change, or without sv', async () => {
+    findUnique.mockResolvedValue(account({ password: 'new-hash' }));
+    const stale = await post().send({ refreshToken: refreshFor() });
+    expectRejected(stale);
+    expect(stale.body.code).toBe('SESSION_REVOKED');
+    const legacy = jwt.sign({ userId: USER_ID, role: 'user' }, process.env.JWT_REFRESH_SECRET!);
+    expectRejected(await post().send({ refreshToken: legacy }));
   });
 });

@@ -15,6 +15,7 @@ import {
 } from '../../generated/prisma/runtime/library';
 import handlePrismaValidationError from '@app/error/PrismaValidationError';
 import handlePrismaKnownError from '@app/error/PrismaKnownError';
+import { captureServerError } from '@app/utils/crashReporting';
 
 const isBodyParserError = (
   err: unknown,
@@ -103,6 +104,9 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
     ];
   }
 
+  // MA-4c: report only server faults (5xx); 4xx are caller errors.
+  if (statusCode >= 500) captureServerError(err);
+
   //ultimate return
   if (errorSources?.length !== 0) {
     errorSources = errorSources.map(source => {
@@ -129,6 +133,7 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   };
 
   if (err instanceof AppError && err.code) response.code = err.code;
+  if (err instanceof AppError && err.reasons) response.reasons = err.reasons;
 
   // Only include stack trace and error object in development
   if (config.NODE_ENV === 'development') {

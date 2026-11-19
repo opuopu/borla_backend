@@ -38,7 +38,8 @@ const markBreach = async (c: { id: string; caseNumber: string; priority: string 
       id: c.id,
       [field]: null,
       status: { in: OPEN_STATUSES },
-      pausedAt: null,
+      // The pause stops the resolution clock only (CD-82).
+      ...(kind === 'resolution' ? { pausedAt: null } : {}),
       ...(kind === 'first_response' ? { firstResponseAt: null } : { resolvedAt: null }),
     },
     data: { [field]: now, priority: next },
@@ -62,7 +63,7 @@ const markBreach = async (c: { id: string; caseNumber: string; priority: string 
 /** Marks breaches that are due at `now`; returns how many were newly marked. */
 export const runSlaSweep = async (now = new Date()) => {
   let marked = 0;
-  const base = { status: { in: OPEN_STATUSES }, pausedAt: null };
+  const base = { status: { in: OPEN_STATUSES } };
   const first = await prisma.supportCase.findMany({
     where: {
       ...base,
@@ -78,6 +79,7 @@ export const runSlaSweep = async (now = new Date()) => {
   const resolution = await prisma.supportCase.findMany({
     where: {
       ...base,
+      pausedAt: null,
       resolvedAt: null,
       resolutionBreachedAt: null,
       resolutionDueAt: { lte: now },

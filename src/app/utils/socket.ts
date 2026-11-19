@@ -1,5 +1,5 @@
 import { Server as HttpServer } from 'http';
-import { Server } from 'socket.io';
+import { Server, type Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import config from 'app/config';
 import prisma from 'app/shared/prisma';
@@ -20,6 +20,7 @@ import {
   LOCATION_LIMITS,
   RiderLocationTracker,
   distanceMeters,
+  idleLocationPayloadSchema,
   locationPayloadSchema,
 } from './riderLocation';
 
@@ -194,6 +195,7 @@ export const markRiderOffline = async (userId: string) => {
     : null;
   const last = fromRedis ?? locationTracker.lastKnown(userId);
   locationTracker.forget(userId);
+  adminMapBuffer.delete(userId);
   try {
     await prisma.user.update({
       where: { id: userId },
@@ -271,6 +273,157 @@ const emitOperationFailure = (
   });
 };
 
+/** Booking statuses in which the assigned rider sends `booking:location:update`. */
+const JOB_LOCATION_STATUSES = [
+  'accepted',
+  'arrived_pickup',
+  'garbage_ready',
+  'garbage_collected',
+  'payment_collected',
+  'heading_to_station',
+  'in_progress',
+  'awaiting_payment',
+] as const;
+
+/**
+ * Shared by the job and idle location handlers (P0-RT-4): last-known position
+ * in Redis (hash + GEO) and a presence refresh at most every TOUCH_MIN_MS.
+ */
+const cacheRiderFix = (
+  socket: Socket,
+  riderId: string,
+  lat: number,
+  lng: number,
+  now: number,
+) => {
+  const redis = getRedis();
+  if (!redis) return;
+  recordLastLocation(redis, riderId, lat, lng, now).catch(error =>
+    console.error('Location cache failed:', (error as Error)?.name),
+  );
+  if (now - (Number(socket.data.lastPresenceTouch) || 0) >= PRESENCE.TOUCH_MIN_MS) {
+    socket.data.lastPresenceTouch = now;
+    touchPresence(riderId);
+  }
+};
+
+/**
+ * RT-S3 (realtime-architecture s. 9): the admin map gets one batch every
+ * ADMIN_MAP_BATCH_MS instead of a packet per rider position. Per-pod buffer,
+ * riderId -> latest item; a rider going offline is dropped from it.
+ */
+type AdminMapItem = {
+  id: string;
+  name: string | null;
+  avatar: string | null;
+  vehicleType: string | null;
+  status: 'Busy' | 'Available' | 'Paused';
+  mapStatus: 'active' | 'available' | 'pending';
+  latitude: number;
+  longitude: number;
+  heading: number | null;
+  bookingId: string | null;
+  bookingStatus?: string;
+  timestamp: string;
+  receivedAt: string;
+};
+const adminMapBuffer = new Map<string, AdminMapItem>();
+let adminMapTimer: NodeJS.Timeout | null = null;
+
+const flushAdminMapBatch = () => {
+  if (!io || adminMapBuffer.size === 0) return;
+  const items = Array.from(adminMapBuffer.values());
+  adminMapBuffer.clear();
+  io.to(REALTIME_MONITOR_ADMINS_ROOM).emit('rider.location.batch', { items });
+};
+
+const startAdminMapBatcher = () => {
+  if (adminMapTimer) return;
+  adminMapTimer = setInterval(flushAdminMapBatch, LOCATION_LIMITS.ADMIN_MAP_BATCH_MS);
+  adminMapTimer.unref?.();
+};
+
+const stopAdminMapBatcher = () => {
+  if (adminMapTimer) clearInterval(adminMapTimer);
+  adminMapTimer = null;
+  adminMapBuffer.clear();
+};
+
+/** Shared: one rider point to the admin map (name/avatar loaded once per socket). */
+const emitRiderLocationToAdmins = async (
+  socket: Socket,
+  riderId: string,
+  point: {
+    status: 'Busy' | 'Available' | 'Paused';
+    mapStatus: 'active' | 'available' | 'pending';
+    latitude: number;
+    longitude: number;
+    bookingId: string | null;
+    bookingStatus?: string;
+    heading?: number | null;
+    timestamp: string;
+  },
+) => {
+  if (!socket.data.riderProfile) {
+    socket.data.riderProfile = await prisma.user.findUnique({
+      where: { id: riderId },
+      select: { name: true, profilePicture: true, vehicleType: true },
+    });
+  }
+  const profile = socket.data.riderProfile as {
+    name?: string | null;
+    profilePicture?: string | null;
+    vehicleType?: string | null;
+  } | null;
+
+  // RT-S3: buffered per pod, flushed as `rider.location.batch` every
+  // ADMIN_MAP_BATCH_MS; the latest packet per rider wins.
+  adminMapBuffer.set(riderId, {
+    id: riderId,
+    name: profile?.name ?? null,
+    avatar: profile?.profilePicture || null,
+    vehicleType: profile?.vehicleType ?? null,
+    heading: null,
+    ...point,
+    receivedAt: point.timestamp,
+  });
+};
+
+/**
+ * RT-S1: an idle rider's availability and whether a job is active, cached on
+ * the socket and re-read at most every IDLE_STATE_CACHE_MS (the job handler
+ * clears the cache so the next idle packet re-checks).
+ */
+const readIdleRiderState = async (socket: Socket, riderId: string, now: number) => {
+  const cached = socket.data.idleState as
+    | { availability: string | null; onJob: boolean; at: number }
+    | undefined;
+  if (cached && now - cached.at < LOCATION_LIMITS.IDLE_STATE_CACHE_MS) return cached;
+  const [user, job] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: riderId },
+      select: { riderAvailability: true, onlineStatus: true },
+    }),
+    prisma.booking.findFirst({
+      where: { riderId, status: { in: [...JOB_LOCATION_STATUSES] } },
+      select: { id: true },
+    }),
+  ]);
+  const next = {
+    // Same rule as dispatch (dispatch.service evaluate): no stored choice =
+    // legacy toggle, online counts as available.
+    availability: user?.riderAvailability
+      ? String(user.riderAvailability)
+      : user?.onlineStatus === 'online'
+        ? 'available'
+        : null,
+    onJob: !!job,
+    at: now,
+  };
+  socket.data.idleState = next;
+  return next;
+};
+
 const getSocketToken = (socket: any): string | null => {
   const authToken = socket?.handshake?.auth?.token;
   const headerToken = socket?.handshake?.headers?.authorization;
@@ -312,6 +465,7 @@ export const initializeSocket = (
     io.adapter(createAdapter(redisClients.pub, redisClients.sub));
     startPresenceSweeper();
   }
+  startAdminMapBatcher();
 
   io.use(async (socket, next) => {
     try {
@@ -575,16 +729,7 @@ export const initializeSocket = (
           }
 
           if (
-            ![
-              'accepted',
-              'arrived_pickup',
-              'garbage_ready',
-              'garbage_collected',
-              'payment_collected',
-              'heading_to_station',
-              'in_progress',
-              'awaiting_payment',
-            ].includes(booking.status)
+            !(JOB_LOCATION_STATUSES as readonly string[]).includes(booking.status)
           ) {
             emitOperationFailure(
               socket,
@@ -600,17 +745,10 @@ export const initializeSocket = (
           if (loc.isMockLocation === true) {
             void riskHooks.onMockLocation({ riderId: userId, bookingId: booking.id, now });
           }
+          // RT-S1: the idle feed re-checks the job state on its next packet.
+          socket.data.idleState = undefined;
           // P0-RT-4: last-known position in Redis (hash + GEO) for every pod.
-          const redis = getRedis();
-          if (redis) {
-            recordLastLocation(redis, userId, loc.latitude, loc.longitude, now).catch(
-              error => console.error('Location cache failed:', (error as Error)?.name),
-            );
-            if (now - (Number(socket.data.lastPresenceTouch) || 0) >= PRESENCE.TOUCH_MIN_MS) {
-              socket.data.lastPresenceTouch = now;
-              touchPresence(userId);
-            }
-          }
+          cacheRiderFix(socket, userId, loc.latitude, loc.longitude, now);
           // Server time is authoritative; the client's own time is kept apart.
           const receivedAt = new Date(now).toISOString();
 
@@ -658,34 +796,16 @@ export const initializeSocket = (
             );
           }
 
-          // Rider name/avatar loaded once per socket for the admin map.
-          if (!socket.data.riderProfile) {
-            socket.data.riderProfile = await prisma.user.findUnique({
-              where: { id: userId },
-              select: { name: true, profilePicture: true, vehicleType: true },
-            });
-          }
-          const profile = socket.data.riderProfile as {
-            name?: string | null;
-            profilePicture?: string | null;
-            vehicleType?: string | null;
-          } | null;
-
-          getIO()
-            .to(REALTIME_MONITOR_ADMINS_ROOM)
-            .emit('realtime:rider:location:update', {
-              id: userId,
-              name: profile?.name ?? null,
-              avatar: profile?.profilePicture || null,
-              vehicleType: profile?.vehicleType ?? null,
-              status: 'Busy',
-              mapStatus: 'active',
-              latitude: loc.latitude,
-              longitude: loc.longitude,
-              bookingId: booking.id,
-              bookingStatus: booking.status,
-              timestamp: receivedAt,
-            });
+          await emitRiderLocationToAdmins(socket, userId, {
+            status: 'Busy',
+            mapStatus: 'active',
+            latitude: loc.latitude,
+            longitude: loc.longitude,
+            bookingId: booking.id,
+            bookingStatus: booking.status,
+            heading: loc.heading ?? null,
+            timestamp: receivedAt,
+          });
 
           emitOperationSuccess(socket, 'booking:location:update', {
             bookingId: booking.id,
@@ -703,6 +823,87 @@ export const initializeSocket = (
         }
       },
     );
+
+    /**
+     * RT-S1 (realtime-architecture s. 9): an online rider with no active job
+     * sends a position every 30-60 s so dispatch ranks by where the rider is,
+     * not where the last job ended. No customer emit. Packets from a rider on
+     * a job are refused (`ON_JOB`): the job feed handles them.
+     */
+    socket.on('rider:location:update', async (rawPayload: unknown) => {
+      const EVENT = 'rider:location:update';
+      try {
+        if (socket.user?.role !== 'rider') {
+          emitOperationFailure(socket, EVENT, 'Only riders can send location updates');
+          return;
+        }
+        const parsed = idleLocationPayloadSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          emitOperationFailure(socket, EVENT, 'Valid latitude and longitude are required');
+          return;
+        }
+        const loc = parsed.data;
+        const now = Date.now();
+
+        const verdict = locationTracker.check(
+          userId,
+          loc.latitude,
+          loc.longitude,
+          now,
+          LOCATION_LIMITS.IDLE_MIN_INTERVAL_MS,
+        );
+        if (verdict === 'throttled') return; // coalesced, no ack
+        if (verdict === 'jump') {
+          console.warn(`Location jump rejected for rider ${userId}`);
+          emitOperationFailure(socket, EVENT, 'Location rejected: impossible movement');
+          return;
+        }
+
+        const state = await readIdleRiderState(socket, userId, now);
+        if (state.onJob) {
+          emitOperationFailure(socket, EVENT, 'Rider is on a job; job location applies', {
+            code: 'ON_JOB',
+          });
+          return;
+        }
+        if (state.availability !== 'available' && state.availability !== 'paused') {
+          emitOperationFailure(socket, EVENT, 'Rider is offline', { code: 'OFFLINE' });
+          return;
+        }
+
+        locationTracker.accept(userId, loc.latitude, loc.longitude, now);
+        cacheRiderFix(socket, userId, loc.latitude, loc.longitude, now);
+        const receivedAt = new Date(now).toISOString();
+
+        // Dispatch reads `user.location`; persisted at most every 60 s.
+        if (
+          locationTracker.takeDbWrite(userId, now, LOCATION_LIMITS.IDLE_DB_WRITE_INTERVAL_MS)
+        ) {
+          await prisma.user.update({
+            where: { id: userId },
+            data: {
+              location: { type: 'Point', coordinates: [loc.longitude, loc.latitude] },
+              onlineStatus: 'online',
+            },
+            select: { id: true },
+          });
+        }
+
+        const available = state.availability === 'available';
+        await emitRiderLocationToAdmins(socket, userId, {
+          status: available ? 'Available' : 'Paused',
+          mapStatus: available ? 'available' : 'pending',
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          bookingId: null,
+          timestamp: receivedAt,
+        });
+
+        emitOperationSuccess(socket, EVENT, { riderId: userId, receivedAt });
+      } catch (_error) {
+        emitOperationFailure(socket, EVENT, 'Failed to send location update');
+      }
+    });
 
     socket.on('disconnect', reason => {
       emitOperationSuccess(socket, 'socket:disconnect', {
@@ -757,6 +958,7 @@ export const closeSocketServer = async (): Promise<boolean> => {
   if (!io) return false;
   shuttingDown = true;
   stopPresenceSweeper();
+  stopAdminMapBatcher();
   riderOfflineTimers.forEach(t => clearTimeout(t));
   riderOfflineTimers.clear();
   const server = io;

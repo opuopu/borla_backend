@@ -11,6 +11,7 @@ import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
 import { hubtelDescription } from '../../utils/hubtel';
+import { checkoutFigures, momoCustomerFeeBasisPoints } from './payment.fee';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -220,6 +221,10 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     );
   }
 
+  // MA-1y item 2 (CD-50, provisional): display estimate of the MoMo fee the
+  // customer pays on top. Read before any row is written; not sent to Hubtel.
+  const figures = checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints());
+
   // Payload structure based on Page 4 of your PDF
   const payload = {
     totalAmount: pesewasToGhs(pricePesewas),
@@ -267,7 +272,11 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     if (typeof checkoutId === 'string' && checkoutId) {
       await prisma.transaction.update({ where: { id: row.id }, data: { checkoutId } });
     }
-    return response.data.data.checkoutUrl;
+    return {
+      checkoutUrl: response.data.data.checkoutUrl as string,
+      clientReference: payload.clientReference,
+      ...figures,
+    };
   } catch (error: any) {
     // Only a Hubtel 4xx means no checkout was created; on a timeout or 5xx a
     // checkout may exist, so the row stays pending for the callback/sync.

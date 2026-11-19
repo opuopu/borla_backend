@@ -36,6 +36,12 @@ router.post(
   disposalControllers.startTrip,
 );
 router.get('/me/active', auth(USER_ROLE.rider), disposalControllers.getMyActiveTrip);
+router.get(
+  '/me/:id',
+  auth(USER_ROLE.rider),
+  validateRequest(disposalValidations.idParamZodSchema),
+  disposalControllers.getMyTrip,
+);
 router.patch(
   '/:id/arrive',
   auth(USER_ROLE.rider),

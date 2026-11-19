@@ -3,6 +3,7 @@
 // after the cool-down, idempotent expiry, and the accept guard.
 jest.mock('@app/shared/prisma', () => {
   const db: any = {
+    zone: { findMany: jest.fn() },
     user: { findMany: jest.fn() },
     booking: { findMany: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
     wallet: { findMany: jest.fn() },
@@ -67,6 +68,7 @@ beforeEach(() => {
   clearSettingsCache();
   db.$transaction.mockImplementation((fn: (tx: unknown) => unknown) => fn(db));
   db.systemSetting.findMany.mockResolvedValue([]);
+  db.zone.findMany.mockResolvedValue([{ id: ZONE, boundary }]);
   db.booking.findMany.mockResolvedValue([]);
   db.booking.updateMany.mockResolvedValue({ count: 1 });
   db.booking.update.mockResolvedValue({ eventSeq: 1, jobNumber: job.jobNumber });

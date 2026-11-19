@@ -19,9 +19,77 @@ import {
   ledgerTransaction,
 } from '../ledger/ledger.service';
 import { moneyPostings } from '../ledger/ledger.postings';
+import { isPayoutChannel, PAYOUT_CHANNELS, TOP_UP_MINIMUM_PESEWAS } from './wallet.constants';
 
-const initiateRiderTopUp = async (userId: string, amount: number) => {
-  console.log('Initiating top-up with userId:', userId, 'amount:', amount);
+// Stable reference from the client's Idempotency-Key (per user, hashed), so a
+// retried top-up maps to the first intent instead of a second Hubtel checkout.
+const topUpReference = (userId: string, idempotencyKey?: string) =>
+  idempotencyKey
+    ? `BK-TOP-${crypto
+        .createHash('sha256')
+        .update(`topup:${userId}:${idempotencyKey}`)
+        .digest('hex')
+        .slice(0, 24)}`
+    : `BK-TOP-${crypto.randomBytes(12).toString('hex')}`;
+
+export type TopUpResult = {
+  checkoutUrl: string | null;
+  clientReference: string;
+  status: string;
+  amountPesewas: number;
+  duplicate: boolean;
+};
+
+// A repeat must be the same request: a different amount, or a key whose
+// intent Hubtel refused, is answered 409 so the app starts a new top-up with
+// a new key instead of looping on the old one.
+const duplicateTopUp = (
+  txn: { clientReference: string; status: string; amountPesewas: number | null; amount: number },
+  requestedPesewas: number,
+): TopUpResult => {
+  const firstPesewas = txn.amountPesewas ?? legacyFloatToPesewas(txn.amount);
+  if (firstPesewas !== requestedPesewas) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This Idempotency-Key was used for a different amount',
+      '',
+      'IDEMPOTENCY_KEY_REUSED',
+    );
+  }
+  if (txn.status === 'failed') {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This top-up could not be started; start a new top-up with a new Idempotency-Key',
+      '',
+      'TOPUP_FAILED_RETRY_NEW_KEY',
+    );
+  }
+  return duplicateTopUpResult(txn, firstPesewas);
+};
+
+const duplicateTopUpResult = (
+  txn: { clientReference: string; status: string },
+  amountPesewas: number,
+): TopUpResult => ({
+  // The hosted checkout URL is not stored (no schema field); the client
+  // follows the first intent by its clientReference.
+  checkoutUrl: null,
+  clientReference: txn.clientReference,
+  status: txn.status,
+  amountPesewas,
+  duplicate: true,
+});
+
+// MA-2y: amount arrives in integer pesewas (validated on the route). The
+// pending TOPUP row is created first: with an Idempotency-Key its unique
+// reference claims the key before Hubtel is called, so a repeat or a
+// concurrent retry never opens a second checkout. Crediting still happens
+// only after Hubtel confirms Paid for this amount (settleVerifiedTopUp).
+const initiateRiderTopUp = async (
+  userId: string,
+  amountPesewas: number,
+  idempotencyKey?: string,
+): Promise<TopUpResult> => {
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) throw new AppError(httpStatus.NOT_FOUND, 'User not found');
   if (user.role !== 'rider') {
@@ -30,27 +98,55 @@ const initiateRiderTopUp = async (userId: string, amount: number) => {
       'Only riders can top up the operating wallet',
     );
   }
-  let amountPesewas: number;
-  try {
-    amountPesewas = ghsToPesewas(amount);
-  } catch {
+  if (!Number.isSafeInteger(amountPesewas) || amountPesewas <= 0) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Amount must be a number with at most 2 decimals',
+      'Amount must be a positive number with at most 2 decimals',
     );
   }
-  if (amountPesewas < 100) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'The minimum top-up is GHS 1.00');
+  if (amountPesewas < TOP_UP_MINIMUM_PESEWAS) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `The minimum top-up is ${formatGhs(TOP_UP_MINIMUM_PESEWAS)}`,
+    );
+  }
+
+  const clientReference = topUpReference(userId, idempotencyKey);
+  if (idempotencyKey) {
+    const existing = await prisma.transaction.findUnique({
+      where: { reference: clientReference },
+    });
+    if (existing) return duplicateTopUp(existing, amountPesewas);
+  }
+
+  let transaction: { id: string };
+  try {
+    transaction = await prisma.transaction.create({
+      data: {
+        userId,
+        amount: pesewasToGhs(amountPesewas),
+        amountPesewas,
+        currency: 'GHS',
+        type: 'TOPUP',
+        status: 'pending',
+        clientReference,
+        reference: clientReference,
+      },
+      select: { id: true },
+    });
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'P2002' && idempotencyKey) {
+      const existing = await prisma.transaction.findUnique({
+        where: { reference: clientReference },
+      });
+      if (existing) return duplicateTopUp(existing, amountPesewas);
+    }
+    throw error;
   }
 
   const auth = Buffer.from(
     `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
   ).toString('base64');
-
-  // BK-TOP (6) + userId suffix (8) + timestamp (13) = 27 chars (Safe < 36)
-  // Random, unguessable (the callback is not authenticated yet, P0-MONEY-4).
-  const clientReference = `BK-TOP-${crypto.randomBytes(12).toString('hex')}`;
-
   const payload = {
     totalAmount: pesewasToGhs(amountPesewas),
     description: hubtelDescription(`Borla Borla wallet top up ${user.name ?? ''}`),
@@ -65,41 +161,42 @@ const initiateRiderTopUp = async (userId: string, amount: number) => {
     const response = await axios.post(
       'https://payproxyapi.hubtel.com/items/initiate',
       payload,
-      { headers: { Authorization: `Basic ${auth}` } },
+      { headers: { Authorization: `Basic ${auth}` }, timeout: HUBTEL_TIMEOUT_MS },
     );
     console.log('Hubtel response:', summariseProviderPayload(response.data));
-    // Track the top-up intent in the transactions table. The CheckoutId (the
-    // refund order id) is stored from this trusted response, never from a
-    // callback.
+    // The CheckoutId (the refund order id) is stored from this trusted
+    // response, never from a callback.
     const checkoutId = response.data?.data?.checkoutId;
-    const transaction = await prisma.transaction.create({
-      data: {
-        ...(typeof checkoutId === 'string' && checkoutId ? { checkoutId } : {}),
-        userId,
-        amount: pesewasToGhs(amountPesewas),
-        amountPesewas,
-        currency: 'GHS',
-        type: 'TOPUP',
-        status: 'pending',
-        clientReference,
-        reference: clientReference,
-      },
-    });
-    console.log('Top-up transaction created in DB:', transaction);
-    // Return the hosted checkout URL to the frontend
-    return response.data.data.checkoutUrl;
+    if (typeof checkoutId === 'string' && checkoutId) {
+      await prisma.transaction.update({
+        where: { id: transaction.id },
+        data: { checkoutId },
+      });
+    }
+    const checkoutUrl = response.data?.data?.checkoutUrl;
+    return {
+      checkoutUrl: typeof checkoutUrl === 'string' ? checkoutUrl : null,
+      clientReference,
+      status: 'pending',
+      amountPesewas,
+      duplicate: false,
+    };
   } catch (error: any) {
     console.error('Hubtel Top-up Error:', describeError(error));
-    console.error('error.response?.data:', error.response?.data);
-    console.error('error.message:', error.message);
     if (error.response) {
-      console.error(
-        'Hubtel Top-up Error:',
-        JSON.stringify(error.response.data, null, 2),
-      );
+      // Hubtel refused the request: no checkout exists, close the intent.
+      // An unknown outcome (timeout) stays pending for the status check.
+      await prisma.transaction.updateMany({
+        where: { id: transaction.id, status: 'pending' },
+        data: { status: 'failed' },
+      });
+      // Hubtel's own status (e.g. 401 on bad merchant credentials) is never
+      // passed to the app, where it would read as an expired session.
       throw new AppError(
-        error.response.status,
+        httpStatus.BAD_GATEWAY,
         'Hubtel failed to initiate top-up',
+        '',
+        'PROVIDER_ERROR',
       );
     }
     throw error;
@@ -183,6 +280,63 @@ export const reverseWithdrawal = async (reference: string) =>
     return true;
   });
 
+// Pending + successful withdrawals since `dayStart` (counts toward the daily
+// maximum, payout.maximumPerDay).
+type TxnReader = { transaction: { findMany: typeof prisma.transaction.findMany } };
+const withdrawnSincePesewas = async (db: TxnReader, userId: string, dayStart: Date) => {
+  const rows = await db.transaction.findMany({
+    where: {
+      userId,
+      type: 'WITHDRAWAL',
+      status: { in: ['pending', 'success'] },
+      createdAt: { gte: dayStart },
+    },
+    select: { amountPesewas: true, amount: true },
+  });
+  return rows.reduce((sum, t) => sum + withdrawalPesewasOf(t), 0);
+};
+
+// Ghana time is UTC all year.
+const utcDayStart = (now = new Date()) => {
+  const d = new Date(now);
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+};
+
+/**
+ * MA-2y: what the rider app shows before a withdrawal or top-up. All amounts
+ * are integer pesewas and come from settings (the top-up floor has no
+ * settings key yet; the enforced value is returned).
+ */
+const getPayoutOptions = async (riderId: string) => {
+  const user = await prisma.user.findUnique({
+    where: { id: riderId },
+    select: { id: true, role: true, payoutChannel: true },
+  });
+  if (!user || user.role !== 'rider') {
+    throw new AppError(httpStatus.FORBIDDEN, 'Only riders have payout options');
+  }
+  const [minimum, maxPerDay, extraFee, usedToday] = await Promise.all([
+    settingsServices.resolveSetting('payout.minimumAmount'),
+    settingsServices.resolveSetting('payout.maximumPerDay'),
+    settingsServices.resolveSetting('payout.extraWithdrawalFee'),
+    withdrawnSincePesewas(prisma, riderId, utcDayStart()),
+  ]);
+  const dailyMaximumPesewas = maxPerDay.value as number;
+  const fee = extraFee.value;
+  return {
+    currency: 'GHS',
+    channels: [...PAYOUT_CHANNELS],
+    savedChannel: isPayoutChannel(user.payoutChannel) ? user.payoutChannel : null,
+    withdrawMinimumPesewas: minimum.value as number,
+    dailyMaximumPesewas,
+    withdrawnTodayPesewas: usedToday,
+    remainingTodayPesewas: Math.max(0, dailyMaximumPesewas - usedToday),
+    topUpMinimumPesewas: TOP_UP_MINIMUM_PESEWAS,
+    extraWithdrawalFeePesewas: typeof fee === 'number' ? fee : null,
+  };
+};
+
 const requestRiderWithdrawal = async (
   userId: string,
   rawAmount: unknown,
@@ -191,8 +345,14 @@ const requestRiderWithdrawal = async (
 ) => {
   const amountPesewas = toWithdrawalPesewas(rawAmount);
   const amount = pesewasToGhs(amountPesewas);
-  if (typeof channel !== 'string' || !channel.trim()) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'channel is required');
+  // MA-2y: only the Hubtel send-money channels (also checked on the route).
+  if (!isPayoutChannel(channel)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `channel must be one of: ${PAYOUT_CHANNELS.join(', ')}`,
+      '',
+      'INVALID_CHANNEL',
+    );
   }
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -239,9 +399,7 @@ const requestRiderWithdrawal = async (
       `The minimum withdrawal is ${formatGhs(minimum.value as number)}`,
     );
   }
-  // Ghana time is UTC all year.
-  const dayStart = new Date();
-  dayStart.setUTCHours(0, 0, 0, 0);
+  const dayStart = utcDayStart();
 
   // 1. Hold: record the pending withdrawal and move the amount from
   //    withdrawable earnings to payout-in-transit in one DB transaction,
@@ -268,16 +426,7 @@ const requestRiderWithdrawal = async (
 
   async function holdWithdrawal() {
     return ledgerTransaction(async tx => {
-      const today = await tx.transaction.findMany({
-        where: {
-          userId,
-          type: 'WITHDRAWAL',
-          status: { in: ['pending', 'success'] },
-          createdAt: { gte: dayStart },
-        },
-        select: { amountPesewas: true, amount: true },
-      });
-      const usedToday = today.reduce((sum, t) => sum + withdrawalPesewasOf(t), 0);
+      const usedToday = await withdrawnSincePesewas(tx, userId, dayStart);
       if (usedToday + amountPesewas > (maxPerDay.value as number)) {
         throw new AppError(
           httpStatus.BAD_REQUEST,
@@ -656,6 +805,7 @@ export const walletServices = {
   settleVerifiedTopUp,
   initiateRiderTopUp,
   requestRiderWithdrawal,
+  getPayoutOptions,
   getWallet,
   assignBonusToRider,
   syncWithdrawalOrBonusStatus,

@@ -3,6 +3,7 @@
 // re-check, and the legacy status endpoint routed through guarded steps.
 jest.mock('@app/shared/prisma', () => {
   const db: any = {
+    zone: { findMany: jest.fn() },
     user: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
     booking: { findMany: jest.fn(), findUnique: jest.fn() },
     wallet: { findMany: jest.fn() },
@@ -61,6 +62,7 @@ beforeEach(() => {
   jest.resetAllMocks();
   clearSettingsCache();
   settings([]);
+  db.zone.findMany.mockResolvedValue([{ id: ZONE, boundary }]);
   db.booking.findMany.mockResolvedValue([]);
   db.wallet.findMany.mockResolvedValue([]);
   db.ledgerAccount.findMany.mockResolvedValue([]);
@@ -70,7 +72,7 @@ beforeEach(() => {
 describe('evaluateRidersForJob', () => {
   it('lists riders whose zone covers the pickup with every failing check, eligible and nearest first', async () => {
     const outside = { ...zone, boundary: { ...boundary, coordinates: [[[1, 1], [2, 1], [2, 2], [1, 2], [1, 1]]] } };
-    db.user.findMany.mockResolvedValue([
+    const listed = [
       rider(id(1), { location: point(-0.25, 5.65) }), // eligible, farther
       rider(id(2), { location: point(-0.19, 5.611) }), // eligible, nearest
       rider(id(3), { riderAvailability: 'paused' }),
@@ -78,9 +80,12 @@ describe('evaluateRidersForJob', () => {
       rider(id(5), { riderVerified: false }),
       rider(id(6)), // busy: accepted job
       rider(id(7)), // transfer-bound
-      rider(id(8), { zone: outside }), // other zone: not listed
+      rider(id(8), { zone: outside, zoneId: 'other-zone' }), // other zone: filtered by the zoneId prefilter
       rider(id(9), { riderAvailability: null, onlineStatus: 'offline' }), // legacy toggle off
-    ]);
+    ];
+    db.user.findMany.mockImplementation(async ({ where }: any) =>
+      listed.filter(r => where.zoneId.in.includes(r.zoneId)),
+    );
     db.booking.findMany.mockResolvedValue([
       { id: 'b6', riderId: id(6), status: 'accepted', bagCount: 1, binQuantity: 1, jobNumber: null },
       { id: 'b7', riderId: id(7), status: 'heading_to_station', bagCount: 1, binQuantity: 1, jobNumber: null },

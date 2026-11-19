@@ -275,6 +275,12 @@ export const riderWalletSummary = async (riderId: string) => {
   };
 };
 
+/** MA-2y: `<owner>:<ownerId>:<CODE>:<currency>` -> CODE (null if malformed). */
+export const accountCodeOf = (id: string): string | null => {
+  const parts = id.split(':');
+  return parts.length === 4 && parts[2] ? parts[2] : null;
+};
+
 export const listEntries = async (opts: {
   accountId?: string;
   ownerType?: OwnerType;
@@ -312,7 +318,11 @@ export const listEntries = async (opts: {
   });
   const jById = new Map(journals.map(j => [j.id, j]));
   return {
-    items: items.map(i => ({ ...i, journal: jById.get(i.journalId) ?? null })),
+    items: items.map(i => ({
+      ...i,
+      accountCode: accountCodeOf(i.accountId),
+      journal: jById.get(i.journalId) ?? null,
+    })),
     meta: { page: opts.page, limit: opts.limit, total, totalPage: Math.ceil(total / opts.limit) },
   };
 };

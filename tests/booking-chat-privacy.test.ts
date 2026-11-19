@@ -4,7 +4,7 @@ jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {
     booking: { findMany: jest.fn(), count: jest.fn(), findUnique: jest.fn() },
-    rating: { aggregate: jest.fn() },
+    rating: { aggregate: jest.fn(), count: jest.fn().mockResolvedValue(0) },
     chat: { findFirst: jest.fn(), create: jest.fn(), update: jest.fn() },
     messages: {
       findMany: jest.fn(),

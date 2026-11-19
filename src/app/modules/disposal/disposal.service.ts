@@ -14,7 +14,7 @@ import {
   transactionWithRetry,
 } from '../jobEvents/jobEvent.service';
 import { bookingServices } from '../bookings/booking.service';
-import { announceVehicleFull } from '../dispatch/dispatch.service';
+import { announceVehicleFull, getRiderCapacity } from '../dispatch/dispatch.service';
 import {
   onDisposalCleared,
   onDisposalFlagged,
@@ -148,6 +148,16 @@ export const startTrip = async (
     (sum, b) => sum + Math.max(1, Number(b.bagCount ?? b.binQuantity ?? 1)),
     0,
   );
+  // MA-2z, CD-49/CD-74: the trip load must fit the rider's effective limit.
+  const capacity = await getRiderCapacity(riderId);
+  if (bagCount > capacity.effectiveBags) {
+    throw new AppError(
+      httpStatus.UNPROCESSABLE_ENTITY,
+      `These jobs have ${bagCount} bags; ${capacity.message} (limit ${capacity.effectiveBags})`,
+      '',
+      capacity.code,
+    );
+  }
   const now = new Date();
 
   const trip = await transactionWithRetry(async tx => {
@@ -249,6 +259,8 @@ export const arriveAtSite = async (
     throw new AppError(
       httpStatus.UNPROCESSABLE_ENTITY,
       `You are ${Math.round(distanceM)} m from ${station.name}; you must be within ${trip.geofenceRadiusM} m (OUTSIDE_GEOFENCE)`,
+      '',
+      'OUTSIDE_GEOFENCE',
     );
   }
   const now = new Date();
@@ -493,11 +505,26 @@ export const resumePickup = async (tripId: string, riderId: string) => {
   return { trip: updated, completedBookingIds: completed };
 };
 
+// MA-2z: a verified trip stays "active" until the rider resumes pickup
+// (resumedAt is set), so the app can still show "Resume pickup".
 export const getMyActiveTrip = (riderId: string) =>
   prisma.disposalTrip.findFirst({
-    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, resumedAt: null },
+    where: {
+      riderId,
+      status: { in: [...OPEN_TRIP_STATUSES, TRIP_STATUS.verified] },
+      resumedAt: null,
+    },
     orderBy: { startedAt: 'desc' },
   });
+
+/** MA-2z: one of the rider's own trips (same shape as the active view). */
+export const getMyTrip = async (tripId: string, riderId: string) => {
+  const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
+  if (!trip || trip.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
+  }
+  return trip;
+};
 
 // ---- staff ---------------------------------------------------------------
 
@@ -768,6 +795,7 @@ export const disposalServices = {
   submitEvidence,
   resumePickup,
   getMyActiveTrip,
+  getMyTrip,
   listTrips,
   getTrip,
   verifyTrip,

@@ -179,18 +179,26 @@ const resetPasswordZodSchema = z.object({
     }),
 });
 
-const socialAuthZodSchema = z.object({
-  body: z.object({
-    email: z
-      .string()
-      .nonempty('Email is required')
-      .email('Invalid email format'),
-    name: z.string().nonempty('Name is required'),
-    socialId: z.string().nonempty('Social ID is required'),
-    provider: z.enum(['google', 'apple']),
-    phoneNumber: z.string().optional(),
-    profilePicture: z.string().optional(),
-  }),
+// MA-3d: provider tokens only; email and name come from the verified token.
+const socialRole = z.enum(['user', 'rider']).optional();
+const googleAuthZodSchema = z.object({
+  body: z
+    .object({
+      idToken: z.string().min(1, 'idToken is required').max(4096),
+      role: socialRole,
+    })
+    .strict(),
+});
+
+const appleAuthZodSchema = z.object({
+  body: z
+    .object({
+      identityToken: z.string().min(1, 'identityToken is required').max(4096),
+      nonce: z.string().min(16).max(128),
+      role: socialRole,
+      name: z.string().trim().max(100).optional(),
+    })
+    .strict(),
 });
 
 // MA-0r: the mobile app has no cookie jar, so the refresh token may also come
@@ -206,5 +214,6 @@ export const authValidations = {
   changePasswordZodSchema,
   forgotPasswordZodSchema,
   resetPasswordZodSchema,
-  socialAuthZodSchema,
+  googleAuthZodSchema,
+  appleAuthZodSchema,
 };

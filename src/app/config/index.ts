@@ -34,6 +34,16 @@ export default {
   file_url_ttl_seconds: process.env.FILE_URL_TTL_SECONDS,
   // P2-SEC-1: key for staff 2FA secrets (optional; derived from the access secret with a warning)
   two_factor_enc_key: process.env.TWO_FACTOR_ENC_KEY,
+  // P0-RT-5: Firebase service-account key (JSON string or base64) for push. Optional; push is off without it.
+  firebase_service_account_json: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+  // MA-1x: Google Places key (optional; the places proxy answers 503 PLACES_NOT_CONFIGURED without it).
+  google_places_api_key: process.env.GOOGLE_PLACES_API_KEY,
+  // MA-3d: Google/Apple sign-in audiences (optional; each endpoint answers 503 SOCIAL_AUTH_NOT_CONFIGURED without them).
+  google_web_client_id: process.env.GOOGLE_WEB_CLIENT_ID,
+  google_android_client_id: process.env.GOOGLE_ANDROID_CLIENT_ID,
+  google_ios_client_id: process.env.GOOGLE_IOS_CLIENT_ID,
+  apple_bundle_id: process.env.APPLE_BUNDLE_ID,
+  apple_service_id: process.env.APPLE_SERVICE_ID,
   bcrypt_salt_rounds: process.env.BCRYPT_SALT_ROUNDS,
   jwt_access_secret: process.env.JWT_ACCESS_SECRET,
   jwt_refresh_secret: process.env.JWT_REFRESH_SECRET,
@@ -43,6 +53,8 @@ export default {
   nodemailer_host_pass: process.env.NODEMAILER_HOST_PASS,
   // P2-SUP-3: shared secret of the inbound support email webhook (optional; the route is off without it).
   support_inbound_secret: process.env.SUPPORT_INBOUND_SECRET,
+  // MA-4c: Sentry crash reporting (optional; not initialised without a DSN).
+  sentry_dsn: process.env.SENTRY_DSN,
   socket_port: process.env.SOCKET_PORT,
   HUBTEL_POS_ID: process.env.HUBTEL_POS_ID,
   HUBTEL_PREPAID_ID: process.env.HUBTEL_PREPAID_ID,

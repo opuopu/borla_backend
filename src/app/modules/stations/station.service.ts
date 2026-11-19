@@ -38,8 +38,17 @@ const createStation = async (payload: ICreateStation) => {
   return station;
 };
 
-const getAllStations = async (query: IStationQuery) => {
-  const { zoneId, searchTerm, page = 1, limit = 10 } = query;
+// MA-2z: riders read active stations only, a page of up to 100 (the app lists
+// every site to pick the nearest). Staff behaviour is unchanged.
+const RIDER_MAX_LIMIT = 100;
+
+const getAllStations = async (query: IStationQuery, role?: string) => {
+  const { zoneId, searchTerm, page = 1 } = query;
+  let limit = query.limit ?? 10;
+  if (role === 'rider') {
+    const n = Math.floor(Number(limit));
+    limit = Number.isFinite(n) && n >= 1 ? Math.min(n, RIDER_MAX_LIMIT) : 10;
+  }
   const skip = (Number(page) - 1) * Number(limit);
 
   const whereConditions: any = { isDeleted: false };

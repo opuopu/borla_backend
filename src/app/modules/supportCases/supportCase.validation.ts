@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CASE_CATEGORIES, CASE_CHANNELS, CASE_PRIORITIES, CASE_STATUSES } from './supportCase.constants';
 import { SLA_STATES } from './supportCase.sla';
+import { TASK_STATUSES, TASK_TYPES, TEAMS } from './supportCase.tasks';
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id');
 const idParam = z.object({ id: objectId });
@@ -42,7 +43,27 @@ const listCasesZodSchema = z.object({
 
 const assignZodSchema = z.object({
   params: idParam,
-  body: z.object({ assigneeId: objectId.nullable() }).strict(),
+  body: z
+    .object({
+      assigneeId: objectId.nullable(),
+      // Required by the service when the case already has an owner (documented reassignment).
+      reason: z.string().trim().min(3).max(500).optional(),
+    })
+    .strict(),
+});
+
+// P2-SUP-6
+const agentParam = z.object({ userId: objectId });
+const agentZodSchema = z.object({
+  params: agentParam,
+  body: z
+    .object({
+      available: z.boolean().optional(),
+      skills: z.array(z.enum(CASE_CATEGORIES)).max(CASE_CATEGORIES.length).optional(),
+      zoneIds: z.array(objectId).max(50).optional(),
+    })
+    .strict()
+    .refine(b => Object.keys(b).length > 0, 'Nothing to change'),
 });
 
 const statusZodSchema = z.object({
@@ -150,7 +171,94 @@ const inboxZodSchema = z.object({
     .passthrough(),
 });
 
+// P2-SUP-5
+const taskIdParam = z.object({ taskId: objectId });
+const taskCreateZodSchema = z.object({
+  params: idParam,
+  body: z.object({ type: z.enum(TASK_TYPES), note: z.string().trim().min(3).max(2000) }).strict(),
+});
+const taskIdZodSchema = z.object({ params: taskIdParam });
+const taskCompleteZodSchema = z.object({
+  params: taskIdParam,
+  body: z.object({ resultNote: z.string().trim().min(3).max(2000) }).strict(),
+});
+const taskCancelZodSchema = z.object({
+  params: taskIdParam,
+  body: z.object({ reason: z.string().trim().min(1).max(1000).optional() }).strict(),
+});
+const taskQueueZodSchema = z.object({
+  query: z
+    .object({
+      team: z.enum(TEAMS).optional(),
+      status: z.enum(TASK_STATUSES).optional(),
+      ...listPaging,
+    })
+    .passthrough(),
+});
+
+// P2-SUP-7: Emergency & Safety queue
+const boolQuery = z.enum(['true', 'false']).transform(v => v === 'true');
+const safetyQueueZodSchema = z.object({
+  query: z
+    .object({
+      state: z.enum(['open', 'closed', 'all']).optional(),
+      serious: boolQuery.optional(),
+      awaitingReview: boolQuery.optional(),
+      ...listPaging,
+    })
+    .passthrough(),
+});
+const safetyReviewZodSchema = z.object({
+  params: idParam,
+  body: z.object({ note: z.string().trim().min(3).max(2000) }).strict(),
+});
+const safetySeriousZodSchema = z.object({
+  params: idParam,
+  body: z
+    .object({ serious: z.boolean(), note: z.string().trim().min(3).max(2000) })
+    .strict(),
+});
+
+// P2-SUP-8 (CD-84, CD-85)
+const note = z.string().trim().min(1).max(1000).optional();
+const linkJobZodSchema = z.object({
+  params: idParam,
+  body: z
+    .object({ bookingId: objectId.optional(), jobNumber: z.string().trim().min(3).max(40).optional(), note })
+    .strict()
+    .refine(b => !!b.bookingId !== !!b.jobNumber, { message: 'Give bookingId or jobNumber' }),
+});
+const unlinkJobZodSchema = z.object({
+  params: z.object({ id: objectId, bookingId: objectId }),
+  body: z.object({ note }).strict().optional(),
+});
+const linkCaseZodSchema = z.object({
+  params: idParam,
+  body: z.object({ caseId: objectId, note }).strict(),
+});
+const unlinkCaseZodSchema = z.object({
+  params: z.object({ id: objectId, otherId: objectId }),
+  body: z.object({ note }).strict().optional(),
+});
+const revealPhoneZodSchema = z.object({
+  params: idParam,
+  body: z.object({ reason: z.string().trim().min(5).max(500), userId: objectId.optional() }).strict(),
+});
+
 export const supportCaseValidations = {
+  linkJobZodSchema,
+  unlinkJobZodSchema,
+  linkCaseZodSchema,
+  unlinkCaseZodSchema,
+  revealPhoneZodSchema,
+  safetyQueueZodSchema,
+  safetyReviewZodSchema,
+  safetySeriousZodSchema,
+  taskCreateZodSchema,
+  taskIdZodSchema,
+  taskCompleteZodSchema,
+  taskCancelZodSchema,
+  taskQueueZodSchema,
   emailOutZodSchema,
   callZodSchema,
   inboundEmailZodSchema,
@@ -167,6 +275,7 @@ export const supportCaseValidations = {
   idZodSchema,
   listCasesZodSchema,
   assignZodSchema,
+  agentZodSchema,
   statusZodSchema,
   priorityZodSchema,
   noteZodSchema,

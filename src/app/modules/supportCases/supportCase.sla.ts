@@ -1,6 +1,9 @@
 // P2-SUP-2: pure support-hours arithmetic and SLA state (support-and-risk.md,
 // "Support SLA, templates, CSAT and QA"). Ghana time is UTC, so every
 // calculation is in UTC. No database access here.
+// P2-SUP-4: per-priority targets (CD-78), resolution-only pause and the
+// first-reply rule (CD-82), out-of-hours next staffed time (CD-81).
+import { CaseStatus, OPEN_STATUSES } from './supportCase.constants';
 
 export type SupportHours = { startMin: number; endMin: number };
 
@@ -88,17 +91,17 @@ type SlaCase = {
   pausedMinutes: number;
 };
 
-const OPEN = ['new', 'triaged', 'assigned', 'investigating', 'awaiting'];
-
 export const slaOf = (c: SlaCase, now = new Date()) => {
-  const open = OPEN.includes(c.status);
+  const open = (OPEN_STATUSES as string[]).includes(c.status);
   const soon = now.getTime() + DUE_SOON_MINUTES * MIN;
-  const near = (due: Date | null, done: boolean) =>
-    open && !c.pausedAt && !done && !!due && due.getTime() > now.getTime() && due.getTime() <= soon;
+  const near = (due: Date | null, done: boolean, paused: boolean) =>
+    open && !paused && !done && !!due && due.getTime() > now.getTime() && due.getTime() <= soon;
+  // CD-82: the pause stops the resolution clock only; first reply keeps running.
   const state: SlaState =
     c.firstResponseBreachedAt || c.resolutionBreachedAt
       ? 'breached'
-      : near(c.firstResponseDueAt, !!c.firstResponseAt) || near(c.resolutionDueAt, !!c.resolvedAt)
+      : near(c.firstResponseDueAt, !!c.firstResponseAt, false) ||
+          near(c.resolutionDueAt, !!c.resolvedAt, !!c.pausedAt)
         ? 'due_soon'
         : 'ok';
   return {
@@ -110,6 +113,121 @@ export const slaOf = (c: SlaCase, now = new Date()) => {
     pausedMinutes: c.pausedMinutes,
     state,
   };
+};
+
+// ---- per-priority targets (CD-78, CD-79) ---------------------------------------
+
+export const SLA_PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const;
+export type SlaPriority = (typeof SLA_PRIORITIES)[number];
+export type SlaTarget = { firstReplyMinutes: number; resolutionMinutes: number };
+export type SlaTargets = Record<SlaPriority, SlaTarget>;
+export const INSTITUTIONAL_PROFILE = 'institutional';
+
+/**
+ * Targets of a case. The institutional profile replaces the Normal target only,
+ * and only when the caller passes it (the setting is on) and the case carries the profile.
+ * An unknown priority uses the Normal target.
+ */
+export const slaTargetFor = (
+  priority: string,
+  targets: SlaTargets,
+  opts: { profile?: string | null; institutional?: SlaTarget | null } = {},
+): SlaTarget => {
+  const p: SlaPriority = (SLA_PRIORITIES as readonly string[]).includes(priority)
+    ? (priority as SlaPriority)
+    : 'normal';
+  if (p === 'normal' && opts.profile === INSTITUTIONAL_PROFILE && opts.institutional) {
+    return opts.institutional;
+  }
+  return targets[p];
+};
+
+/** Due times counted from `from` in support hours; paused resolution minutes are added on top. */
+export const dueTimesFor = (
+  from: Date,
+  priority: string,
+  targets: SlaTargets,
+  hours: SupportHours,
+  opts: { profile?: string | null; institutional?: SlaTarget | null; pausedMinutes?: number } = {},
+) => {
+  const t = slaTargetFor(priority, targets, opts);
+  return {
+    firstResponseDueAt: addBusinessMinutes(from, t.firstReplyMinutes, hours),
+    resolutionDueAt: addBusinessMinutes(from, t.resolutionMinutes + (opts.pausedMinutes ?? 0), hours),
+  };
+};
+
+// ---- pause and clock moves (CD-82) -------------------------------------------
+
+/** Safety cases never pause: waiting on the customer must not stop the clock. */
+export const SAFETY_CATEGORY = 'safety';
+
+export type ClockCase = {
+  category: string;
+  pausedAt: Date | null;
+  pausedMinutes: number;
+  resolutionDueAt: Date | null;
+};
+
+/**
+ * Clock changes for a status move. Only `awaiting` (customer) pauses, and only
+ * the resolution clock; `awaiting_internal` keeps both running. Resuming shifts
+ * the resolution due time by the support minutes paused and adds them to the
+ * running total. The first-reply due time is never touched.
+ */
+export const clockChange = (
+  c: ClockCase,
+  from: string,
+  to: string,
+  now: Date,
+  hours: SupportHours,
+): { pausedAt?: Date | null; pausedMinutes?: number; resolutionDueAt?: Date | null } => {
+  if (to === 'awaiting' && from !== 'awaiting' && c.category !== SAFETY_CATEGORY && !c.pausedAt) {
+    return { pausedAt: now };
+  }
+  if (from === 'awaiting' && c.pausedAt) {
+    const paused = businessMinutesBetween(c.pausedAt, now, hours);
+    return {
+      pausedAt: null,
+      pausedMinutes: c.pausedMinutes + paused,
+      resolutionDueAt:
+        c.resolutionDueAt && paused > 0 ? addBusinessMinutes(c.resolutionDueAt, paused, hours) : c.resolutionDueAt,
+    };
+  }
+  return {};
+};
+
+/** A move out of `resolved` (to anything but `closed`) is a reopen (CD-82). */
+export const isReopen = (from: string, to: CaseStatus | string) => from === 'resolved' && to !== 'closed';
+
+// ---- first reply (CD-78) -----------------------------------------------------
+
+/**
+ * Only a meaningful human reply stops the first-reply clock: an automated
+ * acknowledgement never counts, and an empty message (no text, no image) does not.
+ */
+export const isMeaningfulReply = (r: { text?: string | null; hasImages?: boolean; automated?: boolean }) =>
+  !r.automated && (!!r.text?.trim() || !!r.hasImages);
+
+// ---- support hours at a glance (CD-81) -----------------------------------------
+
+/** The next instant staff are available: `now` inside the window, else the next opening. */
+export const nextStaffedAt = (now: Date, hours: SupportHours): Date => addBusinessMinutes(now, 0, hours);
+
+export const isStaffedAt = (now: Date, hours: SupportHours) =>
+  nextStaffedAt(now, hours).getTime() === now.getTime();
+
+const clock = (min: number) =>
+  `${String(Math.floor(min / 60) % 24).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+/** Auto-acknowledgement for a case opened outside support hours; never a first reply. */
+export const autoAckText = (caseNumber: string, next: Date, hours: SupportHours) => {
+  const day = next.toISOString().slice(0, 10);
+  return (
+    `We have received your request, case ${caseNumber}. Our support team is available ` +
+    `${clock(hours.startMin)} to ${clock(hours.endMin)} Ghana time. A person will reply from ` +
+    `${clock(Math.floor(next.getTime() / MIN) % 1440)} Ghana time on ${day}.`
+  );
 };
 
 const PRIORITY_STEPS = ['low', 'normal', 'high', 'urgent'];

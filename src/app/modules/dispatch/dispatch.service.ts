@@ -8,7 +8,8 @@ import { getSetting } from '../settings/settings.service';
 import { isPointInsideBoundary } from '../bookings/booking.utils';
 import { calculateDistance } from '../riders/rider.utils';
 import { getRedis } from '../../utils/redis';
-import { presenceKey } from '../../utils/presence';
+import { presenceKey, locationKey } from '../../utils/presence';
+import { LOCATION_LIMITS } from '../../utils/riderLocation';
 import { emitToRooms, REALTIME_MONITOR_ADMINS_ROOM } from '../../utils/socket';
 import {
   normaliseVehicleType,
@@ -147,6 +148,45 @@ const loadPresence = async (riderIds: string[]) => {
   } catch (error) {
     // Redis trouble: fall back to the database flag rather than stop dispatch.
     console.error('Presence read failed:', (error as Error)?.name);
+    return null;
+  }
+};
+
+/**
+ * RT-S2: last-known points from Redis (one pipeline) for riders whose last
+ * update is under FRESH_LOCATION_MS old; null when Redis is not in use or
+ * fails (distance then falls back to the database location).
+ */
+const loadFreshLocations = async (riderIds: string[]) => {
+  const redis = getRedis();
+  if (!redis || riderIds.length === 0) return null;
+  try {
+    const multi = redis.multi();
+    for (const id of riderIds) multi.hGetAll(locationKey(id));
+    const rows = (await multi.exec()) as unknown as Array<
+      Record<string, string> | null
+    >;
+    const now = Date.now();
+    const points = new Map<string, [number, number]>();
+    riderIds.forEach((id, i) => {
+      const h = rows?.[i];
+      if (!h) return;
+      const lat = Number(h.lat);
+      const lng = Number(h.lng);
+      const receivedAt = Number(h.receivedAt) || 0;
+      if (
+        Number.isFinite(lat) &&
+        Number.isFinite(lng) &&
+        h.lat !== undefined &&
+        h.lng !== undefined &&
+        now - receivedAt < LOCATION_LIMITS.FRESH_LOCATION_MS
+      ) {
+        points.set(id, [lng, lat]);
+      }
+    });
+    return points;
+  } catch (error) {
+    console.error('Location read failed:', (error as Error)?.name);
     return null;
   }
 };
@@ -391,7 +431,13 @@ const capacityExclusion = (binding: TBindingLimit): TExclusion =>
 const limitsFor = (rider: TRatedRider, ctx: TContext) => effectiveLimit(rider, ctx);
 
 /** Full pipeline for one rider and one job: every failing check is listed. */
-const evaluate = (rider: TRiderRow, job: TJobForDispatch, ctx: TContext) => {
+const evaluate = (
+  rider: TRiderRow,
+  job: TJobForDispatch,
+  ctx: TContext,
+  /** RT-S2: fresh Redis point [lng, lat]; replaces rider.location for distance. */
+  livePoint: [number, number] | null = null,
+) => {
   const derived = deriveRiderState(rider, ctx);
   const reasons = [...derived.reasons];
   const pickup = coordinatesOf(job.pickupLocation);
@@ -422,7 +468,7 @@ const evaluate = (rider: TRiderRow, job: TJobForDispatch, ctx: TContext) => {
     reasons.push(capacityExclusion(limit.bindingLimit));
   }
 
-  const riderPoint = coordinatesOf(rider.location);
+  const riderPoint = livePoint ?? coordinatesOf(rider.location);
   const distanceKm =
     pickup && riderPoint
       ? Number(
@@ -466,21 +512,35 @@ const rank = (a: TEvaluation, b: TEvaluation) => {
  */
 export const evaluateRidersForJob = async (job: TJobForDispatch) => {
   const pickup = coordinatesOf(job.pickupLocation);
-  const candidates = await prisma.user.findMany({
-    where: { role: 'rider', isDeleted: false, zoneId: { not: null } },
-    select: riderSelect,
-  });
-  const inZone = pickup
-    ? candidates.filter(
-        r =>
-          r.zone &&
-          !r.zone.isDeleted &&
-          r.zone.boundary &&
-          isPointInsideBoundary(pickup, r.zone.boundary),
-      )
+  // RT-S2: pick the zones that contain the pickup first (small collection),
+  // then load only the riders of those zones.
+  let zoneIds: string[] = [];
+  if (pickup) {
+    const zones = await prisma.zone.findMany({
+      where: { isDeleted: false },
+      select: { id: true, boundary: true },
+    });
+    zoneIds = zones
+      .filter(z => z.boundary && isPointInsideBoundary(pickup, z.boundary))
+      .map(z => z.id);
+  }
+  const inZone = zoneIds.length
+    ? await prisma.user.findMany({
+        where: {
+          role: 'rider',
+          isDeleted: false,
+          zoneId: { in: zoneIds },
+        },
+        select: riderSelect,
+      })
     : [];
-  const ctx = await loadContext(inZone.map(r => r.id));
-  const riders = inZone.map(r => evaluate(r, job, ctx)).sort(rank);
+  const [ctx, livePoints] = await Promise.all([
+    loadContext(inZone.map(r => r.id)),
+    loadFreshLocations(inZone.map(r => r.id)),
+  ]);
+  const riders = inZone
+    .map(r => evaluate(r, job, ctx, livePoints?.get(r.id) ?? null))
+    .sort(rank);
   return {
     jobBags: jobBags(job),
     capacityBags: ctx.capacityBags,
@@ -618,6 +678,42 @@ export const recheckRiderInTransaction = async (
   }
 };
 
+/**
+ * MA-2z: the rider's effective bag limit (CD-74) with the exclusion code that
+ * names the binding limit (OVER_CAPACITY, OVER_VOLUME or OVER_WEIGHT).
+ */
+export const getRiderCapacity = async (riderId: string) => {
+  const rider = await prisma.user.findFirst({
+    where: { id: riderId, role: 'rider' },
+    select: {
+      vehicleType: true,
+      vehicleRatedPayloadKg: true,
+      vehicleCargoVolumeL: true,
+      vehicleMaxBags: true,
+    },
+  });
+  if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  const eff = effectiveLimit(rider, await loadContext([]));
+  return {
+    effectiveBags: eff.effectiveBags,
+    bindingLimit: eff.bindingLimit,
+    code: capacityExclusion(eff.bindingLimit) as string,
+    message: EXCLUSION_MESSAGE[capacityExclusion(eff.bindingLimit)],
+  };
+};
+
+/**
+ * MA-3u: the rider's vehicle type and its type limits, as in the state view
+ * (used by `my-profile`). Unknown or unset type = the default limits.
+ */
+export const getRiderVehicleLimits = async (vehicleType: string | null | undefined) => {
+  const ctx = await loadContext([]);
+  return {
+    vehicleType: normaliseVehicleType(vehicleType),
+    limits: typeLimitsFor({ vehicleType: vehicleType ?? null }, ctx),
+  };
+};
+
 /** State view of one rider (rider app, Operations). */
 export const getRiderState = async (riderId: string) => {
   const rider = await prisma.user.findFirst({
@@ -627,6 +723,10 @@ export const getRiderState = async (riderId: string) => {
   if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
   const ctx = await loadContext([riderId]);
   const derived = deriveRiderState(rider, ctx);
+  // MA-2y: the cap on a rider's ETA extensions in this zone (CD-73).
+  const maxEtaExtensionMinutes = Number(
+    await getSetting('dispatch.maxEtaExtensionMinutes', rider.zone?.id ?? undefined),
+  );
   return {
     riderId: rider.id,
     state: derived.state,
@@ -651,6 +751,7 @@ export const getRiderState = async (riderId: string) => {
     walletGateEnabled: ctx.walletGateEnabled,
     walletPesewas: derived.walletPesewas,
     minimumBalancePesewas: ctx.minimumBalancePesewas,
+    maxEtaExtensionMinutes,
     activeJobs: derived.jobs.map(j => ({
       bookingId: j.id,
       jobNumber: j.jobNumber,

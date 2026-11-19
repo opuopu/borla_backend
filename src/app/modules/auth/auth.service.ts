@@ -5,9 +5,16 @@ import {
   IJwtPayload,
   ILogin,
   IResetPassword,
+  IAppleAuth,
+  IGoogleAuth,
   ISignup,
-  ISocialAuth,
 } from './auth.interface';
+import {
+  SOCIAL_AUTH_CODES,
+  VerifiedSocialIdentity,
+  verifyAppleIdentityToken,
+  verifyGoogleIdToken,
+} from './socialAuth.verify';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -15,6 +22,8 @@ import {
   createToken,
   isPasswordMatched,
   PASSWORD_RESET_PURPOSE,
+  SESSION_REVOKED,
+  sessionVersionOf,
   verifyToken,
 } from './user.utils';
 import { twoFactorServices } from './twofactor.service';
@@ -590,9 +599,21 @@ export const issueSession = async (
   req: Request,
   mfa: boolean,
 ) => {
-  const jwtPayload: { userId: string; role: string; mfa?: true } = {
+  // MA-3u: `sv` ties the session to the current password (callers that omit
+  // the hash, such as OTP sign-up, get it read here).
+  const passwordHash =
+    'password' in user
+      ? (user.password as string | null | undefined)
+      : (
+          await prisma.user.findUnique({
+            where: { id: user.id },
+            select: { password: true },
+          })
+        )?.password;
+  const jwtPayload: { userId: string; role: string; sv: string; mfa?: true } = {
     userId: user?.id?.toString() as string,
     role: user?.role,
+    sv: sessionVersionOf(passwordHash),
     ...(mfa ? { mfa: true as const } : {}),
   };
 
@@ -662,7 +683,14 @@ const verifyTwoFactorLogin = async (
   return issueSession(user, req, true);
 };
 
-const changePassword = async (id: string, payload: IChangePassword) => {
+// MA-3u: a new password ends every other session (their refresh tokens carry
+// the old `sv`) and this device gets a fresh token pair.
+const changePassword = async (
+  id: string,
+  payload: IChangePassword,
+  req: Request,
+  hadMfa = false,
+) => {
   const user = await prisma.user.findUnique({
     where: { id },
   });
@@ -692,7 +720,9 @@ const changePassword = async (id: string, payload: IChangePassword) => {
     },
   });
 
-  return toPublicUser(result);
+  // P2-SEC-1: the 2FA claim carries over only while 2FA is still on.
+  const keepMfa = hadMfa && (await twoFactorServices.isEnabled(id));
+  return issueSession(result, req, keepMfa);
 };
 
 const forgotPassword = async (email: string) => {
@@ -866,14 +896,25 @@ const refreshToken = async (token: string | undefined) => {
   }
   // A blocked user or a rider whose approval was withdrawn cannot renew.
   assertCanSignIn(user);
+  // MA-3u: a password change or reset ended this session. Tokens issued
+  // before MA-3u carry no `sv` and are refused too (one sign-in again).
+  if (decoded.sv !== sessionVersionOf(user.password)) {
+    throw new AppError(
+      httpStatus.UNAUTHORIZED,
+      'Your session has ended. Please sign in again.',
+      '',
+      SESSION_REVOKED,
+    );
+  }
 
   // P2-SEC-1: the 2FA claim survives a refresh only while 2FA is still on
   // (a reset by the System Administrator ends it at the next refresh).
   const keepMfa =
     decoded.mfa === true && (await twoFactorServices.isEnabled(user.id));
-  const jwtPayload: IJwtPayload & { mfa?: true } = {
+  const jwtPayload: IJwtPayload & { sv: string; mfa?: true } = {
     userId: user?.id?.toString() as string,
     role: user.role,
+    sv: decoded.sv as string,
     ...(keepMfa ? { mfa: true as const } : {}),
   };
 
@@ -888,23 +929,41 @@ const refreshToken = async (token: string | undefined) => {
   };
 };
 
-const registerWithGoogle = async (payload: ISocialAuth, req: Request) => {
-  payload.email = payload?.email?.trim().toLowerCase();
-
+// MA-3d: Google/Apple sign-in. The identity (email) comes only from the
+// provider token verified in socialAuth.verify.ts, and the account then passes
+// the same guards as password login (OTP done, not deleted/blocked, rider
+// approved, staff 2FA challenge).
+const socialSignIn = async (
+  identity: VerifiedSocialIdentity,
+  payload: { role?: 'user' | 'rider'; name?: string },
+  req: Request,
+) => {
   let user = await prisma.user.findFirst({
-    where: { email: payload.email },
-    include: { verification: true },
+    where: { email: identity.email },
+    include: { verification: { select: { status: true } } },
   });
 
   if (!user) {
+    // Provisional (MA-3d): a rider must register with the KYC form; social
+    // sign-in only creates customer accounts.
+    if (payload.role === 'rider') {
+      throw new AppError(
+        httpStatus.FORBIDDEN,
+        'Please register as a rider with the sign-up form first.',
+        '',
+        SOCIAL_AUTH_CODES.riderSignupRequired,
+      );
+    }
     const referralCode = await generateUniqueReferralCode();
-    // Create new user with Google OAuth
+    const name =
+      identity.name?.trim() ||
+      payload.name?.trim() ||
+      identity.email.split('@')[0];
     user = await prisma.user.create({
       data: {
-        name: payload.name,
-        email: payload.email,
-        phoneNumber: payload.phoneNumber,
-        profilePicture: payload.profilePicture,
+        name,
+        email: identity.email,
+        profilePicture: identity.picture,
         referralProfile: { create: { code: referralCode } },
         role: 'user',
         password: null,
@@ -912,148 +971,56 @@ const registerWithGoogle = async (payload: ISocialAuth, req: Request) => {
           create: {
             otp: 0,
             expiredAt: null,
-            status: true, // OAuth users are auto-verified
+            status: true, // the provider verified the email
           },
         },
       },
-      include: { verification: true },
+      include: { verification: { select: { status: true } } },
     });
   }
 
+  if (user.isDeleted) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'This user is deleted',
+      '',
+      SIGN_IN_CODES.deleted,
+    );
+  }
+  if (!user.verification?.status) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'User account is not verified',
+      '',
+      SIGN_IN_CODES.otpPending,
+    );
+  }
   assertCanSignIn(user);
 
-  const jwtPayload = {
-    userId: user.id,
-    role: user.role,
-  };
+  if (
+    (ADMIN_ROLES as string[]).includes(user.role as string) &&
+    (await twoFactorServices.isEnabled(user.id))
+  ) {
+    return {
+      twoFactorRequired: true as const,
+      challengeToken: await twoFactorServices.issueChallenge(user.id),
+    };
+  }
 
-  const accessToken = createToken(
-    jwtPayload,
-    config.jwt_access_secret as string,
-    config.jwt_access_expires_in as string,
-  );
-
-  const refreshToken = createToken(
-    jwtPayload,
-    config.jwt_refresh_secret as string,
-    config.jwt_refresh_expires_in as string,
-  );
-
-  // Track device history
-  const ip =
-    req.headers['x-forwarded-for']?.toString().split(',')[0] ||
-    req.socket.remoteAddress ||
-    '';
-
-  const userAgent = req.headers['user-agent'] || '';
-  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-  //@ts-ignore
-  const parser = new UAParser(userAgent);
-  const result = parser.getResult();
-
-  await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      deviceHistory: {
-        create: {
-          ip,
-          browser: result.browser.name,
-          os: result.os.name,
-          device: result.device.model || 'Desktop',
-        },
-      },
-    },
-  });
-
-  return {
-    user: toPublicUser(user),
-    accessToken,
-    refreshToken,
-  };
+  return issueSession(user, req, false);
 };
 
-const registerWithApple = async (payload: ISocialAuth, req: Request) => {
-  payload.email = payload?.email?.trim().toLowerCase();
+const registerWithGoogle = async (payload: IGoogleAuth, req: Request) => {
+  const identity = await verifyGoogleIdToken(payload.idToken);
+  return socialSignIn(identity, payload, req);
+};
 
-  let user = await prisma.user.findFirst({
-    where: { email: payload.email },
-    include: { verification: true },
-  });
-
-  if (!user) {
-    const referralCode = await generateUniqueReferralCode();
-    // Create new user with Apple OAuth
-    user = await prisma.user.create({
-      data: {
-        name: payload.name,
-        email: payload.email,
-        phoneNumber: payload.phoneNumber,
-        profilePicture: payload.profilePicture,
-        referralProfile: { create: { code: referralCode } },
-        role: 'user',
-        password: null,
-        verification: {
-          create: {
-            otp: 0,
-            expiredAt: null,
-            status: true, // OAuth users are auto-verified
-          },
-        },
-      },
-      include: { verification: true },
-    });
-  }
-
-  assertCanSignIn(user);
-
-  const jwtPayload = {
-    userId: user.id,
-    role: user.role,
-  };
-
-  const accessToken = createToken(
-    jwtPayload,
-    config.jwt_access_secret as string,
-    config.jwt_access_expires_in as string,
+const registerWithApple = async (payload: IAppleAuth, req: Request) => {
+  const identity = await verifyAppleIdentityToken(
+    payload.identityToken,
+    payload.nonce,
   );
-
-  const refreshToken = createToken(
-    jwtPayload,
-    config.jwt_refresh_secret as string,
-    config.jwt_refresh_expires_in as string,
-  );
-
-  // Track device history
-  const ip =
-    req.headers['x-forwarded-for']?.toString().split(',')[0] ||
-    req.socket.remoteAddress ||
-    '';
-
-  const userAgent = req.headers['user-agent'] || '';
-  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-  //@ts-ignore
-  const parser = new UAParser(userAgent);
-  const result = parser.getResult();
-
-  await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      deviceHistory: {
-        create: {
-          ip,
-          browser: result.browser.name,
-          os: result.os.name,
-          device: result.device.model || 'Desktop',
-        },
-      },
-    },
-  });
-
-  return {
-    user: toPublicUser(user),
-    accessToken,
-    refreshToken,
-  };
+  return socialSignIn(identity, payload, req);
 };
 
 export const authServices = {

@@ -3,6 +3,8 @@ import multer from 'multer';
 import { walletControllers } from './wallet.controller';
 import auth from '../../middleware/auth';
 import { MONEY_ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
+import validateRequest from '../../middleware/validateRequest';
+import { walletValidations } from './wallet.validation';
 
 const router = Router();
 const upload = multer();
@@ -13,6 +15,7 @@ router.post(
   '/top-up',
   upload.none(),
   auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  validateRequest(walletValidations.topUp),
   walletControllers.topUp,
 );
 
@@ -34,11 +37,20 @@ router.get(
   walletControllers.getWallet,
 );
 
+// MA-2y: channels, saved channel and limits the rider sees before a
+// withdrawal or top-up (pesewas).
+router.get(
+  '/me/payout-options',
+  auth(USER_ROLE.rider),
+  walletControllers.getPayoutOptions,
+);
+
 // Route for Riders to withdraw earnings to MoMo
 router.post(
   '/withdraw',
   upload.none(),
   auth(USER_ROLE.rider),
+  walletValidations.withdrawChannel,
   walletControllers.withdraw,
 );
 

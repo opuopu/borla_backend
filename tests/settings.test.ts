@@ -444,15 +444,45 @@ describe('governance classes', () => {
       const unit = SETTINGS[key].unit;
       if (unit === 'pesewas' || unit === 'basis_points') expect(cls).not.toBe('technical');
     }
+    // P2-SUP-5, P2-SUP-6: team task deadlines, who is notified, assignment caps (all technical).
+    const supportTaskKeys = SETTING_KEYS.filter(
+      k =>
+        k.startsWith('support.task.') ||
+        k.startsWith('support.team.') ||
+        k.startsWith('support.assignment.') ||
+        k === 'support.cxSupervisorIds' ||
+        k === 'support.operationsManagerIds' ||
+        k === 'support.emergencyResponderIds' ||
+        k === 'support.emergencyOnCallEnabled',
+    );
+    expect(supportTaskKeys).toHaveLength(33);
     expect(SETTING_KEYS.filter(k => SETTING_GOVERNANCE[k] === 'technical').sort()).toEqual([
+      ...supportTaskKeys,
+      'app.latestVersion.android',
+      'app.latestVersion.ios',
+      'app.minimumVersion.android',
+      'app.minimumVersion.ios',
+      'app.storeUrl.ios',
       'security.staffTwoFactorEnforced',
       'support.email',
       'support.firstResponseTargetMinutes',
       'support.hoursEnd',
       'support.hoursStart',
       'support.phone',
+      'support.phoneReveal.maxPerHour',
       'support.resolutionTargetHours',
-    ]);
+      'support.sla.high.firstReplyMinutes',
+      'support.sla.high.resolutionMinutes',
+      'support.sla.institutional.enabled',
+      'support.sla.institutional.firstReplyMinutes',
+      'support.sla.institutional.resolutionMinutes',
+      'support.sla.low.firstReplyMinutes',
+      'support.sla.low.resolutionMinutes',
+      'support.sla.normal.firstReplyMinutes',
+      'support.sla.normal.resolutionMinutes',
+      'support.sla.urgent.firstReplyMinutes',
+      'support.sla.urgent.resolutionMinutes',
+    ].sort());
   });
 });
 

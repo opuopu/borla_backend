@@ -24,6 +24,19 @@ const getMyActiveTrip = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const getMyTrip = catchAsync(async (req: Request, res: Response) => {
+  const result = await disposalServices.getMyTrip(
+    String(req.params.id),
+    req.user.userId,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Trip retrieved successfully',
+    data: result,
+  });
+});
+
 const arrive = catchAsync(async (req: Request, res: Response) => {
   const result = await disposalServices.arriveAtSite(
     String(req.params.id),
@@ -122,6 +135,7 @@ const flagTrip = catchAsync(async (req: Request, res: Response) => {
 export const disposalControllers = {
   startTrip,
   getMyActiveTrip,
+  getMyTrip,
   arrive,
   submitEvidence,
   resumePickup,

@@ -113,7 +113,8 @@ describe('password endpoints', () => {
         confirmPassword: 'new-secret-1',
       });
     expect(res.status).toBe(200);
-    expect(res.body.data.id).toBe(USER_ID);
+    // MA-3u: the response is a fresh session {user, accessToken, refreshToken}.
+    expect(res.body.data.user.id).toBe(USER_ID);
     expectNoSecrets(res.body);
   });
 

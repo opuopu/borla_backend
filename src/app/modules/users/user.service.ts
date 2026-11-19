@@ -16,6 +16,9 @@ import {
 
 import { getS3KeyFromUrl, generatePresignedUrl } from '../../utils/s3';
 import { disconnectUser } from '../../utils/socket';
+import { getRiderVehicleLimits } from '../dispatch/dispatch.service';
+import { softDeleteIfClear } from './user.deletion';
+import { deviceService } from '../devices/device.service';
 
 // Fields whose change ends the user's live sockets (K23).
 const SESSION_FIELDS = [
@@ -194,6 +197,7 @@ const getById = async (
       sanitationPermit: true,
       wasteCapacity: true,
       riderVerified: true,
+      vehicleType: true,
       safetyToolkitAcceptedAt: true,
       safetyToolkitAcceptedVersion: true,
       safetyToolkitAcceptedSectionIds: true,
@@ -214,12 +218,15 @@ const getById = async (
 
   const referralCode = result.referralProfile?.code ?? null;
   const { referralProfile: _referralProfile, ...profile } = result;
+  // MA-3u: riders also get their vehicle type and its limits (same helper
+  // as GET /dispatch/me/state).
   const sanitationStatus =
     result.role === 'rider'
       ? {
           isSanitationCkecked: await sanitationChecklistServices.isFullyChecked(
             result.id,
           ),
+          ...(await getRiderVehicleLimits(result.vehicleType)),
         }
       : {};
 
@@ -310,6 +317,24 @@ const update = async (id: string, payload: Partial<User>) => {
   }
 
   return result;
+};
+
+/**
+ * MA-3u: the caller deletes their own account (soft delete). Refused with 409
+ * ACCOUNT_HAS_OPEN_ITEMS while jobs or money are open (see user.deletion.ts).
+ * Returns no user row (the old response carried the whole document).
+ */
+const deleteMyAccount = async (id: string) => {
+  const user = await prisma.user.findFirst({
+    where: { id, isDeleted: false },
+    select: { id: true, role: true },
+  });
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, 'User not found');
+  await softDeleteIfClear(user.id, user.role as string);
+  // P0-RT-5: no push to a deleted account.
+  await deviceService.removeAllForUser(id).catch(() => undefined);
+  disconnectUser(id, 'deleted');
+  return { id, isDeleted: true };
 };
 
 const deleteUser = async (id: string) => {
@@ -460,6 +485,7 @@ export const userService = {
   getAll,
   getById,
   deleteUser,
+  deleteMyAccount,
   toggleUserStatus,
   toggleAccountStatus,
   updateMyLocation,

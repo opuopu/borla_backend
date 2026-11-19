@@ -175,6 +175,15 @@ export const processMomoRetryExpiry = async () => {
           status: updated.status,
           message: 'Payment was not received. Please pay for this pickup before booking again.',
         });
+        // MA-2y: the retry window is over and the receivable is posted.
+        for (const to of [updated.userId, updated.riderId]) {
+          if (to) {
+            emitToUser(to, 'payment:retry-window-ended', {
+              bookingId: updated.id,
+              outcome: 'receivable',
+            });
+          }
+        }
         if (updated.riderId) {
           emitToUser(updated.riderId, 'booking:payment_collected', {
             bookingId: updated.id,

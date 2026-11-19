@@ -85,6 +85,7 @@ router.delete(
     USER_ROLE.super_admin,
     USER_ROLE.user,
     USER_ROLE.institute,
+    USER_ROLE.rider,
   ),
   userController.deleteMYAccount,
 );

@@ -8,6 +8,7 @@ import { getBalances, riderWalletSummary } from '../ledger/ledger.service';
 import { ACCOUNT } from '../ledger/ledger.constants';
 import { getRiderState } from '../dispatch/dispatch.service';
 import { canSeeContact, canSeeMoney, contactOf, moneyOf } from './person360.masking';
+import { revealPhone } from './person360.reveal';
 
 // P2-CX-1: read-only Customer 360 and Rider 360. Every query is bounded (last
 // 20 jobs, counts through groupBy/count, 30-day earnings window).
@@ -33,7 +34,7 @@ const auditRead = (ctx: Ctx, action: string, id: string) =>
     action,
     entityType: 'user',
     entityId: id,
-    after: { moneyVisible: canSeeMoney(ctx.access), contactMasked: !canSeeContact(ctx.access) },
+    after: { moneyVisible: canSeeMoney(ctx.access), contactMasked: true, emailMasked: !canSeeContact(ctx.access) },
     ip: ctx.ip ?? null,
   });
 
@@ -331,4 +332,22 @@ const getRider360 = async (id: string, ctx: Ctx) => {
   };
 };
 
-export const person360Services = { getCustomer360, getRider360 };
+// P2-SUP-8 (CD-85): one number, with a reason, for staff who may open this person.
+const revealPersonPhone = async (id: string, isRider: boolean, reason: string, ctx: Ctx) => {
+  const user = await prisma.user.findFirst({
+    where: { id, isDeleted: false, role: isRider ? 'rider' : { in: ['user', 'institute'] } },
+    select: { id: true, zoneId: true, phoneNumber: true },
+  });
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, isRider ? 'Rider not found' : 'Customer not found');
+  await assertInScope(ctx.access, user, isRider);
+  return revealPhone({
+    access: ctx.access,
+    ip: ctx.ip,
+    reason,
+    via: isRider ? 'rider360' : 'customer360',
+    subjectUserId: user.id,
+    phone: user.phoneNumber,
+  });
+};
+
+export const person360Services = { getCustomer360, getRider360, revealPersonPhone };

@@ -1,5 +1,6 @@
 // P1-SUP-1: basic support case on a conversation (support-and-risk.md).
 // Lifecycle: new > triaged > assigned > investigating > awaiting > resolved > closed.
+// P2-SUP-4 (CD-82) adds awaiting_internal and escalated (nine statuses in all).
 
 export const CASE_STATUSES = [
   'new',
@@ -7,6 +8,8 @@ export const CASE_STATUSES = [
   'assigned',
   'investigating',
   'awaiting',
+  'awaiting_internal',
+  'escalated',
   'resolved',
   'closed',
 ] as const;
@@ -16,11 +19,14 @@ export type CaseStatus = (typeof CASE_STATUSES)[number];
 // `resolved` can be reopened to `investigating`; `closed` is final.
 export const CASE_TRANSITIONS: Record<CaseStatus, CaseStatus[]> = {
   new: ['triaged', 'assigned', 'investigating', 'resolved'],
-  triaged: ['assigned', 'investigating', 'awaiting', 'resolved'],
-  assigned: ['triaged', 'investigating', 'awaiting', 'resolved'],
-  investigating: ['assigned', 'awaiting', 'resolved'],
-  awaiting: ['assigned', 'investigating', 'resolved'],
-  resolved: ['investigating', 'closed'],
+  triaged: ['assigned', 'investigating', 'awaiting', 'awaiting_internal', 'escalated', 'resolved'],
+  assigned: ['triaged', 'investigating', 'awaiting', 'awaiting_internal', 'escalated', 'resolved'],
+  investigating: ['assigned', 'awaiting', 'awaiting_internal', 'escalated', 'resolved'],
+  awaiting: ['assigned', 'investigating', 'awaiting_internal', 'escalated', 'resolved'],
+  awaiting_internal: ['assigned', 'investigating', 'awaiting', 'escalated', 'resolved'],
+  escalated: ['assigned', 'investigating', 'awaiting', 'awaiting_internal', 'resolved'],
+  // Reopen (CD-82): a case event; the case returns to assigned or investigating.
+  resolved: ['assigned', 'investigating', 'closed'],
   closed: [],
 };
 
@@ -30,6 +36,8 @@ export const OPEN_STATUSES: CaseStatus[] = [
   'assigned',
   'investigating',
   'awaiting',
+  'awaiting_internal',
+  'escalated',
 ];
 
 export const CASE_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
@@ -49,15 +57,25 @@ export const CASE_EVENT = {
   note: 'note',
   status: 'status',
   assigned: 'assigned',
+  accepted: 'assignment_accepted', // P2-SUP-6
+  returned: 'assignment_returned', // P2-SUP-6
   priority: 'priority',
   firstResponse: 'first_response',
   slaBreach: 'sla_breach',
+  reopened: 'reopened',
+  autoAck: 'auto_ack',
   csat: 'csat',
   qa: 'qa',
   emailIn: 'email_in',
   emailOut: 'email_out',
   callIn: 'call_in',
   callOut: 'call_out',
+  // P2-SUP-8 (CD-84, CD-85)
+  jobLinked: 'job_linked',
+  jobUnlinked: 'job_unlinked',
+  caseLinked: 'case_linked',
+  caseUnlinked: 'case_unlinked',
+  phoneRevealed: 'phone_revealed', // who and why; never the number
 } as const;
 
 // P2-SUP-2

@@ -245,6 +245,7 @@ model EmergencySupport {
   status             EmergencySupportStatus @default(pending)
   resolvedAt         DateTime?
   resolvedById       String?                @db.ObjectId
+  caseId             String?                @db.ObjectId // P2-SUP-7: linked support case (Emergency & Safety queue)
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
 
@@ -276,6 +277,22 @@ model Notification {
   user User @relation(fields: [userId], references: [id])
 
   @@map("notifications")
+}
+
+// P0-RT-5 (K28): push-notification devices (FCM token per install). The token
+// is unique; a token seen under another user moves to the caller.
+model Device {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @db.ObjectId
+  platform   String // android | ios
+  token      String   @unique
+  appVersion String?
+  lastSeenAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([userId])
+  @@map("devices")
 }
 
 model DeviceHistory {
@@ -983,8 +1000,12 @@ model SupportCase {
   requesterId     String?   @db.ObjectId // empty when the sender is not a known user
   requesterRole   String
   zoneId          String?   @db.ObjectId
-  bookingId       String?   @db.ObjectId
+  bookingId       String?   @db.ObjectId // original job link (kept; read together with bookingIds)
   jobNumber       String?
+  // P2-SUP-8 (CD-84): more jobs of the same underlying issue, and cross-linked
+  // cases (separate incidents). Linked jobs = bookingId + bookingIds.
+  bookingIds      String[]  @default([]) @db.ObjectId
+  linkedCaseIds   String[]  @default([]) @db.ObjectId
   channel         String    @default("in_app") // in_app | email | phone
   // P2-SUP-3: inbox (email and phone cases, last message, unread marker)
   requesterEmail  String?
@@ -995,17 +1016,27 @@ model SupportCase {
   staffReadAt     DateTime? // a staff member opened the case after lastInboundAt
   category        String
   priority        String    @default("normal")
+  // new | triaged | assigned | investigating | awaiting | awaiting_internal | escalated | resolved | closed
+  // (P2-SUP-4, CD-82; a reopen is a case event, not a status)
   status          String    @default("new")
   subject         String
   assigneeId      String?   @db.ObjectId
-  firstResponseAt DateTime?
+  // P2-SUP-6 (CD-83): assignment. An auto-assigned case waits for acceptance
+  // (acceptedAt null, acceptDueAt set); past the due time it returns to the queue.
+  assignedAt      DateTime?
+  assignMode      String?   // auto | manual
+  acceptedAt      DateTime?
+  acceptDueAt     DateTime?
+  returnedFromId  String?   @db.ObjectId // agent who did not accept; skipped on the next auto-assignment
+  firstResponseAt DateTime? // first meaningful human staff reply only (CD-78)
   resolvedAt      DateTime?
   closedAt        DateTime?
   // P2-SUP-2: SLA clock (support hours), CSAT and QA review
   firstResponseDueAt        DateTime?
   resolutionDueAt           DateTime?
-  pausedAt                  DateTime? // set while status is awaiting
-  pausedMinutes             Int       @default(0) // support-hour minutes paused so far
+  pausedAt                  DateTime? // set while status is awaiting (resolution clock only, CD-82)
+  pausedMinutes             Int       @default(0) // total support-hour minutes the resolution clock was paused
+  slaProfile                String?   // P2-SUP-4: null = standard, "institutional" (CD-79, setting off by default)
   firstResponseBreachedAt   DateTime?
   resolutionBreachedAt      DateTime?
   csatScore                 Int?
@@ -1015,9 +1046,19 @@ model SupportCase {
   qaNote                    String?
   qaById                    String?   @db.ObjectId
   qaAt                      DateTime?
+  // P2-SUP-7 (CD-87): Emergency & Safety queue. A serious safety case is resolved or
+  // closed only after a CX Supervisor or Operations Manager review.
+  serious                   Boolean   @default(false)
+  emergencyId               String?   @db.ObjectId // linked emergency_support report (link, not a copy)
+  alertedAt                 DateTime? // responders alerted (once)
+  reviewedById              String?   @db.ObjectId
+  reviewedAt                DateTime?
+  reviewNote                String?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
+  @@index([category, status, createdAt])
+  @@index([emergencyId])
   @@index([status, firstResponseDueAt])
   @@index([status, resolutionDueAt])
   @@index([status, closedAt])
@@ -1026,7 +1067,26 @@ model SupportCase {
   @@index([requesterId, createdAt])
   @@index([assigneeId, status])
   @@index([channel, lastMessageAt])
+  @@index([acceptDueAt])
+  @@index([bookingId])
+  @@index([bookingIds])
   @@map("support_cases")
+}
+
+// P2-SUP-6 (CD-83): per-agent routing data. No row = not available (opt-in).
+// Empty skills = takes any category; empty zoneIds = takes any zone the agent's
+// staff access allows.
+model SupportAgent {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId      String   @unique @db.ObjectId
+  skills      String[] @default([]) // case categories
+  zoneIds     String[] @default([]) @db.ObjectId
+  available   Boolean  @default(false)
+  updatedById String?  @db.ObjectId
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("support_agents")
 }
 
 // P1-SUP-1: append-only case timeline (notes, status, assignment, priority).
@@ -1044,6 +1104,40 @@ model SupportCaseEvent {
   @@index([caseId, createdAt])
   @@index([messageId])
   @@map("support_case_events")
+}
+
+// P2-SUP-5 (CD-80): a case hands a task to an internal team. The support agent
+// stays the case owner. Deadlines are support-hour due times from settings;
+// the sweep fires each escalation step once (conditional update on the step).
+model SupportCaseTask {
+  id                  String    @id @default(auto()) @map("_id") @db.ObjectId
+  caseId              String    @db.ObjectId
+  team                String // finance | operations | fraud_risk | compliance | technical
+  taskType            String // e.g. finance_manual_refund (see supportCase.tasks.ts)
+  status              String    @default("open") // open | acknowledged | completed | cancelled
+  note                String
+  resultNote          String?
+  createdById         String    @db.ObjectId
+  acknowledgedById    String?   @db.ObjectId
+  completedById       String?   @db.ObjectId
+  cancelledById       String?   @db.ObjectId
+  caseStatusBefore    String // restored when the last open task ends
+  ackMinutes          Int // allocated support-hour minutes, copied from settings at creation
+  actionMinutes       Int
+  ackDueAt            DateTime
+  actionDueAt         DateTime
+  acknowledgedAt      DateTime?
+  completedAt         DateTime?
+  cancelledAt         DateTime?
+  bypassLadder        Boolean   @default(false) // urgent safety: immediate alert, no ladder
+  ackEscalationStep   Int       @default(0) // 0 none, 1 team lead at 75%, 2 lead + CXS at 100%, 3 Operations Manager
+  actionEscalationStep Int      @default(0)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([caseId, status])
+  @@index([status, team])
+  @@map("support_case_tasks")
 }
 
 // P2-SUP-2: canned replies with {customerName} and {jobNumber} placeholders.

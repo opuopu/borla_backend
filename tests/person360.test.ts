@@ -73,10 +73,12 @@ describe('masking helpers', () => {
 });
 
 describe('customer 360', () => {
-  it('shows full contact but hides money for support.cases:do without ledger.view', async () => {
+  it('shows full email, masked phone (P2-SUP-8) and hides money for support.cases:do without ledger.view', async () => {
     const r: any = await person360Services.getCustomer360('c1', { access: acc(['support.cases:do']) });
     expect(r.profile.email).toBe('ama.mensah@example.com');
-    expect(r.profile.contactMasked).toBe(false);
+    expect(r.profile.emailMasked).toBe(false);
+    expect(r.profile.phone).toBe('******4567');
+    expect(r.profile.phoneMasked).toBe(true);
     expect(r.moneyVisible).toBe(false);
     expect(r.payments.balances).toBeNull();
     expect(r.payments.receivable.outstandingPesewas).toBeNull();

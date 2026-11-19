@@ -48,12 +48,17 @@ export interface JwtPayload {
   role: string;
 }
 
-export type ISocialAuth = {
-  email: string;
-  name: string;
-  socialId: string;
-  provider: 'google' | 'apple';
-  phoneNumber?: string;
-  profile?: string;
-  profilePicture?: string;
+// MA-3d: the client sends only the provider token; identity is read from it.
+export type IGoogleAuth = {
+  idToken: string;
+  role?: 'user' | 'rider';
+};
+
+export type IAppleAuth = {
+  identityToken: string;
+  // Raw nonce; Apple's token carries its SHA-256 hex.
+  nonce: string;
+  role?: 'user' | 'rider';
+  // Apple shares the name only on the first sign-in, outside the token.
+  name?: string;
 };

@@ -37,6 +37,11 @@ const blanked = [
   'ADMIN_MAIL',
   'ADMIN_PASSWORD',
   'SUPPORT_INBOUND_SECRET',
+  'GOOGLE_WEB_CLIENT_ID',
+  'GOOGLE_ANDROID_CLIENT_ID',
+  'GOOGLE_IOS_CLIENT_ID',
+  'APPLE_BUNDLE_ID',
+  'APPLE_SERVICE_ID',
 ];
 for (const key of blanked) process.env[key] = '';
 

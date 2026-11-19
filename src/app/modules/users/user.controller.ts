@@ -280,7 +280,7 @@ const deleteUser = catchAsync(async (req: Request, res: Response) => {
 });
 
 const deleteMYAccount = catchAsync(async (req: Request, res: Response) => {
-  const result = await userService.deleteUser(req.user?.userId);
+  const result = await userService.deleteMyAccount(req.user?.userId);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,

@@ -6,6 +6,10 @@ import AppError from '../error/AppError';
 import config from '../config';
 import { NextFunction, Request, Response } from 'express';
 import prisma from '../shared/prisma';
+import {
+  SESSION_REVOKED,
+  sessionVersionOf,
+} from '../modules/auth/user.utils';
 
 const auth = (...userRoles: string[]) => {
   return catchAsync(async (req: Request, res: Response, next: NextFunction) => {
@@ -74,6 +78,19 @@ const auth = (...userRoles: string[]) => {
       throw new AppError(
         httpStatus.UNAUTHORIZED,
         'your account is not verified',
+      );
+    }
+    // MA-3u: an access token from a session ended by a password change stops
+    // working at once (tokens without `sv` predate MA-3u and simply expire).
+    if (
+      decode.sv !== undefined &&
+      decode.sv !== sessionVersionOf(isUserExist.password)
+    ) {
+      throw new AppError(
+        httpStatus.UNAUTHORIZED,
+        'Your session has ended. Please sign in again.',
+        '',
+        SESSION_REVOKED,
       );
     }
     req.user = { ...decode, role };

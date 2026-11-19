@@ -13,6 +13,11 @@ import { z } from 'zod';
 
 export const GLOBAL_ZONE_KEY = 'global';
 
+const SEMVER = z
+  .string()
+  .trim()
+  .regex(/^\d{1,5}\.\d{1,5}\.\d{1,5}$/, 'Use x.y.z (for example 1.2.0)');
+
 const pesewas = (max: number) => z.number().int().min(0).max(max);
 
 export type SettingDefinition = {
@@ -33,6 +38,51 @@ export type SettingDefinition = {
   default: number | string | boolean;
   source: string;
 };
+
+// P2-SUP-4 (CD-78): per-priority support SLA targets, in support-hour minutes.
+const slaFirstReply = (label: string, minutes: number, source = 'CD-78') => ({
+  description: `Support SLA, ${label}: first meaningful human reply within this many support-hour minutes`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(1440),
+  default: minutes,
+  source,
+});
+const slaResolution = (label: string, minutes: number, source = 'CD-78') => ({
+  description: `Support SLA, ${label}: case resolved within this many support-hour minutes (the awaiting-customer pause is excluded)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(43_200),
+  default: minutes,
+  source,
+});
+
+// P2-SUP-5 (CD-80): internal team task deadlines (support-hour minutes) and who is notified.
+const taskAck = (label: string, minutes: number) => ({
+  description: `Support team task, ${label}: acknowledge within this many support-hour minutes`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(1440),
+  default: minutes,
+  source: 'CD-80',
+});
+const taskAction = (label: string, minutes: number, source = 'CD-80') => ({
+  description: `Support team task, ${label}: complete within this many support-hour minutes`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(43_200),
+  default: minutes,
+  source,
+});
+const IDS = /^\s*([a-f\d]{24}(\s*[,;\s]\s*[a-f\d]{24})*)?\s*$/i;
+const idList = (label: string) => ({
+  description: `${label}: user ids separated by commas; empty = nobody is notified at this step`,
+  unit: 'text' as const,
+  zoneOverridable: false,
+  schema: z.string().max(1000).regex(IDS, 'Use 24-character user ids separated by commas'),
+  default: '',
+  source: 'CD-80 (who holds the role is an owner choice)',
+});
 
 export const SETTINGS = {
   'wallet.minimumOperatingBalance': {
@@ -243,6 +293,15 @@ export const SETTINGS = {
     schema: z.number().int().min(1).max(240),
     default: 10,
     source: 'CD-52',
+  },
+  'payments.momoCustomerFeeBasisPoints': {
+    description:
+      'PROVISIONAL until Hubtel confirms: estimated MoMo checkout fee the customer pays on top of the job price, shown before checkout (display only; Hubtel adds its own fee, the job price, commission and ledger are unchanged)',
+    unit: 'basis_points',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(1_000),
+    default: 0,
+    source: 'CD-50 (provisional, MA-1y)',
   },
   'wallet.debtBlockThreshold': {
     description:
@@ -554,7 +613,7 @@ export const SETTINGS = {
     source: 'CD-41 (pending client confirmation)',
   },
   'support.firstResponseTargetMinutes': {
-    description: 'Support SLA: first staff response to a new case within this time (in support hours)',
+    description: 'Legacy (KPI report only): the case SLA now uses support.sla.<priority>.firstReplyMinutes (P2-SUP-4)',
     unit: 'minutes',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(1440),
@@ -562,13 +621,32 @@ export const SETTINGS = {
     source: 'CD-71 (owner)',
   },
   'support.resolutionTargetHours': {
-    description: 'Support SLA: case resolved within this many hours',
+    description: 'Legacy (KPI report only): the case SLA now uses support.sla.<priority>.resolutionMinutes (P2-SUP-4)',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(720),
     default: 24,
     source: 'CD-71 (owner)',
   },
+  'support.sla.urgent.firstReplyMinutes': slaFirstReply('urgent', 5),
+  'support.sla.urgent.resolutionMinutes': slaResolution('urgent', 120),
+  'support.sla.high.firstReplyMinutes': slaFirstReply('high', 10),
+  'support.sla.high.resolutionMinutes': slaResolution('high', 480),
+  'support.sla.normal.firstReplyMinutes': slaFirstReply('normal', 15),
+  'support.sla.normal.resolutionMinutes': slaResolution('normal', 1440),
+  'support.sla.low.firstReplyMinutes': slaFirstReply('low', 60),
+  'support.sla.low.resolutionMinutes': slaResolution('low', 2880),
+  'support.sla.institutional.enabled': {
+    description:
+      'Use the institutional SLA profile for cases marked institutional (Normal priority only); off until the institutional service launches',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: false,
+    source: 'CD-79 (conditional: institutional launch)',
+  },
+  'support.sla.institutional.firstReplyMinutes': slaFirstReply('institutional Normal', 10, 'CD-79'),
+  'support.sla.institutional.resolutionMinutes': slaResolution('institutional Normal', 480, 'CD-79'),
   'support.hoursStart': {
     description: 'Support hours start, Ghana time (= UTC), HH:mm; the SLA clock runs only inside support hours (provisional)',
     unit: 'time_of_day',
@@ -584,6 +662,109 @@ export const SETTINGS = {
     schema: z.string().regex(/^(([01]\d|2[0-3]):[0-5]\d|24:00)$/, 'Use HH:mm (24 h)'),
     default: '20:00',
     source: 'P2-SUP-2 (provisional)',
+  },
+  'support.assignment.autoEnabled': {
+    description:
+      'Assign new support cases to agents automatically (urgency, skill, zone, availability, workload); off = cases wait in the shared queue for a manual pick',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: true,
+    source: 'CD-83',
+  },
+  'support.assignment.maxActiveCases': {
+    description: 'Most active (open) support cases one agent may hold; agents at the cap are skipped (pilot starting point)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(200),
+    default: 15,
+    source: 'CD-83',
+  },
+  'support.assignment.maxUrgentCases': {
+    description: 'Most urgent support cases one agent may hold at once (pilot starting point)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(50),
+    default: 2,
+    source: 'CD-83',
+  },
+  'support.assignment.acceptMinutes': {
+    description:
+      'Support-hour minutes an agent has to accept an auto-assigned case; after that it returns to the shared queue (provisional)',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(1440),
+    default: 10,
+    source: 'CD-83 (value provisional)',
+  },
+  'support.task.finance_routine.ackMinutes': taskAck('Finance routine payment verification', 15),
+  'support.task.finance_routine.actionMinutes': taskAction('Finance routine payment verification', 120),
+  'support.task.finance_manual_refund.ackMinutes': taskAck('Finance manual refund decision', 15),
+  'support.task.finance_manual_refund.actionMinutes': taskAction('Finance manual refund decision', 240),
+  'support.task.operations_active_pickup.ackMinutes': taskAck('Operations active pickup issue', 10),
+  'support.task.operations_active_pickup.actionMinutes': taskAction('Operations active pickup issue', 30),
+  'support.task.operations_other.ackMinutes': taskAck('Operations other issue', 10),
+  'support.task.operations_other.actionMinutes': taskAction('Operations other issue', 120),
+  'support.task.fraud_urgent.ackMinutes': taskAck('Fraud and Risk urgent containment', 15),
+  'support.task.fraud_urgent.actionMinutes': taskAction('Fraud and Risk urgent containment', 60),
+  'support.task.fraud_non_urgent.ackMinutes': taskAck('Fraud and Risk non-urgent assessment', 15),
+  'support.task.fraud_non_urgent.actionMinutes': taskAction('Fraud and Risk non-urgent assessment', 240),
+  'support.task.compliance_minor.ackMinutes': taskAck('Compliance minor disposal flag', 15),
+  'support.task.compliance_minor.actionMinutes': taskAction('Compliance minor disposal flag', 15),
+  'support.task.compliance_serious.ackMinutes': taskAck('Compliance serious flag', 15),
+  'support.task.compliance_serious.actionMinutes': taskAction(
+    'Compliance serious flag (1 business day = one 12-hour support day, provisional)',
+    720,
+    'CD-80, CD-62 (provisional minutes)',
+  ),
+  'support.task.technical_diagnosis.ackMinutes': taskAck('Technical initial diagnosis', 30),
+  'support.task.technical_diagnosis.actionMinutes': taskAction('Technical initial diagnosis', 240),
+  'support.task.escalationWarnPercent': {
+    description: 'Support team task: share of the allocated time at which the team lead is notified',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(99),
+    default: 75,
+    source: 'CD-80',
+  },
+  'support.task.managerEscalationMinutes': {
+    description: 'Support team task: support-hour minutes after the deadline before the Operations Manager is alerted',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(1440),
+    default: 30,
+    source: 'CD-80',
+  },
+  'support.team.finance.leadIds': idList('Finance team lead'),
+  'support.team.operations.leadIds': idList('Operations/Dispatch team lead'),
+  'support.team.fraud_risk.leadIds': idList('Fraud and Risk team lead'),
+  'support.team.compliance.leadIds': idList('Compliance/Disposal team lead'),
+  'support.team.technical.leadIds': idList('Technical/App Support team lead'),
+  'support.cxSupervisorIds': idList('Customer Experience Supervisor (empty = staff with the CXS profile)'),
+  'support.operationsManagerIds': idList('Operations Manager or designated functional manager (empty = staff with the OPM profile)'),
+  'support.emergencyResponderIds': {
+    ...idList('Emergency responders'),
+    description:
+      'Emergency and safety responders alerted at once for a safety case, at any hour: user ids separated by commas; empty = staff with the CXS and OPM profiles (logged)',
+    source: 'CD-87 (responder and on-call rota are the client choice; provisional)',
+  },
+  'support.emergencyOnCallEnabled': {
+    description:
+      'A staffed emergency on-call rota exists. Off: customers are never told emergency help is available 24/7 (CD-81)',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: false,
+    source: 'CD-81, CD-87 (on-call rota open with the client)',
+  },
+  'support.phoneReveal.maxPerHour': {
+    description:
+      'Most phone-number reveals one staff member may make in a rolling hour (each needs a reason and is audit-logged); over it the reveal is refused (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(500),
+    default: 20,
+    source: 'CD-85 (value provisional)',
   },
   'rider.dailyPickupTarget': {
     description: 'Rider productivity target per day (a target, not a guarantee)',
@@ -762,6 +943,51 @@ export const SETTINGS = {
     default: 5,
     source: 'CD-59 (working-day calendar provisional)',
   },
+  // MA-4a: app update gate (technical class). Plain semver x.y.z; the app compares its own version.
+  'app.minimumVersion.android': {
+    description: 'Oldest Android app version allowed; older builds see a blocking "update required" screen',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: SEMVER,
+    default: '1.0.0',
+    source: 'MA-4a',
+  },
+  'app.minimumVersion.ios': {
+    description: 'Oldest iOS app version allowed; older builds see a blocking "update required" screen',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: SEMVER,
+    default: '1.0.0',
+    source: 'MA-4a',
+  },
+  'app.latestVersion.android': {
+    description: 'Newest Android app version in the store; older builds are offered the update once',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: SEMVER,
+    default: '1.0.0',
+    source: 'MA-4a',
+  },
+  'app.latestVersion.ios': {
+    description: 'Newest iOS app version in the store; older builds are offered the update once',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: SEMVER,
+    default: '1.0.0',
+    source: 'MA-4a',
+  },
+  'app.storeUrl.ios': {
+    description: 'App Store link of the iOS app (empty until the owner has the listing)',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z
+      .string()
+      .trim()
+      .max(300)
+      .refine(v => v === '' || /^https:\/\/\S+$/.test(v), 'Use an https link or leave empty'),
+    default: '',
+    source: 'MA-4a',
+  },
 } satisfies Record<string, SettingDefinition>;
 
 export type SettingKey = keyof typeof SETTINGS;
@@ -826,6 +1052,7 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     key.startsWith('payment.') ||
     key.startsWith('reconciliation.') ||
     key.startsWith('approvals.') ||
+    key === 'payments.momoCustomerFeeBasisPoints' ||
     key === 'dispatch.walletGateEnabled' ||
     key === 'cancellation.feeEnabled' ||
     key === 'cancellation.feeAfterArrivalPesewas'
@@ -842,7 +1069,9 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   ) {
     return 'dispatch';
   }
-  if (key.startsWith('support.') || key.startsWith('security.')) return 'technical';
+  if (key.startsWith('support.') || key.startsWith('security.') || key.startsWith('app.')) {
+    return 'technical';
+  }
   // Unlisted prefix: the strictest non-technical class, never technical.
   return 'money';
 };

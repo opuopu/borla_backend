@@ -6,9 +6,13 @@ import { Prisma, bookingStatus } from '../../../generated/prisma';
 import { getHistoryRange, HistoryFilter } from './booking.history';
 import {
   myBookingsStatusWhere,
+  riderBookingsStatusWhere,
+  riderJobMoney,
   PUBLIC_RIDER_SELECT,
   toPublicRider,
   toCustomerViewForRider,
+  riderJobFigures,
+  derivePaymentStatus,
 } from './booking.publicRider';
 import {
   ICreateBooking,
@@ -248,6 +252,8 @@ const processRiderSearch = async (bookingId: string) => {
       ...buildBookingNotificationData(booking),
       jobNumber: booking.jobNumber,
       bagCount: booking.bagCount ?? booking.binQuantity,
+      // MA-2y: integer pesewas and kilometres for the offer card.
+      ...riderJobFigures(booking),
       createdAt: booking.createdAt,
       user: booking.user,
     };
@@ -773,6 +779,7 @@ const getAvailableBookingsForRider = async (
       estimatedTime: 1,
       paymentMethod: 1,
       price: 1,
+      pricePesewas: 1,
       bagCount: 1,
       neighbours: 1,
       status: 1,
@@ -843,6 +850,8 @@ const getAvailableBookingsForRider = async (
         paymentMethod: booking.paymentMethod,
         // Riders see the job's quoted price.
         price: getRiderMainPrice(booking),
+        // MA-2y: integer pesewas (null on a legacy job) and km.
+        ...riderJobFigures(booking),
         offerId: offerByBooking.get(booking._id.$oid)?.id ?? null,
         offerExpiresAt:
           offerByBooking.get(booking._id.$oid)?.expiresAt ?? null,
@@ -1154,25 +1163,15 @@ const getAcceptedBookings = async (
 
 // Get rider's accepted bookings
 const getRiderBookings = async (riderId: string, query: IGetBookingsQuery) => {
-  const { page = 1, limit = 10 } = query;
-  let { status } = query;
+  const { page = 1, limit = 10, status } = query;
   const skip = (page - 1) * limit;
 
-  const whereCondition: any = {
+  // MA-2w: `open` = all non-final statuses; `scheduled` = scheduled, not
+  // started, time still ahead. Other keys map through STATUS_MAP as before.
+  const whereCondition: Prisma.BookingWhereInput = {
     riderId,
+    ...riderBookingsStatusWhere(status, STATUS_MAP),
   };
-
-  if (status) {
-    status = STATUS_MAP[status] || status; // Map to internal status if needed
-  }
-
-  if (status && typeof status === 'string') {
-    whereCondition.status = status;
-  }
-
-  if (status && typeof status === 'object' && Array.isArray(status)) {
-    whereCondition.status = { in: status };
-  }
 
   const [bookings, total] = await Promise.all([
     prisma.booking.findMany({
@@ -1215,6 +1214,8 @@ const getRiderBookings = async (riderId: string, query: IGetBookingsQuery) => {
   // Attach rider stats to all bookings
   const bookingsWithStats = bookings.map(booking => ({
     ...booking,
+    // MA-2w: same customer view as `/:id` for the rider (no email).
+    user: toCustomerViewForRider(booking.user, booking.status),
     rider: booking.rider
       ? {
           ...booking.rider,
@@ -1269,8 +1270,32 @@ const getBookingById = async (bookingId: string, userId: string) => {
 
   // MA-1z2: a rider sees the customer's id, name, photo and (while open) phone only.
   const isRiderView = booking.riderId === userId && booking.userId !== userId;
+  // MA-2y: the assigned rider also sees the derived payment state; the cash
+  // declaration time only when one was recorded.
+  // MA-2w: commission and rider payable as posted (null until allocated).
+  const allocation = isRiderView
+    ? await prisma.paymentAllocation.findUnique({
+        where: { id: booking.id },
+        select: {
+          riderId: true,
+          method: true,
+          status: true,
+          grossPesewas: true,
+          commissionPesewas: true,
+          riderSharePesewas: true,
+        },
+      })
+    : null;
   const detail = isRiderView
-    ? { ...booking, user: toCustomerViewForRider(booking.user, booking.status) }
+    ? {
+        ...booking,
+        user: toCustomerViewForRider(booking.user, booking.status),
+        paymentStatus: derivePaymentStatus(booking),
+        ...riderJobMoney(allocation, userId),
+        ...(booking.isPaidByCustomer && booking.isPaidByCustomerAt
+          ? { cashDeclaredAt: booking.isPaidByCustomerAt }
+          : {}),
+      }
     : booking;
 
   // MA-1y: whether the customer already rated this job (hides the rating form).

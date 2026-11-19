@@ -11,25 +11,35 @@ export const VIEW_KEYS = [
   'risk.alerts:view',
 ];
 
-/** Phone and email in full only for these; everyone else sees them masked. */
+/**
+ * Email in full only for these; everyone else sees it masked. Phone numbers are
+ * masked for every staff role (P2-SUP-8, CD-85); these staff may reveal one
+ * number at a time with a reason (person360.reveal.ts, audit-logged).
+ */
 const CONTACT_KEYS = ['support.cases:do', 'riders.view:view', 'risk.alerts:view'];
+export const REVEAL_KEYS = CONTACT_KEYS;
 
 export const canSeeContact = (access: Access) => hasAnyPermission(access, CONTACT_KEYS);
+export const canRevealPhone = (access: Access) => hasAnyPermission(access, REVEAL_KEYS);
 /** Money figures (balances, prices, refunds) need the ledger view. */
 export const canSeeMoney = (access: Access) =>
   hasAnyPermission(access, ['ledger.view:view']);
+
+/** A phone number as staff see it by default (always masked). */
+export const maskedPhone = (phone: string | null | undefined) =>
+  (maskPhone(phone) as string | null | undefined) ?? null;
 
 export const contactOf = (
   access: Access,
   user: { email?: string | null; phoneNumber?: string | null },
 ) => {
-  const full = canSeeContact(access);
+  const fullEmail = canSeeContact(access);
   return {
-    email: full ? (user.email ?? null) : ((maskEmail(user.email) as string | null) ?? null),
-    phone: full
-      ? (user.phoneNumber ?? null)
-      : ((maskPhone(user.phoneNumber) as string | null) ?? null),
-    contactMasked: !full,
+    email: fullEmail ? (user.email ?? null) : ((maskEmail(user.email) as string | null) ?? null),
+    phone: maskedPhone(user.phoneNumber),
+    contactMasked: true,
+    phoneMasked: true,
+    emailMasked: !fullEmail,
   };
 };
 

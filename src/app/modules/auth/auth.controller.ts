@@ -72,6 +72,15 @@ const verifyTwoFactor = catchAsync(async (req: Request, res: Response) => {
 
 const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.registerWithGoogle(req.body, req);
+  // P2-SEC-1 parity: a staff 2FA challenge carries no tokens or cookies.
+  if ('twoFactorRequired' in result) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Two-factor authentication required',
+      data: result,
+    });
+  }
   const { refreshToken } = result;
   const cookieOptions: any = {
     secure: false,
@@ -95,6 +104,15 @@ const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
 
 const registerWithApple = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.registerWithApple(req.body, req);
+  // P2-SEC-1 parity: a staff 2FA challenge carries no tokens or cookies.
+  if ('twoFactorRequired' in result) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Two-factor authentication required',
+      data: result,
+    });
+  }
   const { refreshToken } = result;
   const cookieOptions: any = {
     secure: false,
@@ -117,8 +135,25 @@ const registerWithApple = catchAsync(async (req: Request, res: Response) => {
 });
 
 // change password
+// MA-3u: other sessions end; this device gets a fresh pair (body + cookies,
+// as /auth/login).
 const changePassword = catchAsync(async (req: Request, res: Response) => {
-  const result = await authServices.changePassword(req?.user?.userId, req.body);
+  const result = await authServices.changePassword(
+    req?.user?.userId,
+    req.body,
+    req,
+    req?.user?.mfa === true,
+  );
+  const cookieOptions: any = {
+    secure: false,
+    httpOnly: true,
+    maxAge: 31536000000,
+  };
+  if (config.NODE_ENV === 'production') {
+    cookieOptions.sameSite = 'none';
+  }
+  res.cookie('refreshToken', result.refreshToken, cookieOptions);
+  res.cookie('token', result.refreshToken, cookieOptions);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,

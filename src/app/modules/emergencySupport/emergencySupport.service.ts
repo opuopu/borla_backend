@@ -2,6 +2,8 @@ import AppError from 'app/error/AppError';
 import prisma from 'app/shared/prisma';
 import httpStatus from 'http-status';
 import { Prisma } from '@prisma/client';
+import { describeError } from '../../utils/safeLog';
+import { openFromEmergency, reviewRequired } from '../supportCases/supportCase.safety';
 import {
   ICreateEmergencySupport,
   IEmergencySupportQuery,
@@ -18,6 +20,8 @@ const createEmergencySupport = async (
       name: true,
       email: true,
       phoneNumber: true,
+      role: true,
+      zoneId: true,
     },
   });
 
@@ -34,7 +38,7 @@ const createEmergencySupport = async (
     );
   }
 
-  return prisma.emergencySupport.create({
+  const report = await prisma.emergencySupport.create({
     data: {
       userId,
       ...incident,
@@ -49,6 +53,19 @@ const createEmergencySupport = async (
       },
     },
   });
+
+  // P2-SUP-7 (CD-87): the report opens its Emergency & Safety case and alerts the
+  // responders at once. A failure here never loses the report itself.
+  try {
+    const supportCase = await openFromEmergency(
+      { id: report.id, userId },
+      { role: user.role, zoneId: user.zoneId },
+    );
+    return { ...report, caseId: supportCase.id };
+  } catch (e) {
+    console.error('Emergency safety case not opened:', describeError(e));
+    return report;
+  }
 };
 
 const getEmergencySupports = async (query: IEmergencySupportQuery) => {
@@ -105,6 +122,23 @@ const updateEmergencySupportStatus = async (
       httpStatus.NOT_FOUND,
       'Emergency support incident not found',
     );
+  }
+
+  // P2-SUP-7: one case history. The report is not resolved while its serious safety case
+  // still waits for a CX Supervisor or Operations Manager review.
+  if (payload.status === 'resolved' && incident.caseId) {
+    const linked = await prisma.supportCase.findUnique({
+      where: { id: incident.caseId },
+      select: { category: true, serious: true, reviewedAt: true, status: true },
+    });
+    if (linked && linked.status !== 'closed' && reviewRequired(linked)) {
+      throw new AppError(
+        httpStatus.FORBIDDEN,
+        'The linked safety case needs a CX Supervisor or Operations Manager review first',
+        '',
+        'SAFETY_REVIEW_REQUIRED',
+      );
+    }
   }
 
   return prisma.emergencySupport.update({

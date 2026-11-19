@@ -4,7 +4,25 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission } from '../access/access.middleware';
 import { person360Services } from './person360.service';
-import { VIEW_KEYS } from './person360.masking';
+import { REVEAL_KEYS, VIEW_KEYS } from './person360.masking';
+import validateRequest from '../../middleware/validateRequest';
+import { z } from 'zod';
+
+const revealZodSchema = z.object({
+  params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id') }),
+  body: z.object({ reason: z.string().trim().min(5).max(500) }).strict(),
+});
+
+const revealRoute = (isRider: boolean) => [
+  requirePermission(...REVEAL_KEYS),
+  validateRequest(revealZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const data = await person360Services.revealPersonPhone(
+      String(req.params.id), isRider, req.body.reason, ctxOf(req, res),
+    );
+    sendResponse(res, { statusCode: httpStatus.OK, success: true, message: 'Phone number revealed', data });
+  }),
+] as const;
 
 const ctxOf = (req: Request, res: Response) => ({
   access: getAccess(res),
@@ -21,6 +39,9 @@ customerRouter.get(
   }),
 );
 
+// P2-SUP-8 (CD-85): reason-logged phone reveal.
+customerRouter.post('/:id/reveal-phone', ...revealRoute(false));
+
 const riderRouter = Router();
 riderRouter.get(
   '/:id/360',
@@ -30,6 +51,8 @@ riderRouter.get(
     sendResponse(res, { statusCode: httpStatus.OK, success: true, message: 'Rider 360', data });
   }),
 );
+
+riderRouter.post('/:id/reveal-phone', ...revealRoute(true));
 
 export const customer360Routes = customerRouter;
 export const rider360Routes = riderRouter;

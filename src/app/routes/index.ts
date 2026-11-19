@@ -41,6 +41,9 @@ import { pricingRoutes } from '@app/modules/pricing/pricing.route';
 import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
 import { supportInboxRoutes } from '@app/modules/supportCases/support.route';
 import { riskRoutes } from '@app/modules/risk/risk.route';
+import { deviceRoutes } from '@app/modules/devices/device.route';
+import { appVersionRoutes } from '@app/modules/appVersion/appVersion.route';
+import { placesRoutes } from '@app/modules/places/places.route';
 import { customer360Routes, rider360Routes } from '@app/modules/person360/person360.route';
 
 import { Router } from 'express';
@@ -76,6 +79,9 @@ const moduleRoutes = [
   { path: '/safety-toolkit', route: safetyToolkitRoutes },
   { path: '/feedbacks', route: feedbackRoutes },
   { path: '/rewards', route: rewardCatalogueRoutes },
+  { path: '/devices', route: deviceRoutes },
+  { path: '/places', route: placesRoutes },
+  { path: '/app', route: appVersionRoutes },
   {
     path: '/users',
     route: userRoutes,

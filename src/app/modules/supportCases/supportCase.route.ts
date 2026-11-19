@@ -6,9 +6,15 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission } from '../access/access.middleware';
 import { USER_ROLE } from '../users/user.constants';
+import { supportAssignServices } from './supportCase.assign';
 import { supportInboxServices } from './supportCase.inbox';
+import { supportPickupServices } from './supportCase.pickup';
+import { REVEAL_KEYS } from '../person360/person360.masking';
+import { supportSafetyServices } from './supportCase.safety';
 import { supportQualityServices } from './supportCase.quality';
 import { supportCaseServices } from './supportCase.service';
+import { supportTaskServices } from './supportCase.tasks.service';
+import { TEAM_PERMISSION } from './supportCase.tasks';
 import { supportTemplateServices } from './supportTemplate.service';
 import { supportCaseValidations as v } from './supportCase.validation';
 
@@ -54,6 +60,20 @@ router.get(
       q.limit ? Number(q.limit) : undefined,
     );
     paged(res, 'Cases retrieved successfully', r as never);
+  }),
+);
+
+// P2-SUP-7 (CD-81): wording for the app's emergency screen; no 24/7 promise unless the on-call rota is on.
+router.get(
+  '/emergency-notice',
+  customerAuth,
+  catchAsync(async (_req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Emergency notice retrieved successfully',
+      data: await supportSafetyServices.notice(),
+    });
   }),
 );
 
@@ -176,6 +196,145 @@ router.post(
   }),
 );
 
+// P2-SUP-7 (CD-87): Emergency & Safety queue. Fixed path first so "safety" is not read as a case id.
+router.get(
+  '/safety',
+  requirePermission('support.cases:view'),
+  validateRequest(v.safetyQueueZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, unknown>;
+    const r = await supportSafetyServices.queue(
+      {
+        state: q.state as never,
+        serious: q.serious as boolean | undefined,
+        awaitingReview: q.awaitingReview as boolean | undefined,
+        page: q.page ? Number(q.page) : undefined,
+        limit: q.limit ? Number(q.limit) : undefined,
+      },
+      getAccess(res),
+    );
+    res.status(httpStatus.OK).json({
+      success: true,
+      message: 'Safety queue retrieved successfully',
+      data: r.data,
+      meta: r.meta,
+      summary: r.summary,
+      guide: r.guide,
+    });
+  }),
+);
+
+// P2-SUP-5: team tasks. Fixed paths first so "tasks" is not read as a case id.
+// Team members (not only support staff) reach the queue, acknowledge and complete;
+// the service checks the task's own team permission.
+const teamPermissions = Object.values(TEAM_PERMISSION);
+
+router.get(
+  '/tasks',
+  requirePermission('support.cases:view', ...teamPermissions),
+  validateRequest(v.taskQueueZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, string>;
+    const r = await supportTaskServices.queue(
+      {
+        team: q.team as never,
+        status: q.status,
+        page: q.page ? Number(q.page) : undefined,
+        limit: q.limit ? Number(q.limit) : undefined,
+      },
+      getAccess(res),
+    );
+    paged(res, 'Tasks retrieved successfully', r as never);
+  }),
+);
+
+router.post(
+  '/tasks/:taskId/acknowledge',
+  requirePermission(...teamPermissions),
+  validateRequest(v.taskIdZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Task acknowledged',
+      data: await supportTaskServices.acknowledgeTask(String(req.params.taskId), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/tasks/:taskId/complete',
+  requirePermission(...teamPermissions),
+  validateRequest(v.taskCompleteZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Task completed',
+      data: await supportTaskServices.completeTask(
+        String(req.params.taskId), req.body.resultNote, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.post(
+  '/tasks/:taskId/cancel',
+  requirePermission('support.cases:do'),
+  validateRequest(v.taskCancelZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Task cancelled',
+      data: await supportTaskServices.cancelTask(
+        String(req.params.taskId), req.body.reason, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.get(
+  '/:id/tasks',
+  requirePermission('support.cases:view'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Tasks retrieved successfully',
+      data: await supportTaskServices.listForCase(idOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/tasks',
+  requirePermission('support.cases:do'),
+  validateRequest(v.taskCreateZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Task handed to the team',
+      data: await supportTaskServices.createTask(idOf(req), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.get(
+  '/assignment',
+  requirePermission('support.cases:view'),
+  catchAsync(async (_req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Assignment queue and agents',
+      data: await supportAssignServices.overview(getAccess(res)),
+    });
+  }),
+);
+
 router.get(
   '/qa-sample',
   requirePermission('support.escalations:do'),
@@ -246,16 +405,51 @@ router.post(
   }),
 );
 
+// P2-SUP-6 (CD-83): assignment. Fixed paths first so "assignment" and "agents" are not read as ids.
+router.patch(
+  '/agents/:userId',
+  requirePermission('support.cases:view'),
+  validateRequest(v.agentZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Agent updated',
+      data: await supportAssignServices.updateAgent(
+        String(req.params.userId), req.body, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.post(
+  '/:id/accept',
+  requirePermission('support.cases:do'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Case accepted',
+      data: await supportAssignServices.accept(idOf(req), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+// Pick (an agent takes an unassigned case) needs support.cases:do; reassignment is
+// for the CX Supervisor and Operations Managers, who may hold the view right only.
 router.post(
   '/:id/assign',
-  requirePermission('support.cases:do'),
+  requirePermission('support.cases:view'),
   validateRequest(v.assignZodSchema),
   catchAsync(async (req: Request, res: Response) => {
     sendResponse(res, {
       statusCode: httpStatus.OK,
       success: true,
       message: 'Case assigned',
-      data: await supportCaseServices.assignCase(idOf(req), req.body.assigneeId, actorOf(req), getAccess(res)),
+      data: await supportAssignServices.manualAssign(
+        idOf(req), req.body.assigneeId, req.body.reason, actorOf(req), getAccess(res),
+      ),
     });
   }),
 );
@@ -300,6 +494,129 @@ router.post(
       success: true,
       message: 'Note added',
       data: await supportCaseServices.addNote(idOf(req), req.body.text, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+// Review and severity of a safety case. The service checks the CXS / OPM profile (403 otherwise).
+router.post(
+  '/:id/safety/review',
+  requirePermission('support.cases:view'),
+  validateRequest(v.safetyReviewZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Safety case reviewed',
+      data: await supportSafetyServices.review(idOf(req), req.body.note, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/safety/serious',
+  requirePermission('support.cases:view'),
+  validateRequest(v.safetySeriousZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Safety severity updated',
+      data: await supportSafetyServices.setSerious(
+        idOf(req), req.body.serious, req.body.note, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+// P2-SUP-8 (CD-84): pickup panel, multi-job links and cross-linked cases.
+router.get(
+  '/:id/pickups',
+  requirePermission('support.cases:view'),
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Pickup panel retrieved successfully',
+      data: await supportPickupServices.pickupPanel(idOf(req), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/:id/jobs',
+  requirePermission('support.cases:do'),
+  validateRequest(v.linkJobZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const r = await supportPickupServices.linkJob(idOf(req), req.body, actorOf(req), getAccess(res));
+    sendResponse(res, {
+      statusCode: r.created ? httpStatus.CREATED : httpStatus.OK,
+      success: true,
+      message: r.created ? 'Job linked' : 'Job already linked',
+      data: r,
+    });
+  }),
+);
+
+router.delete(
+  '/:id/jobs/:bookingId',
+  requirePermission('support.cases:do'),
+  validateRequest(v.unlinkJobZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Job unlinked',
+      data: await supportPickupServices.unlinkJob(
+        idOf(req), String(req.params.bookingId), req.body?.note, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.post(
+  '/:id/links',
+  requirePermission('support.cases:do'),
+  validateRequest(v.linkCaseZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const r = await supportPickupServices.linkCase(idOf(req), req.body.caseId, req.body.note, actorOf(req), getAccess(res));
+    sendResponse(res, {
+      statusCode: r.created ? httpStatus.CREATED : httpStatus.OK,
+      success: true,
+      message: r.created ? 'Cases linked' : 'Cases already linked',
+      data: r,
+    });
+  }),
+);
+
+router.delete(
+  '/:id/links/:otherId',
+  requirePermission('support.cases:do'),
+  validateRequest(v.unlinkCaseZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Cases unlinked',
+      data: await supportPickupServices.unlinkCase(
+        idOf(req), String(req.params.otherId), req.body?.note, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+// CD-85: phones are masked for all staff; one number per reveal, with a reason, audit-logged, rate limited.
+router.post(
+  '/:id/reveal-phone',
+  requirePermission(...REVEAL_KEYS),
+  validateRequest(v.revealPhoneZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Phone number revealed',
+      data: await supportPickupServices.revealCasePhone(idOf(req), req.body, actorOf(req), getAccess(res)),
     });
   }),
 );

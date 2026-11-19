@@ -1,20 +1,91 @@
+import httpStatus from 'http-status';
+import AppError from 'app/error/AppError';
 import prisma from 'app/shared/prisma';
 import { emitToUser } from 'app/utils/socket';
+import { sendPushToUser, PushChannel } from 'app/utils/push';
 import {
   ICreateNotificationPayload,
   IGetNotificationsQuery,
 } from './notification.interface';
 
+type NotificationData = Record<string, unknown> | null | undefined;
+
+/**
+ * MA-3s: booking notifications carry the booking status for tap routing.
+ * `data.bookingStatus` is always the booking's current status; `data.status`
+ * is filled with it only when the caller did not set one (payment
+ * notifications keep `status` as the payment outcome). Best effort: a failed
+ * lookup leaves the data as given.
+ */
+const withBookingStatus = async (
+  data: NotificationData,
+): Promise<NotificationData> => {
+  const bookingId = data?.bookingId;
+  if (!data || typeof bookingId !== 'string' || data.bookingStatus !== undefined) {
+    return data;
+  }
+  try {
+    const booking = await (prisma as any).booking.findUnique({
+      where: { id: bookingId },
+      select: { status: true },
+    });
+    if (!booking?.status) return data;
+    return {
+      ...data,
+      bookingStatus: booking.status,
+      ...(data.status === undefined ? { status: booking.status } : {}),
+    };
+  } catch {
+    return data;
+  }
+};
+
+// P0-RT-5: types that already push through their own path (no double push).
+const PUSH_SKIPPED_TYPES = new Set(['new_booking_available']);
+
+const pushChannelOf = (type: string): PushChannel => {
+  if (/^(chat|message|support)/.test(type)) return 'chat';
+  if (/^(booking|payment)/.test(type)) return 'job';
+  return 'system';
+};
+
+/**
+ * Push for a stored notification: ids and a deep link only. The title is the
+ * notification title; the body is generic because the message text can carry
+ * names or amounts that must not show on a lock screen. The app refetches.
+ */
+const pushForNotification = (
+  userId: string,
+  type: string,
+  title: string,
+  data: NotificationData,
+) => {
+  if (PUSH_SKIPPED_TYPES.has(type)) return;
+  const bookingId = typeof data?.bookingId === 'string' ? data.bookingId : '';
+  const jobId = typeof data?.jobId === 'string' ? data.jobId : bookingId;
+  sendPushToUser(userId, {
+    channel: pushChannelOf(type),
+    type,
+    title,
+    body: 'Open Borla Borla to see the details.',
+    data: {
+      ...(bookingId ? { bookingId } : {}),
+      ...(jobId ? { jobId, deepLink: `borla://job/${jobId}` } : {}),
+    },
+  });
+};
+
 const createNotificationForUser = async (
   payload: ICreateNotificationPayload,
 ) => {
+  const data = await withBookingStatus(payload.data as NotificationData);
   const notification = await (prisma as any).notification.create({
     data: {
       userId: payload.userId,
       type: payload.type,
       title: payload.title,
       message: payload.message,
-      data: payload.data || null,
+      data: data || null,
     },
   });
 
@@ -29,6 +100,7 @@ const createNotificationForUser = async (
     createdAt: notification.createdAt,
     updatedAt: notification.updatedAt,
   });
+  pushForNotification(payload.userId, payload.type, payload.title, data);
 
   return notification;
 };
@@ -39,11 +111,14 @@ const createNotificationForUsers = async (
 ) => {
   if (!userIds.length) return [];
 
+  // One booking lookup for all recipients.
+  const data = await withBookingStatus(payload.data as NotificationData);
   const notifications = await Promise.all(
     userIds.map(userId =>
       createNotificationForUser({
         userId,
         ...payload,
+        data: data as ICreateNotificationPayload['data'],
       }),
     ),
   );
@@ -103,11 +178,17 @@ const markNotificationAsRead = async (
   userId: string,
   notificationId: string,
 ) => {
-  return (prisma as any).notification.update({
-    where: { id: notificationId },
-    data: {
-      isRead: true,
-    },
+  // MA-3s: only the owner may mark it read; not-found and not-yours give the
+  // same 404 so ids cannot be probed.
+  const res = await (prisma as any).notification.updateMany({
+    where: { id: notificationId, userId },
+    data: { isRead: true },
+  });
+  if (res.count === 0) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Notification not found');
+  }
+  return (prisma as any).notification.findFirst({
+    where: { id: notificationId, userId },
   });
 };
 

@@ -193,14 +193,69 @@ const getPerformance = async (
   };
 };
 
+type ReportAllocation = {
+  method: string;
+  grossPesewas: number;
+  taxPesewas: number;
+  commissionPesewas: number;
+  riderSharePesewas: number;
+  commissionOutstandingPesewas: number;
+  heldPesewas: number;
+};
+
+// MA-2w: rider money split from posted allocations (integer pesewas).
+// MoMo and receivable jobs credit the rider share to withdrawable earnings;
+// cash jobs are cash the rider kept (never earnings credited by Borla) and
+// create commission (plus tax, 0% today) owed to Borla.
+export const splitRiderMoney = (rows: ReportAllocation[]) => {
+  let riderPayablePesewas = 0;
+  let cashCollectedPesewas = 0;
+  let commissionOwedPesewas = 0;
+  let commissionOutstandingPesewas = 0;
+  let heldPesewas = 0;
+  let cashJobs = 0;
+  let momoJobs = 0;
+  let receivableJobs = 0;
+  for (const r of rows) {
+    if (r.method === 'cash') {
+      cashJobs += 1;
+      cashCollectedPesewas += r.grossPesewas;
+      commissionOwedPesewas += r.commissionPesewas + r.taxPesewas;
+      commissionOutstandingPesewas += r.commissionOutstandingPesewas;
+    } else {
+      if (r.method === 'receivable') receivableJobs += 1;
+      else momoJobs += 1;
+      riderPayablePesewas += r.riderSharePesewas;
+      // Part of the payable held on a disposal flag (CD-62).
+      heldPesewas += r.heldPesewas;
+    }
+  }
+  return {
+    currency: 'GHS',
+    riderPayablePesewas,
+    cashCollectedPesewas,
+    commissionOwedPesewas,
+    commissionOutstandingPesewas,
+    heldPesewas,
+    cashJobs,
+    momoJobs,
+    receivableJobs,
+  };
+};
+
 const getActivityReport = async (
   riderId: string,
   filter: TActivityReportFilter = 'today',
 ) => {
   const { startDate, endDate } = getReportDateRange(filter);
 
-  const [offerNotifications, acceptedBookings, completedCollections, earnings] =
-    await Promise.all([
+  const [
+    offerNotifications,
+    acceptedBookings,
+    completedCollections,
+    earnings,
+    allocations,
+  ] = await Promise.all([
       prisma.notification.findMany({
         where: {
           userId: riderId,
@@ -258,6 +313,24 @@ const getActivityReport = async (
         select: {
           amount: true,
           riderEarnings: true,
+        },
+      }),
+      // MA-2w: what was posted per job (integer pesewas), not recomputed.
+      prisma.paymentAllocation.findMany({
+        where: {
+          riderId,
+          status: 'allocated',
+          method: { in: ['momo', 'receivable', 'cash'] },
+          allocatedAt: { gte: startDate, lte: endDate },
+        },
+        select: {
+          method: true,
+          grossPesewas: true,
+          taxPesewas: true,
+          commissionPesewas: true,
+          riderSharePesewas: true,
+          commissionOutstandingPesewas: true,
+          heldPesewas: true,
         },
       }),
     ]);
@@ -321,7 +394,10 @@ const getActivityReport = async (
     }));
 
   return {
+    // Legacy GHS float: counts cash job prices the rider kept. Display only;
+    // use the pesewas split below.
     totalEarnings: Number(totalEarnings.toFixed(2)),
+    ...splitRiderMoney(allocations),
     acceptanceRate: toPercentage(acceptedCount, acceptanceBase),
     completionRate: toPercentage(completedCount, acceptedCount),
     cancellationRate: toPercentage(cancelledCount, acceptedCount),

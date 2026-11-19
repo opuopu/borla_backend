@@ -14,7 +14,10 @@ import {
   FINAL_BOOKING_STATUSES_FOR_CHAT,
 } from './message.constants';
 import { bookingMessageScope } from './message.scope';
-import { markFirstResponse } from '../supportCases/supportCase.response';
+import {
+  markFirstResponse,
+  notifyRequesterOfReply,
+} from '../supportCases/supportCase.response';
 
 const SUPPORT_ADMIN_ROLES = [
   'admin',
@@ -1114,8 +1117,13 @@ const replySupportMessageByAdmin = async (
     imagePaths: payload.imagePaths,
   });
 
-  // P2-SUP-2: the first staff message in the chat is the case's first response.
-  await markFirstResponse({ chatId: chat.id }, 'chat');
+  // P2-SUP-2: the first meaningful staff message in the chat is the case's first response (CD-78).
+  await markFirstResponse({ chatId: chat.id }, 'chat', new Date(), {
+    text: payload.text,
+    hasImages: !!payload.imagePaths?.length,
+  });
+  // MA-3u: tell the requester of the chat's open case (throttled, best effort).
+  await notifyRequesterOfReply(chat.id);
 
   return {
     chatId: chat.id,

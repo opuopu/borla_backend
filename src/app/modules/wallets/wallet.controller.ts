@@ -7,23 +7,30 @@ import { walletServices } from './wallet.service';
 import { paymentServices } from '../payments/payment.service';
 import { hubtelCallbackRefs } from '../payments/payment.callback';
 
-// 1. Initiate Top Up (Customer/Rider)
+// 1. Initiate Top Up (rider). Body validated on the route: `amountPesewas`.
+// Optional Idempotency-Key header: a repeat returns the first intent.
 const topUp = catchAsync(async (req: Request, res: Response) => {
-  const { amount } = req.body;
-  const userId = req.user.userId;
-  const checkoutUrl = await walletServices.initiateRiderTopUp(
-    userId,
-    amount,
-    // req.user.phoneNumber,
-    // phoneNumber,
-    // channel,
+  const { amountPesewas } = req.body as { amountPesewas: number };
+  const idempotencyKey = req.get('Idempotency-Key') || undefined;
+  const result = await walletServices.initiateRiderTopUp(
+    req.user.userId,
+    amountPesewas,
+    idempotencyKey,
   );
-  console.log('Top-up initiated, checkoutUrl:', checkoutUrl);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'Top-up initiated',
-    data: { checkoutUrl },
+    message: result.duplicate ? 'Top-up already initiated' : 'Top-up initiated',
+    data: result,
+  });
+});
+
+const getPayoutOptions = catchAsync(async (req: Request, res: Response) => {
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Payout options retrieved successfully',
+    data: await walletServices.getPayoutOptions(req.user.userId),
   });
 });
 
@@ -172,6 +179,7 @@ export const walletControllers = {
   topUp,
   withdraw,
   getWallet,
+  getPayoutOptions,
   assignBonusToRider,
   // handleReceiveCallback,
   handleTopUpCallback,

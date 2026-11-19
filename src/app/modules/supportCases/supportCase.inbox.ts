@@ -9,8 +9,10 @@ import { sendEmail } from '../../utils/mailSender';
 import { Access } from '../access/access.service';
 import { audit } from '../audit/audit.service';
 import { getSetting } from '../settings/settings.service';
+import { autoAssignSafe } from './supportCase.assign';
 import { CASE_EVENT } from './supportCase.constants';
-import { markFirstResponse } from './supportCase.response';
+import { acknowledgeOutOfHours, markFirstResponse } from './supportCase.response';
+import { maskedPhone } from '../person360/person360.masking';
 import {
   addEvent,
   initialDue,
@@ -164,6 +166,8 @@ const inboundEmail = async (input: {
   await addEvent(created.id, CASE_EVENT.created, null, undefined, { category: 'other', channel: 'email' });
   await addEvent(created.id, CASE_EVENT.emailIn, null, input.text, meta, input.messageId);
   await touch(created.id, input.text, true, now);
+  await acknowledgeOutOfHours({ id: created.id, caseNumber: created.caseNumber, requesterId: user?.id ?? null }, now);
+  await autoAssignSafe(created.id);
   return { duplicate: false, caseId: created.id, created: true };
 };
 
@@ -199,12 +203,14 @@ const logCall = async (
         requesterEmail: user?.email ?? null,
         zoneId: user?.zoneId ?? null,
         category: 'other',
-        subject: `${input.direction === 'in' ? 'Call from' : 'Call to'} ${input.phone}`,
+        // P2-SUP-8: the subject never carries the full number.
+        subject: `${input.direction === 'in' ? 'Call from' : 'Call to'} ${maskedPhone(input.phone)}`,
       },
     });
     caseId = c.id;
     created = true;
     await addEvent(c.id, CASE_EVENT.created, actor, undefined, { category: 'other', channel: 'phone' });
+    await autoAssignSafe(c.id);
   }
 
   const event = await addEvent(caseId, kind, actor, input.summary, data);

@@ -18,7 +18,7 @@ const createStation = catchAsync(async (req: Request, res: Response) => {
 
 const getAllStations = catchAsync(async (req: Request, res: Response) => {
   const query = pick(req.query, ['zoneId', 'searchTerm', 'page', 'limit']);
-  const result = await stationServices.getAllStations(query);
+  const result = await stationServices.getAllStations(query, req.user?.role);
 
   sendResponse(res, {
     statusCode: httpStatus.OK,

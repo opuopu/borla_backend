@@ -67,7 +67,7 @@ describe('sla state helpers', () => {
     expect(slaOf({ ...base, firstResponseBreachedAt: at('2026-11-14T10:01:00Z') }, at('2026-11-14T11:00:00Z')).state).toBe('breached');
   });
   it('is never due soon while paused', () => {
-    expect(slaOf({ ...base, status: 'awaiting', pausedAt: at('2026-11-14T09:00:00Z') }, at('2026-11-14T09:30:00Z')).state).toBe('ok');
+    expect(slaOf({ ...base, status: 'awaiting', firstResponseAt: at('2026-11-14T08:30:00Z'), resolutionDueAt: at('2026-11-14T10:00:00Z'), pausedAt: at('2026-11-14T09:00:00Z') }, at('2026-11-14T09:30:00Z')).state).toBe('ok');
   });
   it('raises priority one step, capped at urgent', () => {
     expect(raisePriority('normal')).toBe('high');
@@ -94,7 +94,7 @@ describe('breach sweep', () => {
     expect(await runSlaSweep(at('2026-11-14T10:00:00Z'))).toBe(1);
     const call = db.supportCase.updateMany.mock.calls[0][0];
     expect(call.where.firstResponseBreachedAt).toBeNull();
-    expect(call.where.pausedAt).toBeNull();
+    expect(call.where.pausedAt).toBeUndefined(); // first-reply clock never pauses (CD-82)
     expect(call.data.priority).toBe('high');
     expect(db.supportCaseEvent.create).toHaveBeenCalledTimes(1);
     expect(notificationService.createNotificationForUsers).toHaveBeenCalledWith(
@@ -114,7 +114,7 @@ describe('breach sweep', () => {
     db.supportCase.findMany.mockResolvedValue([]);
     await runSlaSweep(at('2026-11-14T10:00:00Z'));
     const where = db.supportCase.findMany.mock.calls[0][0].where;
-    expect(where.pausedAt).toBeNull();
+    expect(where.pausedAt).toBeUndefined();
     expect(where.firstResponseAt).toBeNull();
     expect(where.firstResponseDueAt).toEqual({ lte: at('2026-11-14T10:00:00Z') });
   });

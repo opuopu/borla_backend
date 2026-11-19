@@ -4,6 +4,7 @@ import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
 import { getSetting } from '../settings/settings.service';
 import { emitToUser } from '../../utils/socket';
+import { sendPushToUser } from '../../utils/push';
 import { notificationService } from '../notifications/notification.service';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import {
@@ -298,6 +299,18 @@ export const createOffersForJob = async (
       ...riderPayload,
       ...offerData,
       message: 'A new booking is offered to you.',
+    });
+    // P0-RT-5: high-priority push (always sent; the socket-ack check waits for R1).
+    sendPushToUser(offer.riderId, {
+      channel: 'offers',
+      type: 'offer.created',
+      title: 'New Booking Offer',
+      body: 'A booking is offered to you. Open the app to respond.',
+      data: {
+        offerId: offer.id,
+        jobId: job.id,
+        deepLink: `borla://job/${job.id}`,
+      },
     });
   }
   await notificationService

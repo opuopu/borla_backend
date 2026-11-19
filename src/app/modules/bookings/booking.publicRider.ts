@@ -109,3 +109,85 @@ export const myBookingsStatusWhere = (
     ? { status: { in: mapped } }
     : { status: mapped };
 };
+
+// MA-2w: `rider-bookings` status keys. `open` = every non-final status;
+// `scheduled` = a scheduled job not started yet whose time is still ahead.
+// Other keys map through STATUS_MAP as before.
+export const riderBookingsStatusWhere = (
+  status: string | undefined,
+  statusMap: Record<string, string | string[]>,
+  now: Date = new Date(),
+): Record<string, unknown> => {
+  if (status === 'scheduled')
+    return {
+      isScheduled: true,
+      status: { in: SCHEDULED_BOOKING_STATUSES },
+      scheduledFor: { gt: now },
+    };
+  return myBookingsStatusWhere(status, statusMap);
+};
+
+type AllocationRow = {
+  riderId?: string | null;
+  method: string;
+  status: string;
+  grossPesewas: number;
+  commissionPesewas: number;
+  riderSharePesewas: number;
+};
+
+// MA-2w: per-job money for the assigned rider, read from the posted
+// allocation (`payment_allocations`, id = booking id). Null until posted or
+// after a reversal. Cash: the rider kept the cash, nothing is credited to the
+// wallet (riderPayablePesewas 0) and the commission is owed to Borla.
+export const riderJobMoney = (
+  alloc: AllocationRow | null | undefined,
+  riderId: string,
+) => {
+  if (!alloc || alloc.status !== 'allocated' || alloc.riderId !== riderId) {
+    return {
+      commissionPesewas: null,
+      riderPayablePesewas: null,
+      cashCollectedPesewas: null,
+    };
+  }
+  const cash = alloc.method === 'cash';
+  return {
+    commissionPesewas: alloc.commissionPesewas,
+    riderPayablePesewas: cash ? 0 : alloc.riderSharePesewas,
+    cashCollectedPesewas: cash ? alloc.grossPesewas : 0,
+  };
+};
+
+// MA-2y: money and distance a rider sees on an offer or an open-job row.
+// `totalPesewas` is the stored integer (null for a legacy job that has none;
+// the Float `price` is never converted). `estimatedDistance` is kilometres.
+export const riderJobFigures = (b: {
+  pricePesewas?: number | null;
+  estimatedDistance?: number | null;
+}) => ({
+  totalPesewas: typeof b.pricePesewas === 'number' ? b.pricePesewas : null,
+  estimatedDistanceKm:
+    typeof b.estimatedDistance === 'number' ? b.estimatedDistance : null,
+});
+
+export type PaymentStatus =
+  | 'unpaid'
+  | 'cash_declared'
+  | 'momo_pending'
+  | 'momo_settled'
+  | 'receivable';
+
+// MA-2y: derived payment state for the assigned rider (read-only).
+export const derivePaymentStatus = (b: {
+  isPaid?: boolean | null;
+  isPaidByCustomer?: boolean | null;
+  paymentReceivable?: boolean | null;
+  paymentMethod?: string | null;
+}): PaymentStatus => {
+  if (b.paymentReceivable) return 'receivable';
+  if (b.isPaidByCustomer) return 'cash_declared';
+  if (b.isPaid) return 'momo_settled';
+  if (b.paymentMethod === 'hubtel') return 'momo_pending';
+  return 'unpaid';
+};

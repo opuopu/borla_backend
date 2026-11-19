@@ -21,6 +21,7 @@ import {
 } from '@app/modules/cron/riderSearchCron';
 import { startMoneyJobs, stopMoneyJobs } from '@app/modules/cron/moneyCron';
 import { warnIfDerivedKey } from '@app/modules/auth/twofactor.totp';
+import { initCrashReporting, reportFatal } from '@app/utils/crashReporting';
 
 // P0-RT-6: must stay below the pod's terminationGracePeriodSeconds (30 s).
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -123,6 +124,7 @@ async function shutdown(reason: string, exitCode: number) {
   process.exit(exitCode);
 }
 
+initCrashReporting(); // MA-4c: no-op without SENTRY_DSN
 warnIfDerivedKey();
 listen();
 
@@ -131,7 +133,7 @@ process.on('SIGINT', () => void shutdown('SIGINT', 0));
 
 process.on('unhandledRejection', err => {
   console.error('😈 Unhandled rejection, shutting down:', describeError(err));
-  void shutdown('unhandledRejection', 1);
+  void reportFatal(err).finally(() => shutdown('unhandledRejection', 1));
 });
 
 process.on('uncaughtException', err => {
@@ -141,5 +143,5 @@ process.on('uncaughtException', err => {
     ...describeError(err),
     stack,
   });
-  void shutdown('uncaughtException', 1);
+  void reportFatal(err).finally(() => shutdown('uncaughtException', 1));
 });

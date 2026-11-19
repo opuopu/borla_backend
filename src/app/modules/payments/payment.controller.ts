@@ -45,7 +45,7 @@ const initiatePayment = catchAsync(async (req: Request, res: Response) => {
     bookingId,
     req.user.userId,
   );
-  console.log('Payment initiation result:', result);
+  console.log('Payment initiated:', { bookingId: booking.id });
   if (booking.riderId) {
     console.log(`Emitting payment:initiated event to Rider ${booking.riderId}`);
     emitToUser(booking.riderId, 'payment:initiated', {

@@ -41,14 +41,14 @@ router.post(
 router.post(
   '/google',
   upload.none(),
-  validateRequest(authValidations.socialAuthZodSchema),
+  validateRequest(authValidations.googleAuthZodSchema),
   authControllers.registerWithGoogle,
 );
 
 router.post(
   '/apple',
   upload.none(),
-  validateRequest(authValidations.socialAuthZodSchema),
+  validateRequest(authValidations.appleAuthZodSchema),
   authControllers.registerWithApple,
 );
 
