@@ -156,20 +156,89 @@ describe('versioning', () => {
     expect(db.knowledgeArticleVersion.create.mock.calls[0][0].data).toMatchObject({ articleId: ART_ID, version: 1, title: 'Refund times' });
   });
 
-  it('editing a published article returns it to draft; republish makes version 2', async () => {
-    db.knowledgeArticle.findUnique.mockResolvedValueOnce(article({ status: 'published', version: 1 }));
-    db.knowledgeArticle.update.mockResolvedValue(article({ status: 'draft', version: 1, body: 'New text' }));
-    const edited = await kb.update(ART_ID, { body: 'New text' }, actor, accessOf('CXS') as never);
-    expect(db.knowledgeArticle.update.mock.calls[0][0].data.status).toBe('draft');
-    expect(edited.version).toBe(1);
+  it('a never-published draft is edited in place', async () => {
+    db.knowledgeArticle.findUnique.mockResolvedValue(article({ status: 'draft', version: 0 }));
+    db.knowledgeArticle.updateMany.mockResolvedValue({ count: 1 });
+    await kb.update(ART_ID, { body: 'New text' }, actor, accessOf('CXS') as never);
+    expect(db.knowledgeArticle.updateMany.mock.calls[0][0]).toEqual({
+      where: { id: ART_ID, status: 'draft', version: 0 },
+      data: { body: 'New text', updatedById: USER_ID },
+    });
+  });
 
+  // P2-SUP-12b: editing a published article keeps the live text.
+  it('editing a published article saves a separate draft; the live text and status stay', async () => {
+    const live = article({ status: 'published', version: 1 });
+    db.knowledgeArticle.findUnique.mockResolvedValue(live);
+    db.knowledgeArticle.updateMany.mockResolvedValue({ count: 1 });
+    await kb.update(ART_ID, { body: 'New text' }, actor, accessOf('CXS') as never);
+    const call = db.knowledgeArticle.updateMany.mock.calls[0][0];
+    expect(call.where).toEqual({ id: ART_ID, status: 'published', version: 1, updatedAt: live.updatedAt });
+    expect(Object.keys(call.data)).toEqual(['draft']);
+    expect(call.data.draft.set).toMatchObject({ title: 'Refund times', body: 'New text', audience: 'customer', updatedById: USER_ID });
+  });
+
+  it('a second edit merges over the earlier draft, not the live text', async () => {
+    db.knowledgeArticle.findUnique.mockResolvedValue(
+      article({ status: 'published', version: 1, draft: { ...article(), title: 'Draft title', body: 'Draft body' } }),
+    );
+    db.knowledgeArticle.updateMany.mockResolvedValue({ count: 1 });
+    await kb.update(ART_ID, { tags: ['momo'] }, actor, accessOf('CXS') as never);
+    expect(db.knowledgeArticle.updateMany.mock.calls[0][0].data.draft.set).toMatchObject({
+      title: 'Draft title',
+      body: 'Draft body',
+      tags: ['momo'],
+    });
+  });
+
+  it('customers keep seeing the published version while a draft is pending', async () => {
+    db.knowledgeArticle.findFirst.mockResolvedValue(
+      article({ status: 'published', version: 1, draft: { ...article(), body: 'Unreviewed text' } }),
+    );
+    const res = await request(app).get(`/api/v1/knowledge-base/help/${ART_ID}`).set('Authorization', userToken('user')).expect(200);
+    expect(res.body.data.body).toBe('Refunds reach MoMo within 3 days.');
+    expect(res.body.data).not.toHaveProperty('draft');
+  });
+
+  it('agent snippets use the published text, not the draft', async () => {
+    db.knowledgeArticle.findUnique.mockResolvedValue(
+      article({ status: 'published', version: 1, draft: { ...article(), body: 'Unreviewed text' } }),
+    );
+    const s = await kb.snippet(ART_ID, accessOf('CSA') as never);
+    expect(s.body).toBe('Refunds reach MoMo within 3 days.');
+  });
+
+  it('publishing a pending draft applies it, clears it and makes version 2', async () => {
+    const pending = article({ status: 'published', version: 1, draft: { ...article(), body: 'New text', updatedById: USER_ID } });
     db.knowledgeArticle.findUnique
-      .mockResolvedValueOnce(article({ status: 'draft', version: 1 }))
+      .mockResolvedValueOnce(pending)
       .mockResolvedValueOnce(article({ status: 'published', version: 2, body: 'New text' }));
     db.knowledgeArticle.updateMany.mockResolvedValue({ count: 1 });
     const again = await kb.publish(ART_ID, actor, accessOf('CXS') as never);
     expect(again.version).toBe(2);
+    const call = db.knowledgeArticle.updateMany.mock.calls[0][0];
+    expect(call.where).toEqual({ id: ART_ID, status: 'published', version: 1, updatedAt: pending.updatedAt });
+    expect(call.data).toMatchObject({ body: 'New text', draft: { set: null }, status: 'published', version: 2 });
     expect(db.knowledgeArticleVersion.create.mock.calls[0][0].data).toMatchObject({ version: 2, body: 'New text' });
+  });
+
+  it('a draft edited or published concurrently is a 409 and nothing is snapshotted', async () => {
+    db.knowledgeArticle.findUnique.mockResolvedValue(article({ status: 'published', version: 1, draft: { ...article() } }));
+    db.knowledgeArticle.updateMany.mockResolvedValue({ count: 0 });
+    await expect(kb.publish(ART_ID, actor, accessOf('CXS') as never)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(kb.update(ART_ID, { body: 'x' }, actor, accessOf('CXS') as never)).rejects.toMatchObject({ statusCode: 409 });
+    expect(db.knowledgeArticleVersion.create).not.toHaveBeenCalled();
+  });
+
+  it('a pending draft can be discarded (CXS only); with no draft it is 409', async () => {
+    db.knowledgeArticle.findUnique.mockResolvedValue(article({ status: 'published', version: 1, draft: { ...article() } }));
+    db.knowledgeArticle.updateMany.mockResolvedValue({ count: 1 });
+    await kb.discardDraft(ART_ID, actor, accessOf('CXS') as never);
+    expect(db.knowledgeArticle.updateMany.mock.calls[0][0].data).toEqual({ draft: { set: null }, updatedById: USER_ID });
+
+    db.knowledgeArticle.findUnique.mockResolvedValue(article({ status: 'published', version: 1, draft: null }));
+    await expect(kb.discardDraft(ART_ID, actor, accessOf('CXS') as never)).rejects.toMatchObject({ statusCode: 409 });
+    await request(app).delete(`/api/v1/knowledge-base/articles/${ART_ID}/draft`).set('Authorization', staffToken('CSA')).expect(403);
   });
 
   it('an already published article cannot be published again (409); a lost race is 409', async () => {

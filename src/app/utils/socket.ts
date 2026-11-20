@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import config from 'app/config';
 import prisma from 'app/shared/prisma';
 import { corsOrigin } from '../middleware/security';
+import { emitToTargets, installStaffMask } from './socket.staffMask';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { randomUUID } from 'node:crypto';
 import { getRedis, TRedis } from './redis';
@@ -207,10 +208,12 @@ export const markRiderOffline = async (userId: string) => {
       },
       select: { id: true },
     });
-    io?.to(REALTIME_MONITOR_ADMINS_ROOM).emit('realtime:rider:offline', {
-      id: userId,
-      timestamp: new Date().toISOString(),
-    });
+    if (io) {
+      emitToTargets(io, REALTIME_MONITOR_ADMINS_ROOM, 'realtime:rider:offline', {
+        id: userId,
+        timestamp: new Date().toISOString(),
+      });
+    }
   } catch (error) {
     console.error('Failed to mark rider offline:', (error as Error)?.name);
   }
@@ -334,7 +337,7 @@ const flushAdminMapBatch = () => {
   if (!io || adminMapBuffer.size === 0) return;
   const items = Array.from(adminMapBuffer.values());
   adminMapBuffer.clear();
-  io.to(REALTIME_MONITOR_ADMINS_ROOM).emit('rider.location.batch', { items });
+  emitToTargets(io, REALTIME_MONITOR_ADMINS_ROOM, 'rider.location.batch', { items });
 };
 
 const startAdminMapBatcher = () => {
@@ -491,6 +494,8 @@ export const initializeSocket = (
   io.on('connection', socket => {
     const userId = String(socket.user?._id || '');
     const socketRole = String(socket.user?.role || '');
+    // P2-CX-3: staff sockets get masked phones; must run before any join.
+    if (isAdminSocketRole(socketRole)) installStaffMask(socket);
 
     // Disconnect when the access token expires; the client refreshes and
     // reconnects with the new token (realtime-architecture section 4).
@@ -941,7 +946,7 @@ export const emitToUser = (
   const room = `user:${userId}`;
   // Sockets on this pod only (the emit itself reaches every pod via Redis).
   const connectedSocketCount = io.sockets.adapter.rooms.get(room)?.size || 0;
-  io.to(room).emit(event, payload);
+  emitToTargets(io, room, event, payload);
   return connectedSocketCount;
 };
 
@@ -1003,7 +1008,7 @@ export const emitToRooms = (
 ) => {
   const targets = Array.from(new Set(rooms.filter(Boolean)));
   if (!io || !targets.length) return;
-  io.to(targets).emit(event, payload);
+  emitToTargets(io, targets, event, payload);
 };
 
 export const emitToChat = (
@@ -1012,5 +1017,5 @@ export const emitToChat = (
   payload: Record<string, unknown>,
 ) => {
   if (!io || !chatId) return;
-  io.to(`chat:${chatId}`).emit(event, payload);
+  emitToTargets(io, `chat:${chatId}`, event, payload);
 };

@@ -99,6 +99,15 @@ router.post(
   }),
 );
 
+router.delete(
+  '/articles/:id/draft',
+  manage,
+  validateRequest(v.idZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    ok(res, 'Draft discarded', await svc.discardDraft(idOf(req), actorOf(req), getAccess(res)));
+  }),
+);
+
 router.post(
   '/articles/:id/archive',
   manage,

@@ -36,6 +36,16 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => {
   return proto === Object.prototype || proto === null;
 };
 
+/** True when `value` holds a phone-named string field at any depth. */
+export const hasPhoneField = (value: unknown, depth = 0): boolean => {
+  if (depth > 20) return false;
+  if (Array.isArray(value)) return value.some((v) => hasPhoneField(v, depth + 1));
+  if (!isPlainObject(value)) return false;
+  return Object.entries(value).some(
+    ([key, v]) => (typeof v === 'string' && PHONE_KEY.test(key)) || hasPhoneField(v, depth + 1),
+  );
+};
+
 /** A copy of `value` with every phone-named string field masked. */
 export const maskPhonesDeep = (value: unknown, depth = 0): unknown => {
   if (depth > 20) return value;

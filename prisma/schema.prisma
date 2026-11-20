@@ -1221,12 +1221,26 @@ model KnowledgeArticle {
   publishedById String?   @db.ObjectId
   publishedAt   DateTime?
   archivedAt    DateTime?
+  // P2-SUP-12b: pending edits of a published (or archived) article. The live
+  // fields above stay what customers see until the draft is published.
+  draft         KnowledgeArticleDraft?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
   @@index([status, audience, category])
   @@index([status, language])
   @@map("knowledge_articles")
+}
+
+type KnowledgeArticleDraft {
+  title       String
+  body        String
+  category    String
+  tags        String[]
+  audience    String
+  language    String
+  updatedById String   @db.ObjectId
+  updatedAt   DateTime
 }
 
 model KnowledgeArticleVersion {

@@ -1,6 +1,9 @@
 // P2-SUP-12 (CD-90): basic knowledge base (support-and-risk.md, Section 7).
 // The article row is the live copy. Each publish bumps `version` and writes an
 // immutable KnowledgeArticleVersion snapshot; snapshots are never edited.
+// P2-SUP-12b (owner decision 2026-11-19): editing a published or archived
+// article writes a separate `draft`; the live fields (what customers, riders and
+// agent snippets use) stay unchanged until the draft is published.
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -43,6 +46,7 @@ type Row = {
   version: number;
   updatedAt: Date;
   status?: string;
+  draft?: unknown;
 };
 
 const rec = (actor: Actor, access: Access, action: string, id: string, after: unknown) =>
@@ -101,7 +105,7 @@ const summary = (a: Row, withStatus: boolean) => ({
   language: a.language,
   version: a.version,
   updatedAt: a.updatedAt,
-  ...(withStatus ? { status: a.status } : {}),
+  ...(withStatus ? { status: a.status, hasDraft: a.draft != null } : {}),
 });
 
 const isManager = (access: Access) => access.permissions.has(KB_PERMISSION.manage);
@@ -134,8 +138,11 @@ const staffGet = async (id: string, access: Access) => {
   if (a.status === 'archived' && !isManager(access)) {
     throw new AppError(httpStatus.NOT_FOUND, 'Article not found');
   }
-  return a;
+  return { ...a, hasDraft: a.draft != null };
 };
+
+const changed = () =>
+  new AppError(httpStatus.CONFLICT, 'Article changed, reload and retry', '', 'ARTICLE_CHANGED');
 
 const create = async (input: Fields, actor: Actor, access: Access) => {
   const a = await prisma.knowledgeArticle.create({
@@ -146,34 +153,79 @@ const create = async (input: Fields, actor: Actor, access: Access) => {
 };
 
 /**
- * Edits the live copy. A published article that is edited goes back to draft
- * (the customer app must never show unreviewed text); publish it again to
- * release a new version. Archived articles stay archived.
+ * A never-published draft is edited in place. A published or archived article
+ * keeps its live text: the edit goes into `draft` (merged over any earlier
+ * draft), and customers keep seeing the published version until it is published.
  */
 const update = async (id: string, input: Partial<Fields>, actor: Actor, access: Access) => {
   const found = await loadArticle(id);
-  const a = await prisma.knowledgeArticle.update({
-    where: { id },
-    data: {
-      ...input,
-      updatedById: actor.userId,
-      ...(found.status === 'published' ? { status: 'draft' } : {}),
-    },
+  if (found.status === 'draft') {
+    const moved = await prisma.knowledgeArticle.updateMany({
+      where: { id, status: 'draft', version: found.version },
+      data: { ...input, updatedById: actor.userId },
+    });
+    if (moved.count !== 1) throw changed();
+    await rec(actor, access, 'support.kb_updated', id, { fields: Object.keys(input), status: 'draft' });
+    return staffGet(id, access);
+  }
+  const base = found.draft ?? found;
+  const draft = {
+    title: input.title ?? base.title,
+    body: input.body ?? base.body,
+    category: input.category ?? base.category,
+    tags: input.tags ?? base.tags,
+    audience: input.audience ?? base.audience,
+    language: input.language ?? base.language,
+    updatedById: actor.userId,
+    updatedAt: new Date(),
+  };
+  // Guarded on status, version and updatedAt so an edit cannot land on a draft a
+  // concurrent publish or discard just cleared.
+  const moved = await prisma.knowledgeArticle.updateMany({
+    where: { id, status: found.status, version: found.version, updatedAt: found.updatedAt },
+    data: { draft: { set: draft } },
   });
-  await rec(actor, access, 'support.kb_updated', id, { fields: Object.keys(input), status: a.status });
-  return a;
+  if (moved.count !== 1) throw changed();
+  await rec(actor, access, 'support.kb_draft_saved', id, { fields: Object.keys(input), status: found.status });
+  return staffGet(id, access);
 };
 
-/** Draft or archived -> published; the version number goes up by one and a snapshot is stored. */
+/** Throws away the pending draft of a published or archived article. */
+const discardDraft = async (id: string, actor: Actor, access: Access) => {
+  const found = await loadArticle(id);
+  if (found.draft == null) {
+    throw new AppError(httpStatus.CONFLICT, 'Article has no pending draft', '', 'NO_DRAFT');
+  }
+  const moved = await prisma.knowledgeArticle.updateMany({
+    where: { id, version: found.version, updatedAt: found.updatedAt },
+    data: { draft: { set: null }, updatedById: actor.userId },
+  });
+  if (moved.count !== 1) throw changed();
+  await rec(actor, access, 'support.kb_draft_discarded', id, { version: found.version });
+  return staffGet(id, access);
+};
+
+/**
+ * Draft or archived -> published, or a published article with a pending draft:
+ * the draft (if any) becomes the live text, the version goes up by one and a
+ * snapshot is stored.
+ */
 const publish = async (id: string, actor: Actor, access: Access) => {
   const found = await loadArticle(id);
-  if (found.status === 'published') {
+  const d = found.draft;
+  if (found.status === 'published' && d == null) {
     throw new AppError(httpStatus.CONFLICT, 'Article is already published', '', 'ALREADY_PUBLISHED');
   }
-  // Conditional update: two concurrent publishes cannot both take the same version.
+  const live = d
+    ? { title: d.title, body: d.body, category: d.category, tags: d.tags, audience: d.audience, language: d.language }
+    : {};
+  // Conditional update: two concurrent publishes cannot both take the same
+  // version, and a draft edited after it was read is not published unseen.
   const moved = await prisma.knowledgeArticle.updateMany({
-    where: { id, status: found.status, version: found.version },
+    where: { id, status: found.status, version: found.version, ...(d ? { updatedAt: found.updatedAt } : {}) },
     data: {
+      ...live,
+      ...(d ? { draft: { set: null } } : {}),
       status: 'published',
       version: found.version + 1,
       publishedById: actor.userId,
@@ -182,9 +234,7 @@ const publish = async (id: string, actor: Actor, access: Access) => {
       archivedAt: null,
     },
   });
-  if (moved.count !== 1) {
-    throw new AppError(httpStatus.CONFLICT, 'Article changed, reload and retry', '', 'ARTICLE_CHANGED');
-  }
+  if (moved.count !== 1) throw changed();
   const a = await loadArticle(id);
   await prisma.knowledgeArticleVersion.create({
     data: {
@@ -199,7 +249,7 @@ const publish = async (id: string, actor: Actor, access: Access) => {
       publishedById: actor.userId,
     },
   });
-  await rec(actor, access, 'support.kb_published', id, { version: a.version });
+  await rec(actor, access, 'support.kb_published', id, { version: a.version, fromDraft: d != null });
   return a;
 };
 
@@ -315,6 +365,7 @@ export const knowledgeBaseServices = {
   staffGet,
   create,
   update,
+  discardDraft,
   publish,
   archive,
   versions,
