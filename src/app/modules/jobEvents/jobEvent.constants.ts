@@ -7,6 +7,8 @@ export const JOB_EVENT = {
   searchExpired: 'job.search_expired',
   searchRestarted: 'job.search_restarted',
   searchStopped: 'job.search_stopped',
+  // MA-5e2: a scheduled job's rider search starts before its slot.
+  scheduledDispatchStarted: 'job.scheduled_dispatch_started',
   offerDeclined: 'job.offer_declined',
   // P1-DSP-2 sequential offers and re-matching (same Job ID).
   offerCreated: 'job.offer_created',

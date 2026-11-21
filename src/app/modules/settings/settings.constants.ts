@@ -132,12 +132,63 @@ export const SETTINGS = {
     source: 'CD-13',
   },
   'dispatch.matchingValidityMinutes': {
-    description: 'Maximum matching time from job creation, then EXPIRED_UNASSIGNED',
+    description:
+      'Maximum matching time from dispatch start (creation, or for a scheduled job its dispatch start), then EXPIRED_UNASSIGNED',
     unit: 'minutes',
     zoneOverridable: false,
     schema: z.number().int().min(15).max(1440),
     default: 120,
     source: 'CD-12',
+  },
+  // MA-5e2: scheduled pickup windows (provisional, not client-confirmed).
+  // Times are Ghana time (Africa/Accra = UTC all year, no DST).
+  'booking.schedule.minLeadMinutes': {
+    description: 'Earliest scheduled pickup: at least this many minutes from now',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(1440),
+    default: 60,
+    source: 'MA-5e2 (provisional)',
+  },
+  'booking.schedule.maxDaysAhead': {
+    description: 'Latest scheduled pickup: this many calendar days after today (Ghana time)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(60),
+    default: 7,
+    source: 'MA-5e2 (provisional)',
+  },
+  'booking.schedule.slotMinutes': {
+    description: 'Length of one scheduled pickup slot; slots start at the window start',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(15).max(240),
+    default: 60,
+    source: 'MA-5e2 (provisional)',
+  },
+  'booking.schedule.windowStart': {
+    description: 'First scheduled pickup slot of the day, Ghana time, HH:mm',
+    unit: 'time_of_day',
+    zoneOverridable: false,
+    schema: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm (24 h)'),
+    default: '06:00',
+    source: 'MA-5e2 (provisional)',
+  },
+  'booking.schedule.windowEnd': {
+    description: 'End of the scheduled pickup day, Ghana time, HH:mm (the last slot ends here)',
+    unit: 'time_of_day',
+    zoneOverridable: false,
+    schema: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm (24 h)'),
+    default: '18:00',
+    source: 'MA-5e2 (provisional)',
+  },
+  'booking.schedule.dispatchLeadMinutes': {
+    description: 'A scheduled job starts its rider search this many minutes before the slot',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(720),
+    default: 30,
+    source: 'MA-5e2 (provisional)',
   },
   'dispatch.offersPerWave': {
     description: 'Riders offered the job at the same time (1 = sequential)',
@@ -1107,6 +1158,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   }
   if (
     key.startsWith('dispatch.') ||
+    // MA-5e2: scheduled pickup windows (no money effect).
+    key.startsWith('booking.schedule.') ||
     key.startsWith('cancellation.') ||
     key.startsWith('disposal.') ||
     // P2-RSK-1: risk weights and thresholds tune alerts only, no money effect.

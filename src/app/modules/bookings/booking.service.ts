@@ -75,10 +75,19 @@ import {
   onRiderAccepted,
   processLateRider,
   releaseReRequestClaim,
+  retryUnfinishedExpiries,
+  cancelHeldScheduledJob,
 } from '../dispatch/dispatch.late.service';
 import { getSetting } from '../settings/settings.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { confirmJobPayment } from './booking.payment';
+import {
+  getScheduleRules,
+  planScheduling,
+  runIsolatedSteps,
+  SEARCH_SCHEDULED,
+  startDueScheduledSearches,
+} from './booking.schedule';
 import { cancellationServices } from '../cancellation/cancellation.service';
 
 // P1-FND-2: actor type of a signed-in caller for job_event rows.
@@ -328,25 +337,66 @@ registerLateRiderHandler(async (_kind, bookingId, etaAtIso) =>
 
 const processDueRiderSearches = async () => {
   const now = new Date();
-  // Safety sweep for offers whose timer was lost (pod restart).
-  for (const bookingId of await expireOverdueOffers(now)) {
-    try {
-      await processRiderSearch(bookingId);
-    } catch (error) {
-      console.error(
-        `Dispatch after offer expiry failed for ${bookingId}:`,
-        describeError(error),
-      );
-    }
-  }
-  // Safety sweep for late-rider timers that were lost (pod restart).
-  for (const lateId of await dueLateRiderBookingIds(now)) {
-    try {
-      await runLateRider(lateId);
-    } catch (error) {
-      console.error(`Late-rider check failed for ${lateId}:`, describeError(error));
-    }
-  }
+  // MA-5e3: every step is isolated; a failure in one never skips the others.
+  await runIsolatedSteps([
+    {
+      // MA-5e2: held scheduled jobs whose dispatch time has come start now (once).
+      name: 'scheduled-dispatch',
+      run: async () => {
+        for (const scheduledId of await startDueScheduledSearches(
+          now,
+          await matchingValidityMs(),
+        )) {
+          try {
+            await processRiderSearch(scheduledId);
+          } catch (error) {
+            console.error(
+              `Scheduled dispatch failed for ${scheduledId}:`,
+              describeError(error),
+            );
+          }
+        }
+      },
+    },
+    {
+      // Safety sweep for offers whose timer was lost (pod restart).
+      name: 'offer-expiry',
+      run: async () => {
+        for (const bookingId of await expireOverdueOffers(now)) {
+          try {
+            await processRiderSearch(bookingId);
+          } catch (error) {
+            console.error(
+              `Dispatch after offer expiry failed for ${bookingId}:`,
+              describeError(error),
+            );
+          }
+        }
+      },
+    },
+    {
+      // Safety sweep for late-rider timers that were lost (pod restart).
+      name: 'late-rider',
+      run: async () => {
+        for (const lateId of await dueLateRiderBookingIds(now)) {
+          try {
+            await runLateRider(lateId);
+          } catch (error) {
+            console.error(`Late-rider check failed for ${lateId}:`, describeError(error));
+          }
+        }
+      },
+    },
+    { name: 'active-search', run: () => processActiveSearches(now) },
+    {
+      // MA-5e3: an expiry whose follow-up (marker + refund hook) never ran.
+      name: 'expiry-retry',
+      run: () => retryUnfinishedExpiries(),
+    },
+  ]);
+};
+
+const processActiveSearches = async (now: Date) => {
   const bookings = await prisma.booking.findMany({
     where: {
       status: 'pending',
@@ -432,19 +482,15 @@ const createBooking = async (
     };
   }
 
-  // Handle scheduling
-  let scheduledFor: Date | undefined = undefined;
-  if (payload.isScheduled && payload.scheduledFor) {
-    scheduledFor = new Date(payload.scheduledFor);
-
-    // Validate that scheduled date is in the future
-    if (scheduledFor <= new Date()) {
-      throw new AppError(
-        httpStatus.BAD_REQUEST,
-        'Scheduled time must be in the future',
-      );
-    }
-  }
+  // MA-5e2: scheduled pickups must be a bookable slot; a scheduled job is
+  // held (no rider search) until its dispatch start (booking.schedule.ts).
+  const schedule = planScheduling(
+    payload,
+    new Date(),
+    await getScheduleRules(),
+    validityMs,
+    { rerequest: !!previous },
+  );
 
   // P1-PRC-1: price = standard bags x bag price (no distance, no weight
   // formula). Legacy app: each binQuantity unit is one standard bag; a
@@ -493,14 +539,11 @@ const createBooking = async (
       neighbours: payload.neighbours || [],
       status: 'pending',
       // Scheduling fields
-      isScheduled: payload.isScheduled || false,
-      scheduledFor: scheduledFor,
+      isScheduled: schedule.isScheduled,
+      scheduledFor: schedule.scheduledFor,
       scheduledDate: payload.scheduledDate,
-      riderSearchStatus: 'active',
       riderSearchCycle: 1,
-      riderSearchStartedAt: new Date(),
-      riderSearchExpiresAt: new Date(Date.now() + validityMs),
-      nextRiderSearchAt: new Date(),
+      ...schedule.searchFields,
     },
     include: {
       user: {
@@ -532,7 +575,13 @@ const createBooking = async (
      actor: { type: customerActorType(user.role), id: userId },
      data: {
        paymentMethod: payload.paymentMethod,
-       isScheduled: payload.isScheduled || false,
+       isScheduled: schedule.isScheduled,
+       ...(schedule.scheduledFor
+         ? {
+             scheduledFor: schedule.scheduledFor.toISOString(),
+             dispatchStartsAt: schedule.searchFields.nextRiderSearchAt.toISOString(),
+           }
+         : {}),
        quoteId: initialQuote.id,
        bagCount: quote.bagCount,
        totalPesewas: quote.totalPesewas,
@@ -545,7 +594,7 @@ const createBooking = async (
    return created;
   });
 
-  await processRiderSearch(booking.id);
+  if (schedule.dispatchNow) await processRiderSearch(booking.id);
 
   return prisma.booking.findUnique({
     where: { id: booking.id },
@@ -1783,6 +1832,7 @@ const declineBooking = async (
       riderAcceptLocation: true,
       riderFirstMovedAt: true,
       riderMovedDistanceM: true,
+      riderSearchStatus: true,
     },
   });
 
@@ -1827,6 +1877,27 @@ const declineBooking = async (
   // Customer path. A booking that is not theirs looks like a missing one.
   if (!booking || booking.userId !== callerId) {
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  // MA-5e3: a paid job still held for its scheduled time has no rider and no
+  // offers. Cancelling it follows the unassigned-cancel path: the automatic
+  // (idempotent) refund hook runs, no cancellation fee.
+  if (
+    (booking.isPaid || booking.isPaidByCustomer) &&
+    booking.status === 'pending' &&
+    !booking.riderId &&
+    booking.riderSearchStatus === SEARCH_SCHEDULED
+  ) {
+    await cancelHeldScheduledJob(
+      bookingId,
+      callerId,
+      reason?.trim().slice(0, 500) || 'Cancelled by the customer before dispatch',
+    );
+    return {
+      message: 'Booking cancelled. Your payment will be refunded automatically.',
+      stage: null,
+      warning: null,
+      cancellationFeePesewas: 0,
+    };
   }
   if (booking.isPaid || booking.isPaidByCustomer) {
     throw new AppError(

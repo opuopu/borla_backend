@@ -241,7 +241,9 @@ model EmergencySupport {
   contactName        String
   contactPhoneNumber String
   contactEmail       String?
-  description        String
+  description        String // MA-5d2: optional on submit (provisional), stored as "" when absent
+  category           String? // MA-5d2: accident | harassment | unsafe_driving | other
+  bookingId          String?                @db.ObjectId // MA-5d2: linked job (reporter is its customer or assigned rider)
   status             EmergencySupportStatus @default(pending)
   resolvedAt         DateTime?
   resolvedById       String?                @db.ObjectId

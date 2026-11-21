@@ -43,6 +43,13 @@ router.post(
   bookingControllers.getEstimatedBookingPrice,
 );
 
+// MA-5e2: scheduled pickup rules and bookable slots (read-only, provisional).
+router.get(
+  '/schedule-options',
+  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  bookingControllers.getScheduleOptions,
+);
+
 // Get terminal booking history for the authenticated customer or rider.
 router.get(
   '/history',

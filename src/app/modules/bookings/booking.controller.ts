@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { getScheduleOptions as getScheduleOptionsData } from './booking.schedule';
 import catchAsync from '../../utils/catchAsync';
 import { Request, Response } from 'express';
 import {
@@ -95,8 +96,21 @@ const createBooking = catchAsync(async (req: Request, res: Response) => {
   sendResponse(res, {
     statusCode: httpStatus.CREATED,
     success: true,
-    message: 'Booking created successfully. Finding you a nearby rider...',
+    message:
+      result?.riderSearchStatus === 'scheduled'
+        ? 'Booking scheduled. We will start finding a rider shortly before your pickup time.'
+        : 'Booking created successfully. Finding you a nearby rider...',
     data: result,
+  });
+});
+
+// MA-5e2: scheduling rules and bookable slots for the app.
+const getScheduleOptions = catchAsync(async (_req: Request, res: Response) => {
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Schedule options retrieved',
+    data: await getScheduleOptionsData(),
   });
 });
 
@@ -478,6 +492,7 @@ const collectGarbage = catchAsync(async (req: Request, res: Response) => {
 });
 
 export const bookingControllers = {
+  getScheduleOptions,
   giveGarbage,
   collectGarbage,
   getRiderAcceptedBookingDetails,

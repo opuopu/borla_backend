@@ -206,7 +206,7 @@ export const alertRespondersSafe = async (c: Parameters<typeof alertResponders>[
  * both ways. The report keeps its own data; the case holds only the link.
  */
 export const openFromEmergency = async (
-  report: { id: string; userId: string },
+  report: { id: string; userId: string; bookingId?: string | null },
   requester: { role: string; zoneId?: string | null },
 ) => {
   const existing = await prisma.supportCase.findFirst({ where: { emergencyId: report.id } });
@@ -227,6 +227,7 @@ export const openFromEmergency = async (
           priority: 'urgent',
           serious: true,
           emergencyId: report.id,
+          ...(report.bookingId ? { bookingId: report.bookingId } : {}),
           subject: 'Emergency report',
         },
       });

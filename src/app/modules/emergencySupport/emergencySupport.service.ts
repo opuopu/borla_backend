@@ -38,10 +38,27 @@ const createEmergencySupport = async (
     );
   }
 
+  // MA-5d2: a linked job must be the reporter's own (customer or assigned rider).
+  if (incident.bookingId) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: incident.bookingId },
+      select: { userId: true, riderId: true },
+    });
+    if (!booking || (booking.userId !== userId && booking.riderId !== userId)) {
+      throw new AppError(
+        httpStatus.FORBIDDEN,
+        'You can only link an emergency to your own pickup',
+        '',
+        'EMERGENCY_BOOKING_NOT_OWNED',
+      );
+    }
+  }
+
   const report = await prisma.emergencySupport.create({
     data: {
       userId,
       ...incident,
+      description: incident.description ?? '',
       location: payload.location as unknown as Prisma.InputJsonValue,
       contactName: user.name,
       contactPhoneNumber,
@@ -58,7 +75,7 @@ const createEmergencySupport = async (
   // responders at once. A failure here never loses the report itself.
   try {
     const supportCase = await openFromEmergency(
-      { id: report.id, userId },
+      { id: report.id, userId, bookingId: report.bookingId },
       { role: user.role, zoneId: user.zoneId },
     );
     return { ...report, caseId: supportCase.id };

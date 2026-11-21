@@ -13,6 +13,7 @@ import { ADMIN_ROLES } from '../users/user.constants';
 import type { Role } from '../../../generated/prisma';
 import { onJobExpiredUnassigned, runHook } from './dispatch.hooks';
 import { scheduleLateRiderTimer } from './lateRiderTimers';
+import { SEARCH_SCHEDULED } from '../bookings/booking.schedule';
 
 // P1-DSP-3: late rider (CD-38), EXPIRED_UNASSIGNED (CD-12) and the pause
 // after repeated drops (CD-57). See jobs-and-dispatch.md "Round 2 rules".
@@ -588,7 +589,8 @@ export const afterJobExpiredUnassigned = async (bookingId: string) => {
         id: bookingId,
         status: 'pending',
         riderSearchStatus: 'expired',
-        expiredUnassignedAt: null,
+        // MongoDB: an unset field is not `null` for Prisma, match both.
+        OR: [{ expiredUnassignedAt: null }, { expiredUnassignedAt: { isSet: false } }],
       },
       data: { expiredUnassignedAt: now },
     });
@@ -618,6 +620,34 @@ export const afterJobExpiredUnassigned = async (bookingId: string) => {
     onJobExpiredUnassigned(bookingId, 'expired'),
   );
   return true;
+};
+
+/**
+ * MA-5e3 cron retry: a job whose search was marked 'expired' but whose
+ * follow-up never ran (crash or error between the two writes) gets it now,
+ * through the same idempotent path, so a paid job is still refunded.
+ * Bounded batch; one failing job never stops the others.
+ */
+export const retryUnfinishedExpiries = async (limit = 50) => {
+  const stuck = await prisma.booking.findMany({
+    where: {
+      status: 'pending',
+      riderSearchStatus: 'expired',
+      OR: [{ expiredUnassignedAt: null }, { expiredUnassignedAt: { isSet: false } }],
+    },
+    select: { id: true },
+    orderBy: { updatedAt: 'asc' },
+    take: limit,
+  });
+  const finished: string[] = [];
+  for (const { id } of stuck) {
+    try {
+      if (await afterJobExpiredUnassigned(id)) finished.push(id);
+    } catch (error) {
+      console.error(`Expiry retry failed for ${id}:`, (error as Error)?.name);
+    }
+  }
+  return finished;
 };
 
 // ---- re-request creates a new job -------------------------------------------
@@ -870,26 +900,38 @@ export const resumeReassignment = async (
   return { bookingId };
 };
 
-/** Staff cancel a paused job that has no rider. */
-export const cancelPausedJob = async (
+/**
+ * Cancel a job that has no rider and no live search (paused for review, or
+ * MA-5e3: still held for its scheduled time), then run the idempotent
+ * refund hook. The conditional update makes the cancel happen once.
+ */
+const cancelUnassignedJob = async (
   bookingId: string,
-  staffId: string,
+  actor: { type: 'staff' | 'customer'; id: string },
   reason: string,
+  searchStatuses: string[],
 ) => {
   const now = new Date();
   const cancelled = await transactionWithRetry(async tx => {
     const current = await tx.booking.findFirst({
-      where: { id: bookingId, status: 'pending', riderId: null, riderSearchStatus: SEARCH_PAUSED },
-      select: { pauseHistory: true },
+      where: {
+        id: bookingId,
+        status: 'pending',
+        riderId: null,
+        riderSearchStatus: { in: searchStatuses },
+        ...(actor.type === 'customer' ? { userId: actor.id } : {}),
+      },
+      select: { pauseHistory: true, riderSearchStatus: true },
     });
     if (!current) return false;
-    const history = [...(current.pauseHistory as Record<string, unknown>[])];
+    const wasPaused = current.riderSearchStatus === SEARCH_PAUSED;
+    const history = [...((current.pauseHistory ?? []) as Record<string, unknown>[])];
     const last = history.length - 1;
-    if (last >= 0 && !history[last].resumedAt && !history[last].cancelledAt) {
+    if (wasPaused && last >= 0 && !history[last].resumedAt && !history[last].cancelledAt) {
       history[last] = {
         ...history[last],
         cancelledAt: now.toISOString(),
-        cancelledById: staffId,
+        cancelledById: actor.id,
         note: reason,
       };
     }
@@ -898,7 +940,7 @@ export const cancelPausedJob = async (
         id: bookingId,
         status: 'pending',
         riderId: null,
-        riderSearchStatus: SEARCH_PAUSED,
+        riderSearchStatus: current.riderSearchStatus,
       },
       data: {
         status: 'cancelled',
@@ -906,7 +948,8 @@ export const cancelPausedJob = async (
         cancellationReason: reason,
         riderSearchStatus: 'cancelled',
         nextRiderSearchAt: null,
-        pauseHistory: { set: history as never },
+        riderSearchLockUntil: null,
+        ...(wasPaused ? { pauseHistory: { set: history as never } } : {}),
       },
     });
     if (count !== 1) return false;
@@ -915,29 +958,72 @@ export const cancelPausedJob = async (
       type: JOB_EVENT.cancelled,
       fromStatus: 'pending',
       toStatus: 'cancelled',
-      actor: { type: 'staff', id: staffId },
+      actor,
       reason,
-      data: { unassigned: true },
+      data: { unassigned: true, searchStatus: current.riderSearchStatus },
     });
     return true;
   });
-  if (!cancelled) {
-    throw new AppError(httpStatus.CONFLICT, 'This job is not waiting for review');
-  }
+  if (!cancelled) return false;
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
     select: { userId: true, jobNumber: true },
   });
   if (booking) {
     const message =
-      'We could not arrange a rider for this pickup and it was cancelled. Any payment will be refunded.';
+      actor.type === 'customer'
+        ? 'Your booking was cancelled. Any payment will be refunded automatically.'
+        : 'We could not arrange a rider for this pickup and it was cancelled. Any payment will be refunded.';
     emitToUser(booking.userId, 'booking:cancelled', { bookingId, message });
     await notifyUser(booking.userId, 'booking_cancelled', 'Booking Cancelled', message, {
       bookingId,
     });
   }
   await runHook('onJobExpiredUnassigned', () =>
-    onJobExpiredUnassigned(bookingId, 'staff_cancelled_unassigned'),
+    onJobExpiredUnassigned(
+      bookingId,
+      actor.type === 'customer' ? 'customer_cancelled_unassigned' : 'staff_cancelled_unassigned',
+    ),
   );
+  return true;
+};
+
+/** Staff cancel a job with no rider: paused for review or held (scheduled). */
+export const cancelPausedJob = async (
+  bookingId: string,
+  staffId: string,
+  reason: string,
+) => {
+  const done = await cancelUnassignedJob(bookingId, { type: 'staff', id: staffId }, reason, [
+    SEARCH_PAUSED,
+    SEARCH_SCHEDULED,
+  ]);
+  if (!done) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This job is not waiting for review or held for its scheduled time',
+    );
+  }
+  return { bookingId };
+};
+
+/** MA-5e3: the customer cancels their own job still held for its scheduled time. */
+export const cancelHeldScheduledJob = async (
+  bookingId: string,
+  customerId: string,
+  reason: string,
+) => {
+  const done = await cancelUnassignedJob(
+    bookingId,
+    { type: 'customer', id: customerId },
+    reason,
+    [SEARCH_SCHEDULED],
+  );
+  if (!done) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The booking changed while cancelling; please refresh and try again',
+    );
+  }
   return { bookingId };
 };
