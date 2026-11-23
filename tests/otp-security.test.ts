@@ -24,7 +24,7 @@ const reserve = prisma.verification.updateMany as unknown as jest.Mock;
 const otpToken = () =>
   jwt.sign({ userId: USER_ID, email: 'a@b.c' }, secret(), { expiresIn: '3m' });
 
-function pendingOtp(otp = 1234) {
+function pendingOtp(otp = 123456) {
   findUnique.mockResolvedValue({
     id: USER_ID,
     verification: {
@@ -59,7 +59,7 @@ describe('POST /otp/verify-otp attempt limit', () => {
   it('refuses with 429 once the attempts are used up, without checking the code', async () => {
     pendingOtp();
     reserve.mockResolvedValue({ count: 0 });
-    const res = await verify('1234');
+    const res = await verify('123456');
     expect(res.status).toBe(429);
     expect(userUpdate).not.toHaveBeenCalled();
   });
@@ -67,7 +67,7 @@ describe('POST /otp/verify-otp attempt limit', () => {
   it('counts a wrong code and rejects it', async () => {
     pendingOtp();
     reserve.mockResolvedValue({ count: 1 });
-    const res = await verify('9999');
+    const res = await verify('999999');
     expect(res.status).toBe(400);
     expect(reserve.mock.calls[0][0].data).toEqual({ attempts: { increment: 1 } });
     expect(userUpdate).not.toHaveBeenCalled();
@@ -77,7 +77,7 @@ describe('POST /otp/verify-otp attempt limit', () => {
     pendingOtp();
     reserve.mockResolvedValue({ count: 1 });
     userUpdate.mockResolvedValue({ id: USER_ID, role: 'user', email: 'a@b.c' });
-    const res = await verify('1234');
+    const res = await verify('123456');
     expect(res.status).toBe(200);
     const args = userUpdate.mock.calls[0][0];
     expect(args.omit).toEqual({ password: true });

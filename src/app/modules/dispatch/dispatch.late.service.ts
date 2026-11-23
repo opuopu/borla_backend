@@ -221,6 +221,7 @@ export const processLateRider = async (
       riderId,
       actor: { type: 'system' },
       reason: 'LATE_RIDER: no arrival within the allowed time after the ETA',
+      releaseCode: 'late',
     }).catch(error => {
       if (error instanceof AppError && error.statusCode === httpStatus.CONFLICT) {
         return null; // arrived or was released meanwhile
@@ -705,6 +706,8 @@ export const claimReRequest = async (bookingId: string, userId: string) => {
       pickupLongitude: point.coordinates?.[0] ?? 0,
       pickupLatitude: point.coordinates?.[1] ?? 0,
       pickupAddress: old.pickupAddress,
+      // MA-8b2: the re-request keeps the customer's directions (still private).
+      gateNote: old.gateNote ?? null,
       dropoffLongitude: drop?.coordinates?.[0],
       dropoffLatitude: drop?.coordinates?.[1],
       dropoffAddress: old.dropoffAddress ?? undefined,
@@ -1008,6 +1011,8 @@ export const cancelPausedJob = async (
 };
 
 /** MA-5e3: the customer cancels their own job still held for its scheduled time. */
+// MA-6c0: also a paid job paused for review (no rider, no live search);
+// same idempotent refund hook, no fee (paid-but-unassigned refunds automatically).
 export const cancelHeldScheduledJob = async (
   bookingId: string,
   customerId: string,
@@ -1017,7 +1022,7 @@ export const cancelHeldScheduledJob = async (
     bookingId,
     { type: 'customer', id: customerId },
     reason,
-    [SEARCH_SCHEDULED],
+    [SEARCH_SCHEDULED, SEARCH_PAUSED],
   );
   if (!done) {
     throw new AppError(

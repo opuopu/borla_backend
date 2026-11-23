@@ -6,6 +6,7 @@ import { messageControllers } from './message.controller';
 import { messageValidations } from './message.validation';
 import fileUpload from '../../middleware/fileUpload';
 import path from 'path';
+import { requirePermissionIfProfiled } from '../access/access.middleware';
 import { discardUploadsOnError } from './message.cleanup';
 
 const router = Router();
@@ -18,6 +19,14 @@ router.get(
   auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
   validateRequest(messageValidations.getChatsZodSchema),
   messageControllers.getMyChats,
+);
+
+// MA-6f0: one row per owned booking thread + open support cases with a staff reply.
+router.get(
+  '/my-threads',
+  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  validateRequest(messageValidations.getChatsZodSchema),
+  messageControllers.getMyThreads,
 );
 
 router.get(
@@ -95,6 +104,7 @@ router.get(
 router.get(
   '/support/admin/chats',
   auth(USER_ROLE.admin, USER_ROLE.sub_admin, USER_ROLE.super_admin),
+  requirePermissionIfProfiled('support.cases:view'),
   validateRequest(messageValidations.adminSupportChatsZodSchema),
   messageControllers.getAdminSupportChats,
 );
@@ -102,6 +112,7 @@ router.get(
 router.get(
   '/support/admin/chats/:chatId/messages',
   auth(USER_ROLE.admin, USER_ROLE.sub_admin, USER_ROLE.super_admin),
+  requirePermissionIfProfiled('support.cases:view'),
   validateRequest(messageValidations.supportMessagesByChatZodSchema),
   messageControllers.getAdminSupportMessages,
 );
@@ -109,6 +120,7 @@ router.get(
 router.post(
   '/support/admin/chats/:chatId/reply',
   auth(USER_ROLE.admin, USER_ROLE.sub_admin, USER_ROLE.super_admin),
+  requirePermissionIfProfiled('support.cases:do'),
   imageUpload.array('images', 5),
   validateRequest(messageValidations.adminReplySupportZodSchema),
   messageControllers.replySupportMessageByAdmin,

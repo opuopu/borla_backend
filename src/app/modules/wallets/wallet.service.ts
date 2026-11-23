@@ -13,6 +13,7 @@ import {
   pesewasToGhs,
 } from '../../utils/money';
 import { settingsServices } from '../settings/settings.service';
+import { audit } from '../audit/audit.service';
 import {
   LedgerInsufficientFunds,
   ledgerServices,
@@ -316,14 +317,20 @@ const getPayoutOptions = async (riderId: string) => {
   if (!user || user.role !== 'rider') {
     throw new AppError(httpStatus.FORBIDDEN, 'Only riders have payout options');
   }
-  const [minimum, maxPerDay, extraFee, usedToday] = await Promise.all([
+  // CD-108: `payout.extraWithdrawalFee` is not returned; it is never charged, so it
+  // must not be shown until the docs confirm when a fee applies (CD-39).
+  const [minimum, maxPerDay, usedToday, scheduledTime] = await Promise.all([
     settingsServices.resolveSetting('payout.minimumAmount'),
     settingsServices.resolveSetting('payout.maximumPerDay'),
-    settingsServices.resolveSetting('payout.extraWithdrawalFee'),
     withdrawnSincePesewas(prisma, riderId, utcDayStart()),
+    // MA-8g2: display only (R07 "Daily payout at HH:mm" strip); null if the
+    // setting cannot be read, so the endpoint never fails on it.
+    settingsServices
+      .resolveSetting('payout.scheduledTime')
+      .then(r => (typeof r.value === 'string' ? r.value : null))
+      .catch(() => null),
   ]);
   const dailyMaximumPesewas = maxPerDay.value as number;
-  const fee = extraFee.value;
   return {
     currency: 'GHS',
     channels: [...PAYOUT_CHANNELS],
@@ -333,7 +340,7 @@ const getPayoutOptions = async (riderId: string) => {
     withdrawnTodayPesewas: usedToday,
     remainingTodayPesewas: Math.max(0, dailyMaximumPesewas - usedToday),
     topUpMinimumPesewas: TOP_UP_MINIMUM_PESEWAS,
-    extraWithdrawalFeePesewas: typeof fee === 'number' ? fee : null,
+    payoutScheduledTime: scheduledTime,
   };
 };
 
@@ -524,46 +531,137 @@ const requestRiderWithdrawal = async (
  * Strictly follows Hubtel Direct Send Money API
  * URL: https://smp.hubtel.com/api/merchants/{MerchantID}/send/mobilemoney
  */
+// SEC-FIX-7: the reference comes from the admin's Idempotency-Key (per rider,
+// hashed), so a retried send maps to the first row instead of a second payout.
+const bonusReference = (adminId: string, riderId: string, idempotencyKey: string) =>
+  `BNS-${crypto
+    .createHash('sha256')
+    .update(`bonus:${adminId}:${riderId}:${idempotencyKey}`)
+    .digest('hex')
+    .slice(0, 24)}`;
+
+const isDuplicateKeyError = (error: unknown) =>
+  (error as { code?: string } | null)?.code === 'P2002';
+
+/**
+ * Admin bonus send (SEC-FIX-7). The amount is integer pesewas. The pending
+ * transaction row is written before Hubtel is called, keyed by the
+ * idempotency reference (unique), so the same key never sends twice. A
+ * clear Hubtel refusal (4xx except 408/409/429) marks the row failed (use a
+ * new key to retry); any other outcome (timeout, 5xx, 408/409/429) stays
+ * pending and the callback / status check settles it. Bonuses have no ledger
+ * posting yet (incentives are off; see payments-and-wallet.md), so none is
+ * written here. The admin is part of the reference hash and the actor of the
+ * audit row.
+ */
+const bonusUnknownOutcome = (status: number | undefined) =>
+  status === undefined || status >= 500 || status === 408 || status === 409 || status === 429;
+
 const assignBonusToRider = async (
   riderId: string,
-  amount: number,
+  amountPesewas: number,
   reason: string,
+  idempotencyKey: string,
+  actor: { userId: string; role?: string },
 ) => {
-  console.log(
-    'Assigning bonus with riderId:',
-    riderId,
-    'amount:',
-    amount,
-    'reason:',
-    reason,
-  );
-  const rider = await prisma.user.findUnique({
-    where: { id: riderId },
-    include: { wallet: true },
-  });
+  const clientReference = bonusReference(actor.userId, riderId, idempotencyKey);
 
+  const replay = async () => {
+    const existing = await prisma.transaction.findUnique({
+      where: { reference: clientReference },
+    });
+    if (!existing) return null;
+    if (existing.userId !== riderId || existing.amountPesewas !== amountPesewas) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'Idempotency key already used for a different bonus',
+      );
+    }
+    if (existing.status === 'failed') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'This bonus could not be sent; start a new bonus with a new Idempotency-Key',
+        '',
+        'BONUS_FAILED_RETRY_NEW_KEY',
+      );
+    }
+    return {
+      clientReference,
+      status: existing.status,
+      amountPesewas,
+      duplicate: true,
+    };
+  };
+
+  const replayed = await replay();
+  if (replayed) return replayed;
+
+  const rider = await prisma.user.findUnique({ where: { id: riderId } });
   if (!rider || rider.role !== 'rider') {
     throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
   }
+  // Same recipient data as withdrawals: the rider's saved payout channel and a
+  // phone number. Checked before the pending row exists.
+  const msisdn = hubtelMsisdn(rider.phoneNumber);
+  if (!msisdn || !isPayoutChannel(rider.payoutChannel)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'The rider has no phone number or saved payout channel',
+      '',
+      'RIDER_PAYOUT_DETAILS_MISSING',
+    );
+  }
+
+  let transactionId: string;
+  try {
+    const row = await prisma.transaction.create({
+      data: {
+        userId: riderId,
+        amount: pesewasToGhs(amountPesewas), // legacy float mirror
+        amountPesewas,
+        type: 'BONUS',
+        status: 'pending',
+        clientReference,
+        reference: clientReference,
+        description: reason,
+      },
+    });
+    transactionId = row.id;
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      const raced = await replay();
+      if (raced) return raced;
+    }
+    throw error;
+  }
+
+  // Best effort: a failed audit write must not leave a pending row unsent.
+  await audit
+    .record({
+      actorId: actor.userId,
+      actorRole: actor.role ?? null,
+      action: 'wallet.bonus.sent',
+      entityType: 'transaction',
+      entityId: transactionId,
+      after: { riderId, amountPesewas, clientReference },
+      reason,
+    })
+    .catch(error =>
+      console.error('Bonus audit write failed:', describeError(error)),
+    );
 
   const auth = Buffer.from(
     `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
   ).toString('base64');
 
-  // Format phone to international 233 format without '+'
-  const formattedPhone = rider.phoneNumber?.replace('+', '') || '';
-
-  // ClientReference must be unique and max 36 chars
-  const clientReference = `BNS-${riderId.slice(-8)}-${Date.now()}`.slice(0, 36);
-
   const payload = {
     RecipientName: rider.name,
-    RecipientMsisdn: formattedPhone,
+    RecipientMsisdn: msisdn,
     CustomerEmail: rider.email,
-    Channel: 'tigo-gh', // Defaulting to Tigo-GH or make dynamic based on rider data
-    Amount: Number(amount),
+    Channel: rider.payoutChannel,
+    Amount: pesewasToGhs(amountPesewas), // Hubtel takes GHS
     PrimaryCallbackURL: `${config.server_url}/api/v1/wallets/bonus-callback`,
-    Description: `Bonus: ${reason}`,
+    Description: hubtelDescription(`Bonus ${reason}`),
     ClientReference: clientReference,
   };
 
@@ -576,45 +674,39 @@ const assignBonusToRider = async (
         'Content-Type': 'application/json',
         Authorization: `Basic ${auth}`,
       },
+      timeout: HUBTEL_TIMEOUT_MS,
     });
-
     console.log('Bonus response:', summariseProviderPayload(response.data));
-    // Track the bonus in your database
-    const transaction = await prisma.transaction.create({
-      data: {
-        userId: riderId,
-        amount: Number(amount),
-        type: 'BONUS',
-        status: 'pending',
-        clientReference,
-        reference: clientReference,
-        description: reason,
-      },
-    });
-
-    console.log('Bonus transaction created in DB:', transaction);
-
-    return response.data;
+    return {
+      clientReference,
+      status: 'pending',
+      amountPesewas,
+      duplicate: false,
+    };
   } catch (error: any) {
     console.error('Hubtel Bonus Assignment Error:', describeError(error));
-    console.error('error.response?.data:', error.response?.data);
-    console.error('error.message:', error.message);
-    if (error.response) {
-      // Check for 4075: Insufficient prepaid balance
-      const errorMessage =
-        error.response.data.message || 'Bonus initiation failed';
-      console.error(
-        'Hubtel Bonus Error:',
-        JSON.stringify(error.response.data, null, 2),
-      );
+    const status = error?.response?.status as number | undefined;
+    if (!bonusUnknownOutcome(status)) {
+      // Hubtel clearly refused it (e.g. 4075 insufficient prepaid balance):
+      // nothing was sent. Its own status is never passed to the dashboard.
+      await prisma.transaction.updateMany({
+        where: { id: transactionId, status: 'pending' },
+        data: { status: 'failed' },
+      });
       throw new AppError(
-        error.response.status,
-        `Bonus Failed: ${errorMessage}`,
+        httpStatus.BAD_GATEWAY,
+        'Hubtel refused the bonus',
+        '',
+        'PROVIDER_ERROR',
       );
     }
+    // Outcome unknown: the row stays pending and a retry with the same key
+    // returns it instead of sending again.
     throw new AppError(
-      httpStatus.INTERNAL_SERVER_ERROR,
-      'Hubtel SMP Service Unreachable',
+      httpStatus.BAD_GATEWAY,
+      'Hubtel did not confirm the bonus. Do not retry with a new key; check its status first.',
+      '',
+      'PROVIDER_ERROR',
     );
   }
 };
@@ -684,6 +776,17 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
         return moved.count;
       });
       if (count === 0) {
+        // A bonus we marked failed that Hubtel paid anyway (we only mark it
+        // failed on a clear refusal, but a wrong guess must still be visible).
+        // No ledger entry exists for bonuses, so only the status moves.
+        const lateBonus = await prisma.transaction.updateMany({
+          where: { reference: clientReference, type: 'BONUS', status: 'failed' },
+          data: { status: 'success', hubtelId: hubtelData.TransactionId },
+        });
+        if (lateBonus.count === 1) {
+          console.error('ALERT BONUS_SUCCESS_AFTER_FAILED', { clientReference });
+          return { success: true, status: 'success', data: hubtelData };
+        }
         // Paid after we already reversed it (late settlement): take the
         // earnings back so the rider is not paid twice. If they were already
         // withdrawn the posting is refused and Finance resolves it.

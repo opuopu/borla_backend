@@ -143,8 +143,11 @@ export const initCrashReporting = (): void => {
 };
 
 /** Report an unexpected error (5xx / unhandled). No-op when reporting is off. */
-export const captureServerError = (error: unknown): void => {
-  if (enabled) Sentry.captureException(error);
+export const captureServerError = (error: unknown, requestId?: string): void => {
+  if (!enabled) return;
+  // MA-9b: tag with the request id the client sees as "Error ref".
+  if (requestId) Sentry.captureException(error, { tags: { requestId } });
+  else Sentry.captureException(error);
 };
 
 /** Fatal path: report, then give the transport a moment to deliver before the process exits. */

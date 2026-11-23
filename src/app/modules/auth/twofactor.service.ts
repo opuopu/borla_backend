@@ -258,7 +258,12 @@ const disable = async (userId: string, proof: Proof, actor: Actor, access: Acces
 };
 
 /** SYS (admin.staff:do) clears 2FA of another user who lost the device. */
-const reset = async (targetId: string, actor: Actor, access: Access, reason?: string) => {
+const reset = async (
+  targetId: string,
+  actor: Actor,
+  access: Pick<Access, 'profiles'>,
+  reason?: string,
+) => {
   if (targetId === actor.userId) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot reset your own 2FA');
   }

@@ -514,8 +514,49 @@ const listQuotes = async (
   });
 };
 
+/**
+ * MA-8f (R16): what a revised quote of `bagCount` bags would cost, without
+ * writing anything. Same rule as `proposeRevisedQuote`: the unit price and
+ * price book version of the quote in force (a re-count, not a reprice).
+ * Assigned rider only.
+ */
+const previewRevisedQuote = async (bookingId: string, riderId: string, bagCount: number) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, riderId: true, bagCount: true, quoteId: true },
+  });
+  if (!booking || booking.riderId !== riderId) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
+  }
+  const current = booking.quoteId
+    ? await prisma.jobQuote.findFirst({
+        where: { id: booking.quoteId, bookingId, status: 'accepted' },
+        select: { unitPricePesewas: true, priceVersion: true, totalPesewas: true },
+      })
+    : null;
+  if (!current) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This booking has no bag-based quote; contact Operations',
+    );
+  }
+  const quote = await quoteForBags(bagCount, current);
+  return {
+    bagCount: quote.bagCount,
+    bookedBagCount: booking.bagCount ?? null,
+    bookedTotalPesewas: current.totalPesewas,
+    unitPricePesewas: quote.unitPricePesewas,
+    totalPesewas: quote.totalPesewas,
+    currency: quote.currency,
+    priceVersion: quote.priceVersion,
+    maxBagsPerJob: quote.maxBagsPerJob,
+    maxWeightPerBagKg: quote.maxWeightPerBagKg,
+  };
+};
+
 export const pricingServices = {
   quoteForBags,
+  previewRevisedQuote,
   estimate,
   proposeRevisedQuote,
   decideRevisedQuote,

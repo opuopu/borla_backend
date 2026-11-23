@@ -727,6 +727,11 @@ export const getRiderState = async (riderId: string) => {
   const maxEtaExtensionMinutes = Number(
     await getSetting('dispatch.maxEtaExtensionMinutes', rider.zone?.id ?? undefined),
   );
+  // MA-8g2 (CD-22): daily pickup target for the R01 Jobs tile, display only.
+  // Null when 0 (no target) or when the setting cannot be read.
+  const dailyTargetJobs = await getSetting('rider.dailyPickupTarget')
+    .then(v => (typeof v === 'number' && v > 0 ? v : null))
+    .catch(() => null);
   return {
     riderId: rider.id,
     state: derived.state,
@@ -751,7 +756,12 @@ export const getRiderState = async (riderId: string) => {
     walletGateEnabled: ctx.walletGateEnabled,
     walletPesewas: derived.walletPesewas,
     minimumBalancePesewas: ctx.minimumBalancePesewas,
+    // MA-6e: undisputed commission owed and the CD-55 block limit (R36).
+    // Null while the wallet gate is off (the debt rule is not applied then).
+    debtPesewas: ctx.debtPesewas ? (ctx.debtPesewas.get(rider.id) ?? 0) : null,
+    debtThresholdPesewas: ctx.debtThresholdPesewas,
     maxEtaExtensionMinutes,
+    dailyTargetJobs,
     activeJobs: derived.jobs.map(j => ({
       bookingId: j.id,
       jobNumber: j.jobNumber,

@@ -148,8 +148,13 @@ export const ALL_PERMISSIONS: string[] = Array.from(
   new Set(Object.values(PROFILE_PERMISSIONS).flatMap(s => Array.from(s))),
 ).sort();
 
-/** Profiles that carry money/approval power; granting them is itself maker-checker. */
-export const PRIVILEGED_PROFILES: ProfileCode[] = ['FND', 'FAP', 'SYS'];
+/**
+ * Profiles that carry money/approval power; granting them is itself
+ * maker-checker. SEC-FIX-4: FAN is included (it prepares ledger corrections,
+ * payouts and write-offs). Support profiles that prepare refunds (CSA, CXS)
+ * stay out (provisional): their refunds need a Finance Approver anyway.
+ */
+export const PRIVILEGED_PROFILES: ProfileCode[] = ['FND', 'FAP', 'SYS', 'FAN'];
 
 const hasActionRight = (p: ProfileCode) =>
   Array.from(PROFILE_PERMISSIONS[p]).some(k =>

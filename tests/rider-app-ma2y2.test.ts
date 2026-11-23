@@ -10,6 +10,7 @@ jest.mock('@app/shared/prisma', () => {
     ledgerAccount: { findMany: jest.fn() },
     paymentAllocation: { groupBy: jest.fn(), findUnique: jest.fn().mockResolvedValue(null) },
     systemSetting: { findMany: jest.fn() },
+    jobEvent: { findMany: jest.fn().mockResolvedValue([]) },
   };
   return { __esModule: true, default: db };
 });
@@ -53,6 +54,7 @@ beforeEach(() => {
   db.paymentAllocation.groupBy.mockResolvedValue([]);
   db.rating.aggregate.mockResolvedValue({ _avg: { rating: 4 }, _count: { rating: 1 } });
   db.booking.count.mockResolvedValue(1);
+  db.jobEvent.findMany.mockResolvedValue([]);
 });
 
 describe('offer and open-job figures', () => {

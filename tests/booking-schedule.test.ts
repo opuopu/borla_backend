@@ -275,7 +275,7 @@ describe('MA-5e3: cancelling a held (scheduled) paid job', () => {
       id: 'j2',
       status: 'pending',
       riderId: null,
-      riderSearchStatus: { in: ['scheduled'] },
+      riderSearchStatus: { in: ['scheduled', 'paused_review'] },
       userId: 'u1',
     });
     const write = db.booking.updateMany.mock.calls[0][0];

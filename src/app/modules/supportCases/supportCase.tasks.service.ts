@@ -74,7 +74,7 @@ export const operationsManagers = async () => {
   return ids.length ? ids : staffWithProfile(OPM_PROFILE);
 };
 
-const teamMembers = async (team: Team): Promise<string[]> => {
+export const teamMembers = async (team: Team): Promise<string[]> => {
   const profiles = Object.entries(PROFILE_PERMISSIONS)
     .filter(([, perms]) => perms.has(TEAM_PERMISSION[team]))
     .map(([p]) => p);

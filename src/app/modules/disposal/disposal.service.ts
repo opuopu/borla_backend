@@ -4,7 +4,6 @@ import AppError from '../../error/AppError';
 import { Prisma } from '../../../generated/prisma';
 import { getSetting } from '../settings/settings.service';
 import { calculateDistance } from '../riders/rider.utils';
-import { uploadToS3 } from '../../utils/s3';
 import { emitToRooms, emitToUser, REALTIME_MONITOR_ADMINS_ROOM } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
 import { JOB_EVENT, JobEventActorType } from '../jobEvents/jobEvent.constants';
@@ -20,12 +19,10 @@ import {
   onDisposalFlagged,
   runHook,
 } from '../dispatch/dispatch.hooks';
-import {
-  CHECK,
-  EVIDENCE_MAX_BYTES,
-  TFlagSeverity,
-  TRIP_STATUS,
-} from './disposal.constants';
+import { CHECK, TFlagSeverity, TRIP_STATUS } from './disposal.constants';
+import { emitTripUpdate, riderTripView } from './disposal.rider';
+import { TUpload, uploadEvidenceFile } from './disposal.upload';
+import { assertIndependentDecider, closeAppealUpheld, isAppealOpen } from './disposal.appeal';
 
 // P1-DSP-5: disposal trip (disposal-proof.md). One rider takes several
 // collected and paid jobs to one approved site. Steps: start (state
@@ -58,18 +55,12 @@ const OPEN_TRIP_STATUSES = [
 
 const actorOf = (type: JobEventActorType, id?: string) => ({ type, id });
 
+// MA-6d0: the socket payload is the rider view (disposal.rider.ts), never raw rows.
 const emitTrip = (
   riderId: string,
-  trip: { id: string; status: string; flagSeverity?: string | null },
+  trip: Parameters<typeof emitTripUpdate>[1],
   message: string,
-) => {
-  emitToUser(riderId, 'disposal:trip:updated', {
-    tripId: trip.id,
-    status: trip.status,
-    flagSeverity: trip.flagSeverity ?? null,
-    message,
-  });
-};
+) => emitTripUpdate(riderId, trip, message);
 
 // ---- rider ---------------------------------------------------------------
 
@@ -282,22 +273,8 @@ export const arriveAtSite = async (
   });
   if (count !== 1) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
-  emitTrip(riderId, updated, 'Arrival recorded. Upload the disposal photo.');
+  await emitTrip(riderId, updated, 'Arrival recorded. Upload the disposal photo.');
   return updated;
-};
-
-type TUpload = { buffer: Buffer; mimetype: string; size: number };
-
-const uploadEvidenceFile = async (tripId: string, kind: string, file: TUpload) => {
-  if (file.size > EVIDENCE_MAX_BYTES) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'File is too large (max 5 MB)');
-  }
-  const url = await uploadToS3({
-    file,
-    fileName: `images/disposal/${tripId}/${kind}-${Date.now()}`,
-  });
-  if (!url) throw new AppError(httpStatus.BAD_REQUEST, 'File upload failed');
-  return url;
 };
 
 /**
@@ -440,7 +417,7 @@ export const submitEvidence = async (
   if (!outcome) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
 
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
-  emitTrip(
+  await emitTrip(
     riderId,
     updated,
     ok
@@ -506,9 +483,10 @@ export const resumePickup = async (tripId: string, riderId: string) => {
 };
 
 // MA-2z: a verified trip stays "active" until the rider resumes pickup
-// (resumedAt is set), so the app can still show "Resume pickup".
-export const getMyActiveTrip = (riderId: string) =>
-  prisma.disposalTrip.findFirst({
+// (resumedAt is set), so the app can still show "Resume pickup". MA-6d0: the
+// answer is the rider view (review state, jobs with held amounts, appeal).
+export const getMyActiveTrip = async (riderId: string) => {
+  const trip = await prisma.disposalTrip.findFirst({
     where: {
       riderId,
       status: { in: [...OPEN_TRIP_STATUSES, TRIP_STATUS.verified] },
@@ -516,6 +494,8 @@ export const getMyActiveTrip = (riderId: string) =>
     },
     orderBy: { startedAt: 'desc' },
   });
+  return trip ? riderTripView(trip) : null;
+};
 
 /** MA-2z: one of the rider's own trips (same shape as the active view). */
 export const getMyTrip = async (tripId: string, riderId: string) => {
@@ -523,7 +503,7 @@ export const getMyTrip = async (tripId: string, riderId: string) => {
   if (!trip || trip.riderId !== riderId) {
     throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
   }
-  return trip;
+  return riderTripView(trip);
 };
 
 // ---- staff ---------------------------------------------------------------
@@ -594,7 +574,7 @@ export const listTrips = async (query: TTripQuery) => {
 export const getTrip = async (tripId: string) => {
   const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
   if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
-  const [rider, station, bookings] = await Promise.all([
+  const [rider, station, bookings, extraEvidence] = await Promise.all([
     prisma.user.findUnique({
       where: { id: trip.riderId },
       select: { id: true, name: true, phoneNumber: true },
@@ -612,8 +592,13 @@ export const getTrip = async (tripId: string) => {
         paymentMethod: true,
       },
     }),
+    prisma.disposalTripEvidence.findMany({
+      where: { tripId: trip.id },
+      orderBy: { createdAt: 'asc' },
+      take: 50,
+    }),
   ]);
-  return { ...trip, rider, station, bookings };
+  return { ...trip, rider, station, bookings, extraEvidence };
 };
 
 /** job.payout_eligible: no compliance hold remains on this job (CD-62). */
@@ -642,6 +627,10 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
     throw new AppError(httpStatus.CONFLICT, 'The trip has no disposal photo yet');
   }
   const wasFlagged = trip.status === TRIP_STATUS.flagged;
+  // MA-6d0: clearing a flag under appeal upholds the appeal for the rider; the
+  // decider must not be the person who raised the flag (CD-25, provisional).
+  assertIndependentDecider(trip, staffId);
+  const appealOpen = wasFlagged && isAppealOpen(trip);
   const now = new Date();
   const done = await transactionWithRetry(async tx => {
     const { count } = await tx.disposalTrip.updateMany({
@@ -653,6 +642,7 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
         flagSeverity: null,
         disputedAmountPesewas: null,
         reviewDueAt: null,
+        ...(appealOpen ? { appealOutcome: 'upheld', appealDecidedAt: now } : {}),
       },
     });
     if (count !== 1) return false;
@@ -683,8 +673,9 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
       await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, tripId, note));
     }
   }
+  if (appealOpen) await closeAppealUpheld(trip, staffId, note);
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
-  emitTrip(trip.riderId, updated, 'Disposal verified. You can resume pickup.');
+  await emitTrip(trip.riderId, updated, 'Disposal verified. You can resume pickup.');
   return updated;
 };
 
@@ -768,7 +759,7 @@ export const flagTrip = async (
   }
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
   const blocked = input.severity === 'serious';
-  emitTrip(
+  await emitTrip(
     trip.riderId,
     updated,
     blocked

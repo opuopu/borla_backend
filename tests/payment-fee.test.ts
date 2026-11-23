@@ -5,7 +5,7 @@ jest.mock('@app/shared/prisma', () => ({
   default: {
     $runCommandRaw: jest.fn(),
     booking: { findUnique: jest.fn() },
-    transaction: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    transaction: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
   },
 }));
 jest.mock('../src/app/modules/payments/payment.fee', () => ({
@@ -102,6 +102,7 @@ describe('POST /payments/initiate figures', () => {
       totalPesewas: 4_080,
       feeProvisional: true,
       currency: 'GHS',
+      reused: false,
     });
     // /payments/verify/:clientReference looks the row up by `reference`.
     expect(db.transaction.create.mock.calls[0][0].data.reference).toBe(ref);

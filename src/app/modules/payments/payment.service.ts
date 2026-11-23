@@ -6,6 +6,7 @@ import {
 } from '../jobEvents/jobEvent.service';
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
 import { paymentSettlement } from './payment.settlement';
+import { notePaymentMethodSwitch } from '../bookings/booking.paymentMethod';
 import { hasPendingQuote } from '../pricing/pricing.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
@@ -145,6 +146,130 @@ const normalizeLegacyBookingPaymentMethods = async () => {
   });
 };
 
+// MA-8d2: one live online attempt per booking. The reference of attempt n is
+// derived from the booking id and n with a server secret (unguessable, and
+// never equal to the cash reference `BK-<bookingId>`), so two concurrent
+// initiates race on the unique reference and only one row is created (same
+// pattern as the rider top-up Idempotency-Key).
+const IN_FLIGHT_WAIT_MS = 60_000;
+// PROVISIONAL until Hubtel confirms how long a checkout link stays payable:
+// a pending checkout is handed out again for at most 15 minutes; after that
+// it is checked with Hubtel and superseded by a new attempt.
+const REUSE_MAX_AGE_MS = 15 * 60_000;
+const attemptReference = (bookingId: string, attemptNo: number) => {
+  // Fail closed: without the server secret the reference would be guessable.
+  if (!config.jwt_access_secret) {
+    throw new AppError(httpStatus.INTERNAL_SERVER_ERROR, 'Payment reference key is not configured');
+  }
+  return `BK-${crypto
+    .createHmac('sha256', `booking-pay:${config.jwt_access_secret}`)
+    .update(`booking-pay:${bookingId}:${attemptNo}`)
+    .digest('hex')
+    .slice(0, 24)}`;
+};
+
+type LiveAttempt =
+  | { kind: 'reuse'; checkoutUrl: string; clientReference: string }
+  | { kind: 'starting' }
+  | { kind: 'none' };
+
+/**
+ * The newest pending online attempt of a booking for this amount. With a
+ * stored checkout URL it is returned again (no second provider charge);
+ * without one it is still being created (Hubtel call in flight) for up to
+ * 60 s; older ones never reached the customer, so a new attempt is allowed.
+ */
+const findLiveAttempt = async (bookingId: string, pricePesewas: number): Promise<LiveAttempt> => {
+  const row = await prisma.transaction.findFirst({
+    where: {
+      bookingId,
+      type: 'RIDE_PAYMENT',
+      status: 'pending',
+      reference: { not: `BK-${bookingId}` },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { clientReference: true, checkoutUrl: true, amountPesewas: true, createdAt: true },
+  });
+  // A different amount (a revised quote or receivable) is a new attempt.
+  if (!row || row.amountPesewas !== pricePesewas) return { kind: 'none' };
+  const ageMs = Date.now() - row.createdAt.getTime();
+  if (row.checkoutUrl && ageMs < REUSE_MAX_AGE_MS) {
+    return { kind: 'reuse', checkoutUrl: row.checkoutUrl, clientReference: row.clientReference };
+  }
+  if (!row.checkoutUrl && ageMs < IN_FLIGHT_WAIT_MS) return { kind: 'starting' };
+  return { kind: 'none' };
+};
+
+/**
+ * MA-8d2 (money review): before a new attempt is opened, every older pending
+ * online attempt of the booking that can no longer be handed out (another
+ * amount, too old, or its Hubtel call never answered) is checked with Hubtel.
+ * Paid: it is settled through the normal verified path and no new checkout is
+ * opened. Not paid / unknown to Hubtel: it is marked failed (superseded); a
+ * late payment on it still settles once and a second payment goes to the
+ * refund queue as before. Hubtel unreachable: no new checkout (502), so a
+ * live checkout whose reply was lost is never doubled.
+ */
+const retireStaleAttempts = async (bookingId: string, pricePesewas: number) => {
+  const rows = await prisma.transaction.findMany({
+    where: {
+      bookingId,
+      type: 'RIDE_PAYMENT',
+      status: 'pending',
+      reference: { not: `BK-${bookingId}` },
+    },
+    select: { id: true, reference: true, checkoutUrl: true, amountPesewas: true, createdAt: true },
+  });
+  for (const row of rows) {
+    const ageMs = Date.now() - row.createdAt.getTime();
+    const sameAmount = row.amountPesewas === pricePesewas;
+    // Still reusable or still being created: a concurrent initiate owns it.
+    if (sameAmount && (row.checkoutUrl ? ageMs < REUSE_MAX_AGE_MS : ageMs < IN_FLIGHT_WAIT_MS)) {
+      throw paymentStarting();
+    }
+    let status: string;
+    try {
+      const data = await fetchCollectionStatus(row.reference);
+      status = String(data?.status ?? 'Unknown');
+    } catch (error) {
+      if ((error as { response?: { status?: number } })?.response?.status === 404) {
+        status = 'NotFound';
+      } else {
+        throw new AppError(
+          httpStatus.BAD_GATEWAY,
+          'We could not confirm your earlier payment attempt. Please try again shortly.',
+          '',
+          'PAYMENT_CHECK_UNAVAILABLE',
+        );
+      }
+    }
+    if (status === 'Paid') {
+      // Settles once through the verified path; the reconcile job retries.
+      await syncTransactionStatus(row.reference).catch(error =>
+        console.error('Settling an earlier attempt failed:', describeError(error)),
+      );
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'An earlier payment for this booking went through.',
+        '',
+        'PAYMENT_ALREADY_SETTLED',
+      );
+    }
+    await prisma.transaction.updateMany({
+      where: { id: row.id, status: 'pending' },
+      data: { status: 'failed', description: 'Superseded by a new payment attempt' },
+    });
+  }
+};
+
+const paymentStarting = () =>
+  new AppError(
+    httpStatus.CONFLICT,
+    'Your payment is being started. Please try again in a moment.',
+    '',
+    'PAYMENT_STARTING',
+  );
+
 // Initiate payment when Rider arrives at pickup
 const initiateBookingPayment = async (bookingId: string, userId: string) => {
   console.log('Initiating payment for bookingId:', bookingId);
@@ -225,6 +350,23 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
   // customer pays on top. Read before any row is written; not sent to Hubtel.
   const figures = checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints());
 
+  // MA-8d2: a repeat (double tap, retry) while an attempt is pending gets the
+  // same attempt back; no second checkout is opened.
+  const live = await findLiveAttempt(booking.id, pricePesewas);
+  if (live.kind === 'reuse') {
+    return {
+      checkoutUrl: live.checkoutUrl,
+      clientReference: live.clientReference,
+      ...figures,
+      reused: true,
+    };
+  }
+  if (live.kind === 'starting') throw paymentStarting();
+  await retireStaleAttempts(booking.id, pricePesewas);
+  const attemptNo = await prisma.transaction.count({
+    where: { bookingId: booking.id, type: 'RIDE_PAYMENT' },
+  });
+
   // Payload structure based on Page 4 of your PDF
   const payload = {
     totalAmount: pesewasToGhs(pricePesewas),
@@ -235,29 +377,47 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     // cancellationUrl: `${config.CLIENT_URL}/booking/failed`,
     cancellationUrl: `${config.server_url}/booking/failed`,
     merchantAccountNumber: config.HUBTEL_POS_ID,
-    // Random, unguessable and never equal to the cash reference `BK-<bookingId>`
-    // (27 chars, within Hubtel's client reference limit).
-    clientReference: `BK-${crypto.randomBytes(12).toString('hex')}`,
+    // Unguessable and never equal to the cash reference `BK-<bookingId>`
+    // (27 chars, within Hubtel's client reference limit). MA-8d2: derived
+    // from the attempt number so concurrent initiates collide on it.
+    clientReference: attemptReference(booking.id, attemptNo),
   };
   console.log('Initiating payment:', { clientReference: payload.clientReference });
 
   // The row is written before Hubtel is called, so a payment on this checkout
   // always finds its row. It stores the amount actually charged, because the
   // settlement splits and credits from this amount.
-  const row = await prisma.transaction.create({
-    data: {
-      userId: booking.userId,
-      riderId: booking.riderId,
-      amount: payload.totalAmount,
-      amountPesewas: pricePesewas,
-      currency: 'GHS',
-      type: 'RIDE_PAYMENT',
-      clientReference: payload.clientReference,
-      bookingId: booking.id,
-      reference: payload.clientReference,
-      status: 'pending',
-    },
-  });
+  let row: { id: string };
+  try {
+    row = await prisma.transaction.create({
+      data: {
+        userId: booking.userId,
+        riderId: booking.riderId,
+        amount: payload.totalAmount,
+        amountPesewas: pricePesewas,
+        currency: 'GHS',
+        type: 'RIDE_PAYMENT',
+        clientReference: payload.clientReference,
+        bookingId: booking.id,
+        reference: payload.clientReference,
+        status: 'pending',
+      },
+      select: { id: true },
+    });
+  } catch (error) {
+    // A concurrent initiate claimed this attempt first: answer with it.
+    if ((error as { code?: string })?.code !== 'P2002') throw error;
+    const again = await findLiveAttempt(booking.id, pricePesewas);
+    if (again.kind === 'reuse') {
+      return {
+        checkoutUrl: again.checkoutUrl,
+        clientReference: again.clientReference,
+        ...figures,
+        reused: true,
+      };
+    }
+    throw paymentStarting();
+  }
 
   try {
     const response = await axios.post(
@@ -269,13 +429,20 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     // the refund order id (Hubtel 2026-11-14); this response is the trusted
     // source for it (a callback is not signed).
     const checkoutId = response.data?.data?.checkoutId;
-    if (typeof checkoutId === 'string' && checkoutId) {
-      await prisma.transaction.update({ where: { id: row.id }, data: { checkoutId } });
-    }
+    const checkoutUrl = response.data.data.checkoutUrl as string;
+    // MA-8d2: the checkout URL is kept so a repeat initiate returns it.
+    await prisma.transaction.update({
+      where: { id: row.id },
+      data: {
+        ...(typeof checkoutId === 'string' && checkoutId ? { checkoutId } : {}),
+        ...(typeof checkoutUrl === 'string' && checkoutUrl ? { checkoutUrl } : {}),
+      },
+    });
     return {
-      checkoutUrl: response.data.data.checkoutUrl as string,
+      checkoutUrl,
       clientReference: payload.clientReference,
       ...figures,
+      reused: false,
     };
   } catch (error: any) {
     // Only a Hubtel 4xx means no checkout was created; on a timeout or 5xx a
@@ -462,7 +629,14 @@ const initiateBookingPaymentCash = async (
 
   return transactionWithRetry(async tx => {
     const { count } = await tx.booking.updateMany({
-      where: { id: bookingId, userId, status: 'garbage_collected', isPaid: false },
+      where: {
+        id: bookingId,
+        userId,
+        status: 'garbage_collected',
+        isPaid: false,
+        // MA-6a0: a method switch landing after the read must not go unrecorded.
+        paymentMethod: booking.paymentMethod,
+      },
       data: {
         paymentMethod: 'cash',
         isPaidByCustomer: true,
@@ -474,6 +648,10 @@ const initiateBookingPaymentCash = async (
         httpStatus.CONFLICT,
         'Booking changed; payment was not recorded',
       );
+    // MA-6a0 (CD-37): MoMo -> cash in the retry window keeps the original method.
+    if (booking.paymentMethod === 'hubtel') {
+      await notePaymentMethodSwitch(tx, booking.id, 'hubtel', new Date());
+    }
     await recordJobEvent(tx, {
       bookingId: booking.id,
       type: JOB_EVENT.cashDeclared,
@@ -532,29 +710,78 @@ const reportedPesewas = (data: Record<string, unknown> | undefined) => {
  */
 const CALLBACK_CHECK_COOLDOWN_MS = 10_000;
 
+// Last callback-triggered check per reference (SEC-FIX-7: kept apart from the
+// verify endpoint's DB claim so one never starves the other).
+const lastCallbackCheck = new Map<string, number>();
+const callbackRecentlyChecked = (reference: string) => {
+  const now = Date.now();
+  if (lastCallbackCheck.size > 2000) {
+    for (const [ref, at] of lastCallbackCheck) {
+      if (now - at >= CALLBACK_CHECK_COOLDOWN_MS) lastCallbackCheck.delete(ref);
+    }
+  }
+  const last = lastCallbackCheck.get(reference);
+  if (last !== undefined && now - last < CALLBACK_CHECK_COOLDOWN_MS) return true;
+  lastCallbackCheck.set(reference, now);
+  return false;
+};
+
 const syncTransactionStatus = async (
   clientReference: string,
   // A public callback may trigger at most one status check per reference
   // every 10 s (money-reviewer 2026-11-14: unauthenticated amplification).
-  // The reconcile cron and the verify endpoint are not throttled.
-  opts: { fromCallback?: boolean } = {},
+  // The reconcile cron is not throttled. SEC-FIX-7: the verify endpoint is
+  // (`throttle`) and, when `requester` is given, only the owner (customer or
+  // assigned rider) or a staff member who may view payments reaches Hubtel;
+  // anyone else gets `not_found`, the same as a missing reference.
+  opts: {
+    fromCallback?: boolean;
+    throttle?: boolean;
+    requester?: { userId: string; canViewAll: boolean };
+  } = {},
 ) => {
   const txn = await prisma.transaction.findUnique({ where: { reference: clientReference } });
   if (!txn || (txn.type !== 'RIDE_PAYMENT' && txn.type !== 'TOPUP')) {
     return { success: false, status: 'not_found' as const, settlement: null };
   }
+  if (
+    opts.requester &&
+    !opts.requester.canViewAll &&
+    txn.userId !== opts.requester.userId &&
+    txn.riderId !== opts.requester.userId
+  ) {
+    return { success: false, status: 'not_found' as const, settlement: null };
+  }
   if (!hubtelCollectionConfigured()) {
     return { success: false, status: 'hubtel_not_configured' as const, settlement: null };
   }
-  if (
-    opts.fromCallback &&
-    txn.lastCheckedAt &&
-    Date.now() - txn.lastCheckedAt.getTime() < CALLBACK_CHECK_COOLDOWN_MS
-  ) {
-    return { success: false, status: 'throttled' as const, settlement: null };
+  if (opts.throttle) {
+    // Verify endpoint: atomic claim. Only the request that moves
+    // lastCheckedAt past the cutoff reaches Hubtel (parallel calls lose).
+    const now = Date.now();
+    const claimed = await prisma.transaction.updateMany({
+      where: {
+        id: txn.id,
+        OR: [
+          { lastCheckedAt: null },
+          { lastCheckedAt: { lt: new Date(now - CALLBACK_CHECK_COOLDOWN_MS) } },
+        ],
+      },
+      data: { lastCheckedAt: new Date(now) },
+    });
+    if (claimed.count !== 1) {
+      return { success: false, status: 'throttled' as const, settlement: null };
+    }
+  } else {
+    // A callback is throttled only against earlier callbacks for the same
+    // reference (per instance), never by a user's verify, so a real callback
+    // is not dropped just after one.
+    if (opts.fromCallback && callbackRecentlyChecked(clientReference)) {
+      return { success: false, status: 'throttled' as const, settlement: null };
+    }
+    // P0-MONEY-5: stamp every check so the reconcile cron rotates through all rows.
+    await prisma.transaction.update({ where: { id: txn.id }, data: { lastCheckedAt: new Date() } });
   }
-  // P0-MONEY-5: stamp every check so the reconcile cron rotates through all rows.
-  await prisma.transaction.update({ where: { id: txn.id }, data: { lastCheckedAt: new Date() } });
   const auth = Buffer.from(`${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`).toString('base64');
   const url = `https://api-txnstatus.hubtel.com/transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`;
 

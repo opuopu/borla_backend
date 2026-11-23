@@ -3,6 +3,7 @@ import httpStatus from 'http-status';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { disposalServices } from './disposal.service';
+import { addExtraEvidence, submitAppeal } from './disposal.appeal';
 
 const startTrip = catchAsync(async (req: Request, res: Response) => {
   const result = await disposalServices.startTrip(req.user.userId, req.body);
@@ -66,6 +67,40 @@ const submitEvidence = catchAsync(async (req: Request, res: Response) => {
       result.status === 'verified'
         ? 'Disposal verified'
         : 'Disposal evidence received and sent for review',
+    data: result,
+  });
+});
+
+// MA-6d0: "Add a new photo" while the disposal is flagged.
+const addEvidence = catchAsync(async (req: Request, res: Response) => {
+  const files = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
+  const result = await addExtraEvidence(
+    String(req.params.id),
+    req.user.userId,
+    files.photo?.[0],
+    req.body,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: 'Photo added for Compliance review',
+    data: result,
+  });
+});
+
+// MA-6d0: the rider appeals a flag (support case plus Compliance task).
+const appeal = catchAsync(async (req: Request, res: Response) => {
+  const files = (req.files ?? []) as Express.Multer.File[];
+  const result = await submitAppeal(
+    String(req.params.id),
+    req.user.userId,
+    req.body,
+    files,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: 'Appeal received',
     data: result,
   });
 });
@@ -138,6 +173,8 @@ export const disposalControllers = {
   getMyTrip,
   arrive,
   submitEvidence,
+  addEvidence,
+  appeal,
   resumePickup,
   listTrips,
   getTrip,

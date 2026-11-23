@@ -31,7 +31,7 @@ jest.mock('axios', () => {
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {
-    user: {
+    user: { updateMany: jest.fn(),
       findFirst: jest.fn(),
       findUnique: jest.fn(),
       create: jest.fn(),
@@ -68,6 +68,8 @@ const mocks = prisma as unknown as {
 };
 
 const account = (over: Record<string, unknown> = {}) => ({
+  updatedAt: new Date(), // SEC-FIX-11: a full row seeds the refresh family write
+  refreshFamilies: null,
   id: USER_ID,
   email: 'person@example.com',
   password: null,
@@ -126,6 +128,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+(prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
   config.google_web_client_id = GOOGLE_AUD;
   config.apple_bundle_id = APPLE_AUD;
   mocks.user.findFirst.mockResolvedValue(account());

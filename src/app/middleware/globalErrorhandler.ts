@@ -16,6 +16,13 @@ import {
 import handlePrismaValidationError from '@app/error/PrismaValidationError';
 import handlePrismaKnownError from '@app/error/PrismaKnownError';
 import { captureServerError } from '@app/utils/crashReporting';
+import { getRequestId } from '@app/utils/requestContext';
+import { describeError } from '@app/utils/safeLog';
+import {
+  isWeakPasswordError,
+  WEAK_PASSWORD_CODE,
+  WEAK_PASSWORD_MESSAGE,
+} from '@app/utils/passwordPolicy';
 
 const isBodyParserError = (
   err: unknown,
@@ -104,8 +111,27 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
     ];
   }
 
+  // MA-9b (CD-102): one id ties the response, the log line and the crash report.
+  const requestId = getRequestId();
+
   // MA-4c: report only server faults (5xx); 4xx are caller errors.
-  if (statusCode >= 500) captureServerError(err);
+  if (statusCode >= 500) {
+    captureServerError(err, requestId);
+    // Path without the query (it may carry tokens); error without PII (safeLog).
+    console.error('[error]', {
+      requestId,
+      status: statusCode,
+      method: req.method,
+      path: req.originalUrl?.split('?')[0],
+      error: describeError(err),
+    });
+    // SEC-FIX-6 (CWE-209): never show internal error text to clients in production;
+    // the log line above keeps it, and the requestId links the two.
+    if (config.NODE_ENV === 'production') {
+      message = 'Something went wrong!';
+      errorSources = [{ path: '', message }];
+    }
+  }
 
   //ultimate return
   if (errorSources?.length !== 0) {
@@ -130,9 +156,15 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
     success: false,
     message: message,
     errorSources: errorSources,
+    requestId,
   };
 
   if (err instanceof AppError && err.code) response.code = err.code;
+  // K33: a password that breaks the rule is reported with a stable code.
+  if (err instanceof ZodError && isWeakPasswordError(err)) {
+    response.code = WEAK_PASSWORD_CODE;
+    if (err.issues.length === 1) response.message = WEAK_PASSWORD_MESSAGE;
+  }
   if (err instanceof AppError && err.reasons) response.reasons = err.reasons;
 
   // Only include stack trace and error object in development
@@ -147,6 +179,7 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
       success: false,
       message: message,
       errorSources,
+      requestId,
     });
   }
 };

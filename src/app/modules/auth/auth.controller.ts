@@ -1,6 +1,6 @@
 import catchAsync from '../../utils/catchAsync';
 import { Request, Response } from 'express';
-import { authServices } from './auth.service';
+import { authServices, FORGOT_PASSWORD_MESSAGE } from './auth.service';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import config from '../../config';
@@ -31,7 +31,8 @@ const login = catchAsync(async (req: Request, res: Response) => {
   }
   const { refreshToken } = result;
   const cookieOptions: any = {
-    secure: false,
+    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
+    secure: config.NODE_ENV === 'production',
     httpOnly: true,
     maxAge: 31536000000,
   };
@@ -53,7 +54,8 @@ const login = catchAsync(async (req: Request, res: Response) => {
 const verifyTwoFactor = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.verifyTwoFactorLogin(req.body, req);
   const cookieOptions: any = {
-    secure: false,
+    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
+    secure: config.NODE_ENV === 'production',
     httpOnly: true,
     maxAge: 31536000000,
   };
@@ -83,7 +85,8 @@ const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
   }
   const { refreshToken } = result;
   const cookieOptions: any = {
-    secure: false,
+    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
+    secure: config.NODE_ENV === 'production',
     httpOnly: true,
     maxAge: 31536000000,
   };
@@ -115,7 +118,8 @@ const registerWithApple = catchAsync(async (req: Request, res: Response) => {
   }
   const { refreshToken } = result;
   const cookieOptions: any = {
-    secure: false,
+    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
+    secure: config.NODE_ENV === 'production',
     httpOnly: true,
     maxAge: 31536000000,
   };
@@ -145,7 +149,8 @@ const changePassword = catchAsync(async (req: Request, res: Response) => {
     req?.user?.mfa === true,
   );
   const cookieOptions: any = {
-    secure: false,
+    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
+    secure: config.NODE_ENV === 'production',
     httpOnly: true,
     maxAge: 31536000000,
   };
@@ -168,7 +173,7 @@ const forgotPassword = catchAsync(async (req: Request, res: Response) => {
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'An OTP sent to your email!',
+    message: FORGOT_PASSWORD_MESSAGE,
     data: result,
   });
 });
@@ -187,12 +192,26 @@ const resetPassword = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-// refresh token
+// refresh token (SEC-FIX-11: rotates the refresh token on every call)
 const refreshToken = catchAsync(async (req: Request, res: Response) => {
   // MA-0r: cookie (dashboard) first, then the JSON body (mobile app).
   const refreshToken: string | undefined =
     req.cookies?.refreshToken || req.body?.refreshToken;
   const result = await authServices.refreshToken(refreshToken);
+  // The old token is dead now, so the cookies must carry the new one. A grace
+  // answer (second tab, no rotation) has no refreshToken and leaves them alone.
+  if (result.refreshToken) {
+    const cookieOptions: any = {
+      secure: config.NODE_ENV === 'production',
+      httpOnly: true,
+      maxAge: 31536000000,
+    };
+    if (config.NODE_ENV === 'production') {
+      cookieOptions.sameSite = 'none';
+    }
+    res.cookie('refreshToken', result.refreshToken, cookieOptions);
+    res.cookie('token', result.refreshToken, cookieOptions);
+  }
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -201,10 +220,16 @@ const refreshToken = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-// logout (K23, P0-RT-1): clears the refresh cookies and closes the user's
-// live sockets. Access tokens are stateless and stay valid until they expire.
+// logout (K23, P0-RT-1): clears the refresh cookies, ends the refresh-token
+// family of this device (SEC-FIX-11) and closes the user's live sockets.
+// Access tokens are stateless and stay valid until they expire.
 const logout = catchAsync(async (req: Request, res: Response) => {
-  disconnectUser(String(req.user?.userId || ''), 'logout');
+  const userId = String(req.user?.userId || '');
+  await authServices.logout(
+    userId,
+    req.cookies?.refreshToken || req.body?.refreshToken,
+  );
+  disconnectUser(userId, 'logout');
   res.clearCookie('refreshToken');
   res.clearCookie('token');
   sendResponse(res, {

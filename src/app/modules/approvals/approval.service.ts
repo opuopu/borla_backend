@@ -76,6 +76,13 @@ export const assertCanApprove = (
   }
   assertNotOriginalDecider(request, access);
   assertZoneReach(request, access);
+  // SEC-FIX-4: nobody approves the reset of their own 2FA.
+  if (
+    request.type === 'admin.2fa_reset' &&
+    (request.payload as { userId?: unknown } | null)?.userId === access.userId
+  ) {
+    throw new AppError(httpStatus.FORBIDDEN, 'You cannot approve the reset of your own 2FA');
+  }
   const founderRequired =
     storedFounderRequired ??
     (def.founderAlways ||

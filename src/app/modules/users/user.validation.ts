@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { newPasswordSchema } from '../../utils/passwordPolicy';
 
 const updateLocationZodSchema = z.object({
   body: z.object({
@@ -43,7 +44,8 @@ const createUserZodSchema = z.object({
     name: z.string().trim().min(1).max(200),
     email: z.string().trim().email().optional(),
     phoneNumber: z.string().trim().min(1).max(30).optional(),
-    password: z.string().min(1),
+    // K33 / CD-99: staff-set passwords follow the same rule as sign-up.
+    password: newPasswordSchema(),
     role: z.enum(['user', 'institute', 'rider']).optional(),
     dateOfBirth: z.coerce.date().optional(),
     locationName: z.string().max(200).optional(),
@@ -90,8 +92,35 @@ const updateMyProfileZodSchema = z.object({
     }),
 });
 
+// PATCH /users/:id (staff, SEC-FIX-2). Strict allow-list of profile fields:
+// any other key (role, accountType, status, isDeleted, riderVerified,
+// verification, password, email, referral and money fields, ...) is rejected
+// with 400. Role changes go through the access module, rider approval through
+// riderVerification, block/unblock through /:id/toggle-status and deletion
+// through DELETE /:id. profilePicture and ghanaCardId are set by the controller
+// from uploaded files, never from the body.
+const updateUserByStaffZodSchema = z.object({
+  body: z
+    .object({
+      name: z.string().trim().min(1).max(200).optional(),
+      // phoneNumber is a sign-in/OTP identifier: staff cannot change it here (takeover risk).
+      dateOfBirth: pastDate.optional(),
+      locationName: z.string().max(200).optional(),
+      latitude: coordinate('Latitude', 90).optional(),
+      longitude: coordinate('Longitude', 180).optional(),
+      wasteCapacity: z
+        .union([z.number(), z.string().trim().min(1)])
+        .optional(),
+    })
+    .strict()
+    .refine(b => (b.latitude === undefined) === (b.longitude === undefined), {
+      message: 'Send latitude and longitude together',
+    }),
+});
+
 export const userValidation = {
   updateLocationZodSchema,
   createUserZodSchema,
   updateMyProfileZodSchema,
+  updateUserByStaffZodSchema,
 };

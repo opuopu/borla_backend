@@ -12,9 +12,26 @@ import httpStatus from 'http-status';
 import { IGetBookingsQuery } from './booking.interface';
 import { toPublicUploadPath } from '@app/utils/filePathSanitizer';
 import { pricingServices } from '../pricing/pricing.service';
+import { hazardServices } from './booking.hazard';
+import { paymentMethodServices } from './booking.paymentMethod';
 import { ADMIN_ROLES } from '../users/user.constants';
 
 // P1-PRC-1: revised quotation and quote history.
+// MA-8f (R16): read-only price of a re-count (assigned rider).
+const previewRevisedQuote = catchAsync(async (req: Request, res: Response) => {
+  const result = await pricingServices.previewRevisedQuote(
+    req.params.id as string,
+    req.user.userId,
+    Number(req.query.bagCount),
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Revised quote preview',
+    data: result,
+  });
+});
+
 const proposeRevisedQuote = catchAsync(async (req: Request, res: Response) => {
   // Photos come only from the upload, never from body paths.
   const photos =
@@ -34,7 +51,70 @@ const proposeRevisedQuote = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-const decideRevisedQuote = (decision: 'accept' | 'reject') =>
+// MA-6b0 (CD-32): rider hazardous-waste report (photos only from the upload).
+const reportHazard = catchAsync(async (req: Request, res: Response) => {
+  const photos =
+    req.files && Array.isArray(req.files)
+      ? req.files.map((file: any) => toPublicUploadPath(file.path))
+      : [];
+  const result = await hazardServices.reportHazard(
+    req.params.id as string,
+    req.user.userId,
+    { type: req.body.type, note: req.body.note, photos },
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: 'Hazardous waste reported; the job is cancelled',
+    data: result,
+  });
+});
+
+// MA-6a0 (CD-37): customer switches a cash job to MoMo before paying.
+const switchPaymentMethod = catchAsync(async (req: Request, res: Response) => {
+  const result = await paymentMethodServices.switchPaymentMethod(
+    req.params.id as string,
+    req.user.userId,
+    req.body.method,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Payment method switched to MoMo',
+    data: result,
+  });
+});
+
+// MA-9a (CD-100): the assigned rider reports the customer cannot pay cash.
+const reportCashUnavailable = catchAsync(async (req: Request, res: Response) => {
+  const result = await paymentMethodServices.reportCashUnavailable(
+    req.params.id as string,
+    req.user.userId,
+    req.body?.note,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Job switched to MoMo; the customer has been asked to pay',
+    data: result,
+  });
+});
+
+const getHazardReport = catchAsync(async (req: Request, res: Response) => {
+  const result = await hazardServices.getHazardReport(
+    req.params.id as string,
+    { userId: req.user.userId, role: req.user.role },
+    ADMIN_ROLES,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Hazardous-waste report retrieved successfully',
+    data: result,
+  });
+});
+
+const decideRevisedQuote =(decision: 'accept' | 'reject') =>
   catchAsync(async (req: Request, res: Response) => {
     const result = await pricingServices.decideRevisedQuote(
       req.params.id as string,
@@ -492,6 +572,7 @@ const collectGarbage = catchAsync(async (req: Request, res: Response) => {
 });
 
 export const bookingControllers = {
+  previewRevisedQuote,
   getScheduleOptions,
   giveGarbage,
   collectGarbage,
@@ -506,6 +587,10 @@ export const bookingControllers = {
   getBookingById,
   getEstimatedBookingPrice,
   proposeRevisedQuote,
+  reportHazard,
+  getHazardReport,
+  switchPaymentMethod,
+  reportCashUnavailable,
   acceptRevisedQuote,
   rejectRevisedQuote,
   withdrawRevisedQuote,

@@ -29,3 +29,25 @@ export const CHECK = {
 
 export const MAX_JOBS_PER_TRIP = 20;
 export const EVIDENCE_MAX_BYTES = 5 * 1024 * 1024;
+
+// MA-6d0: rider review view, extra evidence and appeal.
+export const REVIEW_STATE = {
+  checking: 'checking', // system minor flag: Compliance is checking, nothing held
+  verified: 'verified',
+  flagged: 'flagged', // staff flag
+  blocked: 'blocked', // serious flag or rejected: cannot resume
+} as const;
+export type TReviewState = (typeof REVIEW_STATE)[keyof typeof REVIEW_STATE];
+
+export const APPEAL_OUTCOME_UPHELD = 'upheld'; // upheld for the rider (flag cleared)
+export const APPEAL_CATEGORY = 'disposal'; // support case category
+export const MAX_APPEAL_PHOTOS = 3;
+// Provisional: cap on extra photos per trip (the docs set no number).
+export const MAX_EXTRA_EVIDENCE = 10;
+export const APPEAL_ERROR = {
+  windowClosed: 'APPEAL_WINDOW_CLOSED',
+  alreadyOpen: 'APPEAL_ALREADY_OPEN',
+  notFlagged: 'TRIP_NOT_FLAGGED',
+  independentDecider: 'INDEPENDENT_DECIDER_REQUIRED',
+  extraEvidenceLimit: 'EXTRA_EVIDENCE_LIMIT',
+} as const;

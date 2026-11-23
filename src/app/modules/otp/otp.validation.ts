@@ -6,7 +6,8 @@ const verifyOtpZodSchema = z.object({
     otp: z
       .string()
       .nonempty('otp is required')
-      .length(4, { message: 'otp must be exactly 4 characters long' }),
+      .length(6, { message: 'otp must be exactly 6 digits' })
+      .regex(/^\d{6}$/, { message: 'otp must be exactly 6 digits' }),
   }),
 });
 

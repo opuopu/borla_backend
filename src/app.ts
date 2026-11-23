@@ -8,6 +8,7 @@ import maskStaffPhones from './app/middleware/maskStaffPhones';
 import { paymentPagesRoutes } from '@app/modules/payments/payment.pages.route';
 import config from './app/config';
 import { protectUploads } from './app/utils/signedFiles';
+import { uploadHeaders } from './app/utils/uploadHeaders';
 import { correlationMiddleware } from './app/utils/requestContext';
 import {
   apiRateLimiter,
@@ -37,6 +38,8 @@ app.use(cors(corsOptions()));
 
 // KYC uploads need a signed link (P0-SEC-5); check before static serving.
 app.use(protectUploads);
+// SEC-FIX-3: nosniff + sandbox CSP on uploads, non-images as downloads.
+app.use(uploadHeaders);
 app.use(express.static('public'));
 app.use('/public', express.static('public'));
 app.set('view engine', 'ejs');

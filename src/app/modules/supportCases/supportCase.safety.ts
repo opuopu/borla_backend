@@ -247,6 +247,60 @@ export const openFromEmergency = async (
   return created;
 };
 
+/**
+ * MA-6b0 (CD-32): a rider's hazardous-waste report opens a high-priority safety
+ * case on the job (not "serious": no Founder alert or review gate). Idempotent on
+ * the report's own `caseId`; the report keeps its data, the case holds the job link.
+ */
+export const openFromHazardReport = async (
+  report: { id: string; riderId: string; bookingId: string; jobNumber?: string | null; type: string },
+  requester: { role: string; zoneId?: string | null },
+) => {
+  const stored = await prisma.hazardousReport.findUnique({
+    where: { id: report.id },
+    select: { caseId: true },
+  });
+  if (stored?.caseId) {
+    const existing = await prisma.supportCase.findUnique({ where: { id: stored.caseId } });
+    if (existing) return existing;
+  }
+
+  let created: Awaited<ReturnType<typeof prisma.supportCase.create>> | null = null;
+  for (let attempt = 1; !created; attempt++) {
+    try {
+      created = await prisma.supportCase.create({
+        data: {
+          ...(await initialDue(new Date(), 'high')),
+          caseNumber: newCaseNumber(),
+          requesterId: report.riderId,
+          requesterRole: requester.role,
+          zoneId: requester.zoneId ?? null,
+          channel: 'in_app',
+          category: SAFETY_CATEGORY,
+          priority: 'high',
+          serious: false,
+          bookingId: report.bookingId,
+          ...(report.jobNumber ? { jobNumber: report.jobNumber } : {}),
+          subject: 'Hazardous waste reported',
+        },
+      });
+    } catch (e) {
+      if ((e as { code?: string })?.code === 'P2002' && attempt < 3) continue;
+      throw e;
+    }
+  }
+  await addEvent(created.id, 'created', null, undefined, {
+    category: SAFETY_CATEGORY,
+    source: 'hazard_report',
+    hazardousReportId: report.id,
+    hazardType: report.type,
+  });
+  await prisma.hazardousReport.update({ where: { id: report.id }, data: { caseId: created.id } });
+  await alertRespondersSafe(created);
+  await autoAssignSafe(created.id);
+  return created;
+};
+
 // ---- evidence ---------------------------------------------------------------------
 
 /**

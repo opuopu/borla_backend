@@ -7,7 +7,7 @@ import bcrypt from 'bcrypt';
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {
-    user: {
+    user: { updateMany: jest.fn(),
       findFirst: jest.fn(),
       findUnique: jest.fn(),
       findMany: jest.fn(),
@@ -53,10 +53,13 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   jest.resetAllMocks();
+  (prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
 });
 
 // A full row as the database would return it, secrets included.
 const fullRow = (over: Record<string, unknown> = {}) => ({
+  updatedAt: new Date(), // SEC-FIX-11: a full row seeds the refresh family write
+  refreshFamilies: null,
   id: USER_ID,
   name: 'Ama',
   email: 'a@b.c',
@@ -66,7 +69,7 @@ const fullRow = (over: Record<string, unknown> = {}) => ({
   riderVerified: true,
   password: hash,
   verification: {
-    otp: 4321,
+    otp: 654321,
     attempts: 2,
     expiredAt: new Date(Date.now() + 60_000),
     status: true,
@@ -80,7 +83,7 @@ const expectNoSecrets = (body: unknown) => {
   expect(text).not.toContain('password');
   expect(text).not.toContain(hash);
   expect(text).not.toMatch(/"otp"/);
-  expect(text).not.toContain('4321');
+  expect(text).not.toContain('654321');
   expect(text).not.toContain('expiredAt');
   expect(text).not.toContain('attempts');
   expect(text).not.toContain('twoFactor');
@@ -154,8 +157,8 @@ describe('login and signup', () => {
     const res = await request(app).post('/api/v1/auth/signup').send({
       name: 'Ama',
       email: 'ama@example.com',
-      password: 'secret-pass',
-      confirmPassword: 'secret-pass',
+      password: 'secret-pass-1',
+      confirmPassword: 'secret-pass-1',
     });
     expect(res.status).toBe(201);
     expect(res.body.data.verificationToken).toBeTruthy();
@@ -169,7 +172,7 @@ describe('POST /otp/verify-otp', () => {
       id: USER_ID,
       expireAt,
       verification: {
-        otp: 1234,
+        otp: 123456,
         status: false,
         expiredAt: new Date(Date.now() + 60_000),
         attempts: 0,
@@ -179,7 +182,7 @@ describe('POST /otp/verify-otp', () => {
     request(app)
       .post('/api/v1/otp/verify-otp')
       .set('token', otpToken())
-      .send({ otp: '1234' });
+      .send({ otp: '123456' });
   const pendingRider = () => fullRow({ role: 'rider', riderVerified: false });
 
   it('sign-up: no secrets, legacy token expires with the access token', async () => {
@@ -292,7 +295,7 @@ describe('MA-0u: password-reset token', () => {
       id: USER_ID,
       expireAt: null,
       verification: {
-        otp: 1234,
+        otp: 123456,
         status: false,
         expiredAt: new Date(Date.now() + 60_000),
         attempts: 0,
@@ -303,7 +306,7 @@ describe('MA-0u: password-reset token', () => {
     const res = await request(app)
       .post('/api/v1/otp/verify-otp')
       .set('token', otpToken())
-      .send({ otp: '1234' });
+      .send({ otp: '123456' });
     expect(res.status).toBe(200);
     expect(res.body.data.accessToken).toBeUndefined();
     expect(res.body.data.sessionCode).toBeUndefined();

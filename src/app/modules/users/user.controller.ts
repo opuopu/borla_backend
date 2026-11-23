@@ -134,6 +134,16 @@ const updateUser = catchAsync(async (req: Request, res: Response) => {
     // );
   }
 
+  // Coordinates were validated (bounded, sent together) by the route schema.
+  if (req.body.latitude !== undefined && req.body.longitude !== undefined) {
+    req.body.location = {
+      type: 'Point',
+      coordinates: [req.body.longitude, req.body.latitude],
+    };
+  }
+  delete req.body.latitude;
+  delete req.body.longitude;
+
   const result = await userService.update(req.params.id as string, req.body);
   sendResponse(res, {
     statusCode: httpStatus.OK,

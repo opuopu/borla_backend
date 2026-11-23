@@ -823,6 +823,17 @@ export const SETTINGS = {
     default: true,
     source: 'CD-89 (24/7 on-call confirmed at launch)',
   },
+  // MA-6b0 (CD-32): text the customer receives when the rider reports hazardous waste.
+  'hazard.customerGuidance': {
+    description:
+      'Guidance sent to the customer when the rider reports hazardous waste at the pickup and the job is cancelled (technical class, wording only; provisional)',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.string().trim().min(10).max(1000),
+    default:
+      'Your pickup was cancelled because the rider found hazardous items. We cannot collect hazardous waste such as medical waste, chemicals, batteries or flammable items. Please contact an authorised hazardous-waste handler or your local assembly for safe disposal. Our support team will follow up on any payment you made.',
+    source: 'CD-32 (wording provisional until the client supplies it)',
+  },
   'support.reopenReviewThreshold': {
     description:
       'Reopen count at which a support case is flagged for CX Supervisor review and the supervisors are notified (provisional)',
@@ -873,7 +884,7 @@ export const SETTINGS = {
   },
   'security.staffTwoFactorEnforced': {
     description:
-      'Staff with money or approval permissions must sign in with 2FA (emergency switch for the System Administrator; technical class)',
+      'Staff with money or approval permissions must sign in with 2FA (security class: the System Administrator proposes, the Founder approves, both with 2FA)',
     unit: 'flag',
     zoneOverridable: false,
     schema: z.boolean(),
@@ -1110,7 +1121,7 @@ export const MAX_SCHEDULE_AHEAD_MS = 366 * 24 * 3_600_000;
 
 // ---- governance (P2-PRC-2, roles-and-permissions.md section 8) -------------
 
-export type GovernanceClass = 'pricing' | 'money' | 'dispatch' | 'technical';
+export type GovernanceClass = 'pricing' | 'money' | 'dispatch' | 'security' | 'technical';
 
 /** Approval type, maker permission and checker permission of each governed class. */
 export const GOVERNANCE_CLASSES = {
@@ -1128,6 +1139,13 @@ export const GOVERNANCE_CLASSES = {
     approvalType: 'settings.dispatch',
     makerPermission: 'settings.dispatch:prepare',
     checkerPermission: 'settings.dispatch:approve',
+  },
+  // SEC-FIX-4: security.* keys (they switch staff 2FA enforcement) follow the
+  // privileged-change split: SYS prepares, the Founder approves, both with 2FA.
+  security: {
+    approvalType: 'settings.security',
+    makerPermission: 'admin.privileged:prepare',
+    checkerPermission: 'admin.privileged:approve',
   },
 } as const;
 
@@ -1168,7 +1186,12 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   ) {
     return 'dispatch';
   }
-  if (key.startsWith('support.') || key.startsWith('security.') || key.startsWith('app.')) {
+  if (key.startsWith('security.')) return 'security';
+  if (
+    key.startsWith('support.') ||
+    key.startsWith('app.') ||
+    key.startsWith('hazard.')
+  ) {
     return 'technical';
   }
   // Unlisted prefix: the strictest non-technical class, never technical.

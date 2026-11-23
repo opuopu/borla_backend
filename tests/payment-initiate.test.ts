@@ -5,7 +5,7 @@ jest.mock('@app/shared/prisma', () => ({
   default: {
     $runCommandRaw: jest.fn(),
     booking: { findUnique: jest.fn() },
-    transaction: { create: jest.fn(), updateMany: jest.fn() },
+    transaction: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
   },
 }));
 

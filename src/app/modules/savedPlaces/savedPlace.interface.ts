@@ -1,17 +1,21 @@
+export type SavedPlaceType = 'home' | 'office' | 'shop' | 'hotel' | 'other';
+
 export interface ICreateSavedPlace {
-  placeType: 'home' | 'office' | 'shop' | 'hotel';
+  placeType: SavedPlaceType;
   placeTitle: string;
   placeName: string;
   address: string;
   latitude: number;
   longitude: number;
+  gateNote?: string | null;
 }
 
 export interface IUpdateSavedPlace {
-  placeType?: 'home' | 'office' | 'shop' | 'hotel';
+  placeType?: SavedPlaceType;
   placeTitle?: string;
   placeName?: string;
   address?: string;
   latitude?: number;
   longitude?: number;
+  gateNote?: string | null;
 }

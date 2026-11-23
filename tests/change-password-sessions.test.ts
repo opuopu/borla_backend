@@ -7,7 +7,7 @@ import bcrypt from 'bcrypt';
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {
-    user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
+    user: { updateMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
     twoFactor: { findUnique: jest.fn() },
   },
 }));
@@ -23,6 +23,7 @@ const update = prisma.user.update as unknown as jest.Mock;
 
 let stored = '';
 let oldHash = '';
+let families: unknown = null; // SEC-FIX-11: stored refresh families
 const account = () => ({
   id: USER_ID,
   name: 'Ama',
@@ -33,6 +34,8 @@ const account = () => ({
   riderVerified: false,
   verification: { status: true },
   password: stored,
+  updatedAt: new Date(),
+  refreshFamilies: families,
 });
 
 const tokens = (sv: string) => ({
@@ -48,11 +51,19 @@ beforeAll(async () => {
 
 beforeEach(() => {
   jest.resetAllMocks();
+  (prisma.user as any).updateMany.mockImplementation(
+    async ({ data }: { data: { refreshFamilies?: unknown } }) => {
+      if (data.refreshFamilies) families = data.refreshFamilies;
+      return { count: 1 };
+    },
+  );
   stored = oldHash;
+  families = null;
   findFirst.mockImplementation(async () => account());
   findUnique.mockImplementation(async () => account());
-  update.mockImplementation(async ({ data }: { data: { password?: string } }) => {
+  update.mockImplementation(async ({ data }: { data: { password?: string; refreshFamilies?: unknown } }) => {
     if (data.password) stored = data.password;
+    if (data.refreshFamilies) families = data.refreshFamilies;
     return account();
   });
   (prisma.twoFactor.findUnique as unknown as jest.Mock).mockResolvedValue(null);

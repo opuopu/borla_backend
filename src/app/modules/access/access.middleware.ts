@@ -70,6 +70,34 @@ export const requirePermission = (...keys: string[]): RequestHandler => {
 };
 
 /**
+ * SEC-FIX-5 (provisional): like requirePermission, but a legacy `admin` /
+ * `super_admin` with no StaffAccess profiles keeps today's access. Staff who
+ * have a StaffAccess row are held to `keys`, so a restricted admin is blocked.
+ */
+export const requirePermissionIfProfiled = (...keys: string[]): RequestHandler => {
+  const strict = requirePermission(...keys);
+  const signIn = auth(...ADMIN_ROLES);
+  const check = catchAsync(
+    async (req: Request, res: Response, next: NextFunction) => {
+      const userId = (req.user as { userId: string }).userId;
+      const user = await prisma.user.findFirst({
+        where: { id: userId, isDeleted: false },
+        select: { id: true, role: true, accountType: true },
+      });
+      if (!user) throw new AppError(httpStatus.NOT_FOUND, 'user not found');
+      const access = await accessServices.resolveAccess(user);
+      if (access.legacy && (user.role === 'admin' || user.role === 'super_admin')) {
+        res.locals.access = access;
+        return next();
+      }
+      return strict(req, res, next);
+    },
+  );
+  return (req, res, next) =>
+    signIn(req, res, err => (err ? next(err) : check(req, res, next)));
+};
+
+/**
  * 2FA check for a request that is already signed in (CD-65): the token needs
  * `mfa` and 2FA must still be on for the user, while enforcement is on. For
  * routes whose permission is only known after the request is read (approvals,
@@ -88,6 +116,14 @@ export const assertTwoFactorSession = async (req: Request) => {
     );
   }
 };
+
+/** Route middleware form of assertTwoFactorSession: place it after requirePermission. */
+export const requireTwoFactorSession: RequestHandler = catchAsync(
+  async (req: Request, _res: Response, next: NextFunction) => {
+    await assertTwoFactorSession(req);
+    next();
+  },
+);
 
 /** Same as requirePermission but only resolves access (any staff member). */
 export const resolveStaffAccess: RequestHandler = (() => {

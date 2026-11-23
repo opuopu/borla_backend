@@ -1,5 +1,6 @@
 import { Response } from 'express';
 import { signFilePathsDeep } from './signedFiles';
+import { getRequestId } from './requestContext';
 
 type TMeta = {
   limit: number;
@@ -29,6 +30,8 @@ const sendResponse = <T>(res: Response, data: TResponse<T>) => {
     // KYC file paths get short-lived signed links (P0-SEC-5).
     data: signFilePathsDeep(data.data || {}),
     meta: data.meta,
+    // MA-9b (CD-102): failed responses carry the request id ("Error ref").
+    ...(data.success ? {} : { requestId: getRequestId() }),
   });
 };
 

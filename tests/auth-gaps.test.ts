@@ -45,6 +45,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   jest.resetAllMocks();
+  (prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
 });
 
 // What auth() loads for the caller.
@@ -64,7 +65,7 @@ describe('POST /otp/verify-otp (sign-up verification)', () => {
       id: USER_ID,
       expireAt,
       verification: {
-        otp: 1234,
+        otp: 123456,
         status: false,
         expiredAt: new Date(Date.now() + 60_000),
         attempts: 0,
@@ -74,7 +75,7 @@ describe('POST /otp/verify-otp (sign-up verification)', () => {
     request(app)
       .post('/api/v1/otp/verify-otp')
       .set('token', otpToken())
-      .send({ otp: '1234' });
+      .send({ otp: '123456' });
 
   it('returns the same token pair and cookies as /auth/login', async () => {
     pending(new Date());

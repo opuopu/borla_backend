@@ -53,6 +53,13 @@ export const secretMatches = (given: unknown, expected: string | undefined): boo
   return a.length === b.length && timingSafeEqual(a, b);
 };
 
+/**
+ * SEC-FIX-8: true only when the provider's Authentication-Results verdict shows both
+ * SPF and DKIM passed. An absent or partial verdict is "not verified".
+ */
+export const senderVerified = (authResults?: string | null): boolean =>
+  !!authResults && /\bspf=pass\b/i.test(authResults) && /\bdkim=pass\b/i.test(authResults);
+
 const preview = (t: string) => t.replace(/\s+/g, ' ').trim().slice(0, 140);
 const escapeHtml = (t: string) =>
   t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -131,6 +138,7 @@ const inboundEmail = async (input: {
   text: string;
   messageId: string;
   inReplyTo?: string;
+  authenticationResults?: string;
 }) => {
   const sender = parseAddress(input.from);
   if (!sender) throw new AppError(httpStatus.BAD_REQUEST, 'Invalid sender address');
@@ -150,17 +158,34 @@ const inboundEmail = async (input: {
       c = await prisma.supportCase.findUnique({ where: { id: c.mergedIntoId } });
     }
     // A closed case is final: a late reply opens a fresh case instead.
+    // SEC-FIX-8: the From header is spoofable, so a tagged reply is appended only when the
+    // sender is the case's requester; any other sender starts a fresh case below.
+    let senderIsRequester = false;
     if (c && c.status !== 'closed') {
+      let requesterEmail = c.requesterEmail?.trim().toLowerCase() ?? null;
+      if (!requesterEmail && c.requesterId) {
+        const u = await prisma.user.findFirst({ where: { id: c.requesterId }, select: { email: true } });
+        requesterEmail = u?.email?.trim().toLowerCase() ?? null;
+      }
+      senderIsRequester = !!requesterEmail && requesterEmail === sender;
+      if (!senderIsRequester) {
+        console.warn('Inbound email with a case tag from a non-requester sender; opening a new case');
+      }
+    }
+    if (c && c.status !== 'closed' && senderIsRequester) {
       await addEvent(c.id, CASE_EVENT.emailIn, null, input.text, meta, input.messageId);
       await touch(c.id, input.text, true);
       return { duplicate: false, caseId: c.id, created: false };
     }
   }
 
-  const user = await prisma.user.findFirst({
-    where: { email: { equals: sender, mode: 'insensitive' }, isDeleted: false },
-    select: { id: true, role: true, zoneId: true },
-  });
+  // SEC-FIX-8: link to an account only on a passed SPF + DKIM verdict from the provider.
+  const user = senderVerified(input.authenticationResults)
+    ? await prisma.user.findFirst({
+        where: { email: { equals: sender, mode: 'insensitive' }, isDeleted: false },
+        select: { id: true, role: true, zoneId: true },
+      })
+    : null;
   const subject = input.subject.replace(TAG_RE, '').trim().slice(0, 200) || '(no subject)';
   const now = new Date();
   const created = await prisma.supportCase.create({

@@ -113,16 +113,20 @@ const getWallet = catchAsync(async (req: Request, res: Response) => {
 });
 
 const assignBonusToRider = catchAsync(async (req: Request, res: Response) => {
-  const { riderId, amount, reason } = req.body;
+  const { riderId, amountPesewas, reason } = req.body;
   const response = await walletServices.assignBonusToRider(
     riderId,
-    amount,
+    amountPesewas,
     reason,
+    res.locals.idempotencyKey as string,
+    req.user as { userId: string; role?: string },
   );
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'Bonus assigned successfully',
+    message: response.duplicate
+      ? 'Bonus already submitted for this key'
+      : 'Bonus assigned successfully',
     data: response,
   });
 });

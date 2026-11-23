@@ -12,6 +12,9 @@ import {
   toPublicRider,
   toCustomerViewForRider,
   riderJobFigures,
+  riderPriceSplit,
+  toCustomerViewForOffer,
+  EMPTY_PRICE_SPLIT,
   derivePaymentStatus,
 } from './booking.publicRider';
 import {
@@ -77,7 +80,12 @@ import {
   releaseReRequestClaim,
   retryUnfinishedExpiries,
   cancelHeldScheduledJob,
+  SEARCH_PAUSED,
 } from '../dispatch/dispatch.late.service';
+import {
+  getReassignmentInfo,
+  reassignmentOf,
+} from '../dispatch/dispatch.releaseReason';
 import { getSetting } from '../settings/settings.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { confirmJobPayment } from './booking.payment';
@@ -179,8 +187,6 @@ const processRiderSearch = async (bookingId: string) => {
           select: {
             id: true,
             name: true,
-            email: true,
-            phoneNumber: true,
             profilePicture: true,
           },
         },
@@ -261,10 +267,15 @@ const processRiderSearch = async (bookingId: string) => {
       ...buildBookingNotificationData(booking),
       jobNumber: booking.jobNumber,
       bagCount: booking.bagCount ?? booking.binQuantity,
+      // MA-8f: cash vs MoMo decides the offer card's price label.
+      paymentMethod: booking.paymentMethod,
       // MA-2y: integer pesewas and kilometres for the offer card.
       ...riderJobFigures(booking),
+      // MA-8f: price, commission and "You keep" (read-only, pesewas).
+      ...(await riderPriceSplit(booking)),
       createdAt: booking.createdAt,
-      user: booking.user,
+      // MA-1z2: before assignment the rider sees the customer's name and photo only.
+      user: toCustomerViewForOffer(booking.user),
     };
     const outcome = await createOffersForJob(booking, riderPayload, now);
 
@@ -524,6 +535,8 @@ const createBooking = async (
         payload.wasteSize ?? quote.bagCount * quote.maxWeightPerBagKg,
       pickupLocation,
       pickupAddress: payload.pickupAddress,
+      // MA-8b2 (CD-105): private; never copied into offer/open-job payloads.
+      gateNote: payload.gateNote ?? null,
       dropoffLocation,
       dropoffAddress: payload.dropoffAddress,
       vehicleType: payload.vehicleType,
@@ -829,6 +842,7 @@ const getAvailableBookingsForRider = async (
       paymentMethod: 1,
       price: 1,
       pricePesewas: 1,
+      quoteId: 1,
       bagCount: 1,
       neighbours: 1,
       status: 1,
@@ -841,8 +855,6 @@ const getAvailableBookingsForRider = async (
         ? {
             'user._id': 1,
             'user.name': 1,
-            'user.email': 1,
-            'user.phoneNumber': 1,
             'user.profilePicture': 1,
           }
         : {}),
@@ -879,8 +891,16 @@ const getAvailableBookingsForRider = async (
   // inside a zone (CD-30).
   const getRiderMainPrice = (booking: any) => Number(booking.price);
 
+  // MA-8f: offer card split per row (read-only); one bad row only loses its split.
+  const splits = (
+    await Promise.allSettled(
+      (Array.isArray(bookingsInZone) ? bookingsInZone : []).map((b: any) =>
+        riderPriceSplit(b),
+      ),
+    )
+  ).map(r => (r.status === 'fulfilled' ? r.value : { ...EMPTY_PRICE_SPLIT }));
   const bookings = Array.isArray(bookingsInZone)
-    ? bookingsInZone.map((booking: any) => ({
+    ? bookingsInZone.map((booking: any, i: number) => ({
         id: booking._id.$oid,
         userId: booking.userId.$oid,
         riderId: booking.riderId?.$oid || null,
@@ -901,6 +921,7 @@ const getAvailableBookingsForRider = async (
         price: getRiderMainPrice(booking),
         // MA-2y: integer pesewas (null on a legacy job) and km.
         ...riderJobFigures(booking),
+        ...splits[i],
         offerId: offerByBooking.get(booking._id.$oid)?.id ?? null,
         offerExpiresAt:
           offerByBooking.get(booking._id.$oid)?.expiresAt ?? null,
@@ -915,9 +936,8 @@ const getAvailableBookingsForRider = async (
           populateUser && booking.user
             ? {
                 id: booking.user._id.$oid,
+                // MA-1z2: offered, not assigned: name and photo only.
                 name: booking.user.name,
-                email: booking.user.email,
-                phoneNumber: booking.user.phoneNumber,
                 profilePicture: booking.user.profilePicture,
               }
             : null,
@@ -1093,9 +1113,13 @@ const getMyBookings = async (userId: string, query: IGetBookingsQuery) => {
     }),
   );
 
+  // MA-6c0: reassignment summary per row (one query for the page).
+  const reassignments = await getReassignmentInfo(bookings.map(b => b.id));
+
   // Attach rider stats to bookings
   const bookingsWithStats = bookings.map(booking => ({
     ...booking,
+    reassignment: reassignmentOf(reassignments, booking.id),
     rider: toPublicRider(
       booking.rider,
       booking.status,
@@ -1330,8 +1354,10 @@ const getBookingById = async (bookingId: string, userId: string) => {
           method: true,
           status: true,
           grossPesewas: true,
+          taxPesewas: true,
           commissionPesewas: true,
           riderSharePesewas: true,
+          commissionBps: true,
         },
       })
     : null;
@@ -1341,6 +1367,15 @@ const getBookingById = async (bookingId: string, userId: string) => {
         user: toCustomerViewForRider(booking.user, booking.status),
         paymentStatus: derivePaymentStatus(booking),
         ...riderJobMoney(allocation, userId),
+        // MA-8f: split for R05/R25: the posted allocation once allocated to
+        // this rider, else the expected split of the price in force.
+        priceSplit: await riderPriceSplit(
+          booking,
+          allocation && allocation.riderId === userId ? allocation : null,
+        ),
+        // MA-8g2 (CD-52): the MoMo retry window for R-side MoMo screens, as
+        // MA-8d2 gives the customer (null if unreadable; app uses its default).
+        momoRetryMinutes: await getSetting('payment.momoRetryMinutes').catch(() => null),
         ...(booking.isPaidByCustomer && booking.isPaidByCustomerAt
           ? { cashDeclaredAt: booking.isPaidByCustomerAt }
           : {}),
@@ -1353,17 +1388,35 @@ const getBookingById = async (bookingId: string, userId: string) => {
       ? (await prisma.rating.count({ where: { bookingId } })) > 0
       : false;
 
+  // MA-6c0 (C40/C41): customer view of a rider change or a paused search.
+  const customerExtra =
+    booking.userId === userId
+      ? {
+          riderSearchStatus: booking.riderSearchStatus ?? null,
+          reassignmentPausedAt: booking.reassignmentPausedAt ?? null,
+          reassignment: reassignmentOf(
+            await getReassignmentInfo([booking.id]),
+            booking.id,
+          ),
+          // MA-8d2 (CD-52): length of the MoMo retry window after pickup, so
+          // the app shows the server setting instead of a constant (null if
+          // the setting cannot be read; the app then uses its default).
+          momoRetryMinutes: await getSetting('payment.momoRetryMinutes').catch(() => null),
+        }
+      : {};
+
   // Add rider stats if rider exists
   if (booking.riderId) {
     const riderStats = await getRiderStats(booking.riderId);
     return {
       ...detail,
+      ...customerExtra,
       ratedByMe,
       rider: toPublicRider(booking.rider, booking.status, riderStats),
     };
   }
 
-  return { ...detail, ratedByMe };
+  return { ...detail, ...customerExtra, ratedByMe };
 };
 
 // Accept booking (Rider)
@@ -1645,11 +1698,20 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
     },
   );
 
+  // MA-6c0 (C40): whether a new rider took over after a release, and why
+  // the last rider left; the previous rider's identity is never sent.
+  const reassignment = reassignmentOf(
+    await getReassignmentInfo([updatedBooking.id]).catch(() => new Map()),
+    updatedBooking.id,
+  );
   emitToUser(updatedBooking.userId, 'booking:accepted', {
     bookingId: updatedBooking.id,
+    jobNumber: updatedBooking.jobNumber ?? null,
     riderId,
     userId: updatedBooking.userId,
     status: updatedBooking.status,
+    reassigned: reassignment.reassigned,
+    previousReleaseReason: reassignment.lastReason,
     message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
   });
 
@@ -1881,11 +1943,13 @@ const declineBooking = async (
   // MA-5e3: a paid job still held for its scheduled time has no rider and no
   // offers. Cancelling it follows the unassigned-cancel path: the automatic
   // (idempotent) refund hook runs, no cancellation fee.
+  // MA-6c0: the same for a paid job paused for review (C41, no rider).
   if (
     (booking.isPaid || booking.isPaidByCustomer) &&
     booking.status === 'pending' &&
     !booking.riderId &&
-    booking.riderSearchStatus === SEARCH_SCHEDULED
+    (booking.riderSearchStatus === SEARCH_SCHEDULED ||
+      booking.riderSearchStatus === SEARCH_PAUSED)
   ) {
     await cancelHeldScheduledJob(
       bookingId,
@@ -1893,7 +1957,9 @@ const declineBooking = async (
       reason?.trim().slice(0, 500) || 'Cancelled by the customer before dispatch',
     );
     return {
-      message: 'Booking cancelled. Your payment will be refunded automatically.',
+      message: booking.isPaid
+        ? 'Booking cancelled. Your payment will be refunded automatically.'
+        : 'Booking cancelled.',
       stage: null,
       warning: null,
       cancellationFeePesewas: 0,

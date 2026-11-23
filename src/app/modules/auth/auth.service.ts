@@ -26,12 +26,21 @@ import {
   sessionVersionOf,
   verifyToken,
 } from './user.utils';
+import jwt, { JwtPayload } from 'jsonwebtoken';
+import {
+  newFamilyId,
+  PREV_JTI_GRACE_MS,
+  removeFamily,
+  upsertFamily,
+  withFamilies,
+} from './refreshFamily';
 import { twoFactorServices } from './twofactor.service';
 import { ADMIN_ROLES } from '../users/user.constants';
 import config from 'app/config';
 import { Request } from 'express';
 import UAParser from 'ua-parser-js';
 import bcrypt from 'bcrypt';
+import crypto from 'crypto';
 import { generateOtp } from 'app/utils/otpGenerator';
 import moment from 'moment';
 import path from 'path';
@@ -179,7 +188,11 @@ const signup = async (payload: ISignup) => {
     (existingUser.isDeleted || existingUser.status === 'blocked')
   )
     throw new AppError(httpStatus.FORBIDDEN, 'This account is unavailable');
-  if (existingUser && existingUser.verification?.status) {
+  // SEC-FIX-1: sign-up only ever creates a brand-new account. An existing
+  // account (verified or not, whatever its OTP state) is never updated here:
+  // replacing its password or phone would hand it to whoever signs up with
+  // the victim's email. An abandoned sign-up continues through resend-otp.
+  if (existingUser) {
     if (payload.email && existingUser.email === payload.email) {
       throw new AppError(
         httpStatus.CONFLICT,
@@ -195,10 +208,11 @@ const signup = async (payload: ISignup) => {
         'User with this phone number already exists',
       );
     }
+    throw new AppError(httpStatus.CONFLICT, 'User already exists');
   }
 
   const submittedReferralCode = payload.referralCode?.trim().toUpperCase();
-  let referredById = existingUser?.referredById || undefined;
+  let referredById: string | undefined;
 
   if (submittedReferralCode) {
     const referralProfile = await prisma.referralProfile.findUnique({
@@ -220,28 +234,10 @@ const signup = async (payload: ISignup) => {
       throw new AppError(httpStatus.BAD_REQUEST, 'Invalid referral code');
     }
 
-    if (existingUser?.id === referrer.id) {
-      throw new AppError(
-        httpStatus.BAD_REQUEST,
-        'You cannot use your own referral code',
-      );
-    }
-
-    if (
-      existingUser?.referredById &&
-      existingUser.referredById !== referrer.id
-    ) {
-      throw new AppError(
-        httpStatus.CONFLICT,
-        'Referral attribution cannot be changed',
-      );
-    }
-
     referredById = referrer.id;
   }
 
-  const userReferralCode =
-    existingUser?.referralProfile?.code || (await generateUniqueReferralCode());
+  const userReferralCode = await generateUniqueReferralCode();
 
   // Hash password
   const hashedPassword = await bcrypt.hash(
@@ -250,11 +246,9 @@ const signup = async (payload: ISignup) => {
   );
 
   // Generate OTP
-  const otp = generateOtp(4);
+  const otp = generateOtp();
   const currentTime = new Date();
   const expiresAt = moment(currentTime).add(3, 'minutes');
-
-  let user;
 
   // Determine role (default to 'user' if not provided)
   const userRole = payload.role || 'user';
@@ -281,104 +275,55 @@ const signup = async (payload: ISignup) => {
       : [];
 
   // MA-0s: a rider who agreed to the toolkit before the form has it recorded
-  // with the account. An earlier acceptance is never overwritten.
+  // with the account.
   const toolkitAcceptance =
     userRole === 'rider' &&
-    payload.safetyToolkitAccepted === true &&
-    !existingUser?.safetyToolkitAcceptedAt
+    payload.safetyToolkitAccepted === true
       ? await safetyToolkitServices.buildAcceptance()
       : {};
 
-  // If user exists but not verified, update the user
-  if (existingUser) {
-    user = await prisma.user.update({
-      where: { id: existingUser.id },
-      data: {
-        name: payload.name,
-        email: payload.email,
-        phoneNumber: payload.phoneNumber,
-        referredById,
-        referralProfile: existingUser.referralProfile
-          ? undefined
-          : { create: { code: userReferralCode } },
-        role: userRole,
-        location: payload.location || null,
-        locationName: payload.locationName || null,
-        dateOfBirth: payload.dateOfBirth ? new Date(payload.dateOfBirth) : null,
-        ghanaCardId: payload.ghanaCardId || [],
-        tricycleLicense:
-          userRole === 'rider'
-            ? (payload.tricycleLicense || []).map(toPublicUploadPath)
-            : [],
-        sanitationPermit:
-          userRole === 'rider'
-            ? (payload.sanitationPermit || []).map(toPublicUploadPath)
-            : [],
-        wasteCapacity: userRole === 'rider' ? payload.wasteCapacity : null,
-        riderVerified: userRole === 'rider' ? false : true, // Riders need admin approval
-        ...toolkitAcceptance,
-        password: hashedPassword,
-        verification: {
-          update: {
-            otp: Number(otp),
-            attempts: 0,
-            expiredAt: expiresAt.toDate(),
-            status: false,
-          },
+  // Create new user
+  const user = await prisma.user.create({
+    data: {
+      name: payload.name,
+      email: payload.email,
+      phoneNumber: payload.phoneNumber,
+      referredById,
+      referralProfile: { create: { code: userReferralCode } },
+      role: userRole,
+      location: payload.location || null,
+      locationName: payload.locationName || null,
+      dateOfBirth: payload.dateOfBirth ? new Date(payload.dateOfBirth) : null,
+      ghanaCardId: payload.ghanaCardId || [],
+      tricycleLicense:
+        userRole === 'rider'
+          ? (payload.tricycleLicense || []).map(toPublicUploadPath)
+          : [],
+      sanitationPermit:
+        userRole === 'rider'
+          ? (payload.sanitationPermit || []).map(toPublicUploadPath)
+          : [],
+      wasteCapacity: userRole === 'rider' ? payload.wasteCapacity : null,
+      riderVerified: userRole === 'rider' ? false : true, // Riders need admin approval
+      ...toolkitAcceptance,
+      password: hashedPassword,
+      verification: {
+        create: {
+          otp: Number(otp),
+          attempts: 0,
+          expiredAt: expiresAt.toDate(),
+          status: false,
         },
-        documents: riderDocuments.length
-          ? { create: riderDocuments }
-          : undefined,
       },
-      include: {
-        verification: true,
-        referralProfile: true,
-      },
-    });
-  } else {
-    // Create new user
-    user = await prisma.user.create({
-      data: {
-        name: payload.name,
-        email: payload.email,
-        phoneNumber: payload.phoneNumber,
-        referredById,
-        referralProfile: { create: { code: userReferralCode } },
-        role: userRole,
-        location: payload.location || null,
-        locationName: payload.locationName || null,
-        dateOfBirth: payload.dateOfBirth ? new Date(payload.dateOfBirth) : null,
-        ghanaCardId: payload.ghanaCardId || [],
-        tricycleLicense:
-          userRole === 'rider'
-            ? (payload.tricycleLicense || []).map(toPublicUploadPath)
-            : [],
-        sanitationPermit:
-          userRole === 'rider'
-            ? (payload.sanitationPermit || []).map(toPublicUploadPath)
-            : [],
-        wasteCapacity: userRole === 'rider' ? payload.wasteCapacity : null,
-        riderVerified: userRole === 'rider' ? false : true, // Riders need admin approval
-        ...toolkitAcceptance,
-        password: hashedPassword,
-        verification: {
-          create: {
-            otp: Number(otp),
-            attempts: 0,
-            expiredAt: expiresAt.toDate(),
-            status: false,
-          },
-        },
-        documents: riderDocuments.length
-          ? { create: riderDocuments }
-          : undefined,
-      },
-      include: {
-        verification: true,
-        referralProfile: true,
-      },
-    });
-  }
+      documents: riderDocuments.length
+        ? { create: riderDocuments }
+        : undefined,
+    },
+    include: {
+      verification: true,
+      referralProfile: true,
+    },
+  });
 
   // Send OTP to email
   const otpEmailPath = path.join(
@@ -493,17 +438,24 @@ const assertCanSignIn = (user: SignInSubject) => {
 // The one sanitiser for a user row sent to a client by auth and OTP endpoints
 // (MA-0t). It drops the password hash and any 2FA record, and cuts the
 // verification record down to its status (no OTP, expiry or attempt count).
-type PrivateUserKey = 'password' | 'twoFactor' | 'verification';
+type PrivateUserKey =
+  | 'password'
+  | 'twoFactor'
+  | 'verification'
+  | 'refreshFamilies';
 export const toPublicUser = <T extends object>(
   user: T,
 ): Omit<T, PrivateUserKey> & { verification?: { status: boolean } } => {
-  const { password, twoFactor, verification, ...rest } = user as T & {
-    password?: unknown;
-    twoFactor?: unknown;
-    verification?: { status?: boolean | null } | null;
-  };
+  const { password, twoFactor, refreshFamilies, verification, ...rest } =
+    user as T & {
+      password?: unknown;
+      twoFactor?: unknown;
+      refreshFamilies?: unknown;
+      verification?: { status?: boolean | null } | null;
+    };
   void password;
   void twoFactor;
+  void refreshFamilies; // SEC-FIX-11: live token ids never leave the server
   return {
     ...(rest as Omit<T, PrivateUserKey>),
     ...(verification ? { verification: { status: !!verification.status } } : {}),
@@ -592,6 +544,18 @@ const login = async (payload: ILogin, req: Request) => {
   return issueSession(user, req, false);
 };
 
+// SEC-FIX-11: a refresh token carries its family (`fam`) and its own id (`jti`).
+const signRefreshToken = (claims: object, fam: string) => {
+  const jti = newFamilyId();
+  const token = createToken(
+    { ...claims, fam, jti },
+    config.jwt_refresh_secret as string,
+    config.jwt_refresh_expires_in as string,
+  );
+  const exp = (jwt.decode(token) as JwtPayload).exp as number;
+  return { token, entry: { fam, jti, exp } };
+};
+
 // Creates the tokens and records the device. `mfa` marks a session that passed
 // 2FA; the claim is kept on the refresh token and on every renewed access token.
 export const issueSession = async (
@@ -623,10 +587,13 @@ export const issueSession = async (
     config.jwt_access_expires_in as string,
   );
 
-  const refreshToken = createToken(
-    jwtPayload,
-    config.jwt_refresh_secret as string,
-    config.jwt_refresh_expires_in as string,
+  // SEC-FIX-11: each sign-in starts its own refresh-token family.
+  const signed = signRefreshToken(jwtPayload, newFamilyId());
+  const refreshToken = signed.token;
+  await withFamilies(
+    user.id,
+    (_row, families) => ({ next: upsertFamily(families, signed.entry) }),
+    user,
   );
 
   const ip =
@@ -713,10 +680,13 @@ const changePassword = async (
     Number(config.bcrypt_salt_rounds),
   );
 
+  // SEC-FIX-11: every refresh family ends with the old password (sv changes
+  // too); issueSession below starts this device's new family.
   const result = await prisma.user.update({
     where: { id },
     data: {
       password: hashedPassword,
+      refreshFamilies: [],
     },
   });
 
@@ -725,34 +695,43 @@ const changePassword = async (
   return issueSession(result, req, keepMfa);
 };
 
-const forgotPassword = async (email: string) => {
+// K32 / CD-98: the same answer for every email, so the endpoint does not tell
+// whether an account exists. An unknown or deleted email gets a token of the
+// same shape and lifetime, signed for a random id no user has; verify-otp
+// refuses it with the ordinary wrong-code error. No email is sent for it, and
+// the known path does not wait for the mail server.
+export const FORGOT_PASSWORD_MESSAGE =
+  'If this email has an account, we sent a 6-digit code.';
+const RESET_REQUEST_TOKEN_EXPIRES_IN = '3m';
+
+const forgotPassword = async (rawEmail: string) => {
+  const email = String(rawEmail ?? '').trim().toLowerCase();
   const user = await prisma.user.findFirst({
     where: { email },
   });
-  if (!user) {
-    throw new AppError(httpStatus.NOT_FOUND, 'User not found');
-  }
 
-  if (user?.isDeleted) {
-    throw new AppError(httpStatus.NOT_FOUND, 'User not found');
+  if (!user || user.isDeleted) {
+    const token = createToken(
+      { email, userId: crypto.randomBytes(12).toString('hex') },
+      config.jwt_access_secret as string,
+      RESET_REQUEST_TOKEN_EXPIRES_IN,
+    );
+    return { email, token };
   }
-
-  const jwtPayload = {
-    email: email,
-    userId: user?.id,
-  };
 
   const token = createToken(
-    jwtPayload,
+    { email, userId: user.id },
     config.jwt_access_secret as string,
-    '3m',
+    RESET_REQUEST_TOKEN_EXPIRES_IN,
   );
 
-  const currentTime = new Date();
-  const otp = generateOtp(4);
-  const expiresAt = moment(currentTime).add(3, 'minute');
+  const otp = generateOtp();
+  const expiresAt = moment().add(3, 'minute');
 
-
+  // SEC-FIX-1b: a reset request never changes the account's verified state
+  // (it used to set status=false, which locked the owner out of login). A
+  // pending reset is a non-zero `otp`; verify-otp clears it, and reset-password
+  // consumes the window verify-otp opens.
   await prisma.user.update({
     where: { id: user.id },
     data: {
@@ -761,7 +740,6 @@ const forgotPassword = async (email: string) => {
           otp: Number(otp),
           attempts: 0,
           expiredAt: expiresAt.toDate(),
-          status: false,
         },
       },
     },
@@ -772,14 +750,20 @@ const forgotPassword = async (email: string) => {
     '../../../../public/view/forgot_pass_mail.html',
   );
 
-  await sendEmail(
-    email,
-    'Your reset password OTP is',
-    fs
-      .readFileSync(otpEmailPath, 'utf8')
-      .replace('{{otp}}', otp)
-      .replace('{{email}}', email),
-  );
+  void Promise.resolve()
+    .then(() =>
+      sendEmail(
+        email,
+        'Your reset password OTP is',
+        fs
+          .readFileSync(otpEmailPath, 'utf8')
+          .replace('{{otp}}', otp)
+          .replace('{{email}}', email),
+      ),
+    )
+    .catch(error =>
+      console.error('Reset code email failed:', describeError(error)),
+    );
   return { email, token };
 };
 
@@ -831,11 +815,14 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
   }
 
   // MA-0u: consume the reset window atomically (verify-otp opened it), so a
-  // token works for one reset only, even under parallel requests.
+  // token works for one reset only, even under parallel requests. `otp: 0`
+  // means the code was consumed by verify-otp: a code still pending from a
+  // later forgot-password never counts as an open window (SEC-FIX-1b).
   const { count } = await prisma.verification.updateMany({
     where: {
       userId: user.id,
       status: true,
+      otp: 0,
       expiredAt: { gt: new Date() },
     },
     data: { expiredAt: null },
@@ -856,6 +843,7 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
     where: { id: decode?.userId },
     data: {
       password: hashedPassword,
+      refreshFamilies: [], // SEC-FIX-11
       verification: {
         update: {
           otp: 0,
@@ -879,54 +867,105 @@ const refreshToken = async (token: string | undefined) => {
   } catch {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid or expired refresh token');
   }
-  const { userId } = decoded;
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    include: {
-      verification: {
-        select: {
-          status: true,
-        },
-      },
-    },
-  });
+  const { userId, fam, jti } = decoded;
+  const reject = (message: string) =>
+    new AppError(httpStatus.UNAUTHORIZED, message);
 
-  if (!user) {
-    throw new AppError(httpStatus.NOT_FOUND, 'User not found');
-  }
-  // A blocked user or a rider whose approval was withdrawn cannot renew.
-  assertCanSignIn(user);
-  // MA-3u: a password change or reset ended this session. Tokens issued
-  // before MA-3u carry no `sv` and are refused too (one sign-in again).
-  if (decoded.sv !== sessionVersionOf(user.password)) {
-    throw new AppError(
-      httpStatus.UNAUTHORIZED,
-      'Your session has ended. Please sign in again.',
-      '',
-      SESSION_REVOKED,
+  // SEC-FIX-11: rotation with reuse detection (see refreshFamily.ts). The
+  // whole decision is re-run under an optimistic lock, so two refreshes with
+  // the same token cannot both win; the loser finds its jti no longer
+  // current and is treated as reuse (family deleted, 401 SESSION_REVOKED).
+  type Renewed = { accessToken: string; refreshToken?: string };
+  return withFamilies<Renewed>(String(userId), async (user, families) => {
+    // A blocked user or a rider whose approval was withdrawn cannot renew.
+    assertCanSignIn(user);
+    // MA-3u: a password change or reset ended this session. Tokens issued
+    // before MA-3u carry no `sv` and are refused too (one sign-in again).
+    if (decoded.sv !== sessionVersionOf(user.password)) {
+      throw new AppError(
+        httpStatus.UNAUTHORIZED,
+        'Your session has ended. Please sign in again.',
+        '',
+        SESSION_REVOKED,
+      );
+    }
+
+    // P2-SEC-1: the 2FA claim survives a refresh only while 2FA is still on
+    // (a reset by the System Administrator ends it at the next refresh).
+    const keepMfa =
+      decoded.mfa === true && (await twoFactorServices.isEnabled(user.id));
+    const jwtPayload: IJwtPayload & { sv: string; mfa?: true } = {
+      userId: user.id.toString() as string,
+      role: user.role,
+      sv: decoded.sv as string,
+      ...(keepMfa ? { mfa: true as const } : {}),
+    };
+    const accessToken = createToken(
+      jwtPayload,
+      config.jwt_access_secret as string,
+      config.jwt_access_expires_in as string,
     );
+
+    let family: string;
+    let prevJti: string | undefined;
+    if (typeof fam === 'string' && fam) {
+      const entry = families.find((f) => f.fam === fam);
+      if (!entry) throw reject('Invalid or expired refresh token');
+      if (entry.jti !== jti) {
+        // Multi-tab grace: the token this family just replaced, within 30 s
+        // of the rotation, gets an access token only (no rotation, no change).
+        if (
+          entry.prevJti &&
+          entry.prevJti === jti &&
+          typeof entry.rotatedAt === 'number' &&
+          Date.now() - entry.rotatedAt <= PREV_JTI_GRACE_MS
+        ) {
+          return { next: null, result: { accessToken } };
+        }
+        // Any other older token of a live family: assume it leaked.
+        return {
+          next: families.filter((f) => f.fam !== fam),
+          error: new AppError(
+            httpStatus.UNAUTHORIZED,
+            'Your session has ended. Please sign in again.',
+            '',
+            SESSION_REVOKED,
+          ),
+        };
+      }
+      family = fam;
+      prevJti = entry.jti;
+    } else {
+      // Issued before this change: accepted (sv matched) and moved into a
+      // family of its own, so there is no mass sign-out.
+      family = newFamilyId();
+    }
+
+    const signed = signRefreshToken(jwtPayload, family);
+
+    return {
+      next: upsertFamily(families, {
+        ...signed.entry,
+        ...(prevJti ? { prevJti, rotatedAt: Date.now() } : {}),
+      }),
+      result: { accessToken, refreshToken: signed.token },
+    };
+  });
+};
+
+// SEC-FIX-11: logout ends the family of the refresh token the client holds
+// (cookie or body). Best effort: no token, a bad token, or a token of another
+// user removes nothing (the access token alone does not name a family).
+const logout = async (userId: string, token: string | undefined) => {
+  if (!token) return;
+  let decoded;
+  try {
+    decoded = verifyToken(token, config.jwt_refresh_secret as string);
+  } catch {
+    return;
   }
-
-  // P2-SEC-1: the 2FA claim survives a refresh only while 2FA is still on
-  // (a reset by the System Administrator ends it at the next refresh).
-  const keepMfa =
-    decoded.mfa === true && (await twoFactorServices.isEnabled(user.id));
-  const jwtPayload: IJwtPayload & { sv: string; mfa?: true } = {
-    userId: user?.id?.toString() as string,
-    role: user.role,
-    sv: decoded.sv as string,
-    ...(keepMfa ? { mfa: true as const } : {}),
-  };
-
-  const accessToken = createToken(
-    jwtPayload,
-    config.jwt_access_secret as string,
-    config.jwt_access_expires_in as string,
-  );
-
-  return {
-    accessToken,
-  };
+  if (!decoded.fam || String(decoded.userId) !== String(userId)) return;
+  await removeFamily(userId, decoded.fam as string);
 };
 
 // MA-3d: Google/Apple sign-in. The identity (email) comes only from the
@@ -1031,6 +1070,7 @@ export const authServices = {
   forgotPassword,
   resetPassword,
   refreshToken,
+  logout,
   registerWithGoogle,
   registerWithApple,
 };

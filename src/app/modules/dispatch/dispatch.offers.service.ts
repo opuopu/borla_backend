@@ -19,6 +19,7 @@ import {
   countDroppedRiders,
   SEARCH_PAUSED,
 } from './dispatch.late.service';
+import { ReleaseReasonCode, releaseReasonFor } from './dispatch.releaseReason';
 
 // P1-DSP-2: sequential offers (jobs-and-dispatch "Dispatch" sections 2, 4, 5).
 // One job is offered to the best eligible rider(s) for
@@ -411,13 +412,18 @@ export const releaseRider = async (input: {
   riderId?: string;
   actor: { type: 'rider' | 'staff' | 'system'; id?: string };
   reason: string;
+  /** MA-6c0: customer-facing code; defaults from the actor. */
+  releaseCode?: ReleaseReasonCode;
 }) => {
   const now = new Date();
+  const releaseCode =
+    input.releaseCode ?? releaseReasonFor(input.actor.type, input.reason);
   const booking = await prisma.booking.findUnique({
     where: { id: input.bookingId },
     select: {
       id: true,
       userId: true,
+      jobNumber: true,
       riderId: true,
       status: true,
       riderSearchExpiresAt: true,
@@ -492,7 +498,7 @@ export const releaseRider = async (input: {
       toStatus: 'pending',
       actor: input.actor,
       reason: input.reason.slice(0, 500),
-      data: { riderId, searchStillValid: stillValid },
+      data: { riderId, searchStillValid: stillValid, releaseReason: releaseCode },
     });
     if (pause) {
       await recordJobEvent(tx, {
@@ -520,8 +526,12 @@ export const releaseRider = async (input: {
     throw new AppError(httpStatus.CONFLICT, 'The job changed; refresh and try again');
   }
 
+  // MA-6c0: reason code, pause flag and Job ID for C40/C41 (never the rider).
   emitToUser(booking.userId, 'booking:rider-released', {
     bookingId: booking.id,
+    jobNumber: booking.jobNumber ?? null,
+    reason: releaseCode,
+    paused: pause,
     searching: stillValid && !pause,
     message: pause
       ? 'Your pickup is delayed. Our team is looking into it and will arrange a rider shortly.'

@@ -10,6 +10,8 @@ export interface ICreateBooking {
   pickupLatitude: number;
   pickupLongitude: number;
   pickupAddress: string;
+  // MA-8b2 (CD-105): private directions for the assigned rider.
+  gateNote?: string | null;
   dropoffLatitude?: number;
   dropoffLongitude?: number;
   dropoffAddress?: string;

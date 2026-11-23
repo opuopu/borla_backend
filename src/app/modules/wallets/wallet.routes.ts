@@ -64,6 +64,8 @@ router.post(
   '/assign-bonus',
   upload.none(),
   auth(USER_ROLE.admin),
+  walletValidations.bonusIdempotencyKey,
+  validateRequest(walletValidations.bonusSend),
   walletControllers.assignBonusToRider,
 );
 

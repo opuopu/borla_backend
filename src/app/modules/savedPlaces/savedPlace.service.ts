@@ -27,6 +27,7 @@ const createSavedPlace = async (userId: string, payload: ICreateSavedPlace) => {
       placeName: payload.placeName,
       address: payload.address,
       location,
+      gateNote: payload.gateNote ?? null,
     },
   });
 
@@ -86,6 +87,8 @@ const updateSavedPlace = async (
   if (payload.placeTitle) updateData.placeTitle = payload.placeTitle;
   if (payload.placeName) updateData.placeName = payload.placeName;
   if (payload.address) updateData.address = payload.address;
+  // MA-8b2: null clears the note; undefined leaves it unchanged.
+  if (payload.gateNote !== undefined) updateData.gateNote = payload.gateNote;
 
   // Update location if coordinates are provided
   if (payload.latitude !== undefined && payload.longitude !== undefined) {

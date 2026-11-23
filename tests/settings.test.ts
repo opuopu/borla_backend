@@ -440,7 +440,7 @@ describe('governance classes', () => {
   it('classifies every key, and money-valued keys are never technical', () => {
     for (const key of SETTING_KEYS) {
       const cls = SETTING_GOVERNANCE[key];
-      expect(['pricing', 'money', 'dispatch', 'technical']).toContain(cls);
+      expect(['pricing', 'money', 'dispatch', 'security', 'technical']).toContain(cls);
       const unit = SETTINGS[key].unit;
       if (unit === 'pesewas' || unit === 'basis_points') expect(cls).not.toBe('technical');
     }
@@ -464,7 +464,7 @@ describe('governance classes', () => {
       'app.minimumVersion.android',
       'app.minimumVersion.ios',
       'app.storeUrl.ios',
-      'security.staffTwoFactorEnforced',
+      'hazard.customerGuidance',
       'support.duplicate.windowHours',
       'support.email',
       'support.firstResponseTargetMinutes',

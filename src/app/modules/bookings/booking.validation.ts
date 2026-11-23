@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { gateNoteField } from '../../utils/gateNote';
 
 export const historyPageQuerySchema = z
   .object({
@@ -47,12 +48,45 @@ const estimatePriceZodSchema = z.object({
   }),
 });
 
+// MA-8f: GET /:id/revised-quote/preview?bagCount=
+const revisedQuotePreviewZodSchema = z.object({
+  params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid booking id') }),
+  query: z.object({ bagCount: bagCountField }),
+});
+
 const revisedQuoteZodSchema = z.object({
   params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid booking id') }),
   body: z.object({
     bagCount: bagCountField,
     reason: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(500),
   }),
+});
+
+// MA-6b0 (CD-32): rider hazardous-waste report. Photos (1-5) come from the upload.
+export const HAZARD_TYPES = ['medical', 'chemical', 'batteries', 'flammable', 'other'] as const;
+const hazardousReportZodSchema = z.object({
+  params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid booking id') }),
+  body: z
+    .object({
+      type: z.enum(HAZARD_TYPES),
+      note: z.string().trim().max(500, 'The note can be at most 500 characters').optional(),
+    })
+    .refine(b => b.type !== 'other' || !!b.note, {
+      message: 'Describe the hazard when the type is "other"',
+      path: ['note'],
+    }),
+});
+
+// MA-6a0 (CD-37): the customer switches a cash job to MoMo.
+const paymentMethodSwitchZodSchema = z.object({
+  params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid booking id') }),
+  body: z.object({ method: z.literal('hubtel') }),
+});
+
+// MA-9a (CD-100): the assigned rider reports the customer cannot pay cash.
+const cashUnavailableZodSchema = z.object({
+  params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid booking id') }),
+  body: z.object({ note: z.string().trim().max(300).optional() }).optional(),
 });
 
 const bookingIdParamZodSchema = z.object({
@@ -66,10 +100,24 @@ const decideQuoteZodSchema = z.object({
   }),
 });
 
+// Stored form ("public/uploads/waste-images/x.png") or request form
+// ("/uploads/waste-images/x.png"); one safe file name, no "..", no scheme.
+// Limited to the waste-images folder so a customer cannot attach another
+// folder's file (e.g. a KYC card, whose links the API signs) to a booking.
+const wasteImagePath = z
+  .string()
+  .max(300)
+  .regex(
+    /^\/?(?:public\/)?uploads\/waste-images\/[A-Za-z0-9._-]+$/,
+    'Invalid waste image path',
+  )
+  .refine(v => !v.includes('..'), 'Invalid waste image path');
+
 const createBookingZodSchema = z.object({
   body: z.object({
     wasteCategory: z.enum(['organic', 'metal', 'plastic', 'general', 'paper']),
-    wasteImages: z.array(z.string()).optional().default([]),
+    // SEC-FIX-3: only this server's own waste-image upload paths.
+    wasteImages: z.array(wasteImagePath).max(5).optional().default([]),
     // MA-1b: the bag app sends only `bagCount`; the legacy bin/kg fields are
     // optional and the server fills them (binQuantity = bags, wasteSize =
     // bags x pricing.standardBagMaxWeightKg). One of bagCount/binQuantity is
@@ -109,6 +157,8 @@ const createBookingZodSchema = z.object({
         'Pickup longitude must be between -180 and 180',
       ),
     pickupAddress: z.string().nonempty('Pickup address is required'),
+    // MA-8b2 (CD-105): private directions for the assigned rider.
+    gateNote: gateNoteField,
     dropoffLatitude: z
       .union([z.number(), z.string()])
       .transform(val => {
@@ -335,6 +385,10 @@ const processPaymentZodSchema = z.object({
 
 export const bookingValidations = {
   revisedQuoteZodSchema,
+  revisedQuotePreviewZodSchema,
+  hazardousReportZodSchema,
+  paymentMethodSwitchZodSchema,
+  cashUnavailableZodSchema,
   decideQuoteZodSchema,
   bookingIdParamZodSchema,
   estimatePriceZodSchema,

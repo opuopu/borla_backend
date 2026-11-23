@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken';
 
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
-  default: { user: { findFirst: jest.fn(), findUnique: jest.fn() } },
+  default: { user: { updateMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn() } },
 }));
 
 import prisma from '@app/shared/prisma';
@@ -38,7 +38,8 @@ const post = () => request(app).post('/api/v1/auth/refresh-token');
 const expectAccessTokenFor = (res: request.Response, userId: string) => {
   expect(res.status).toBe(200);
   expect(res.body.success).toBe(true);
-  expect(Object.keys(res.body.data)).toEqual(['accessToken']);
+  // SEC-FIX-11: the response now also carries the rotated refresh token.
+  expect(Object.keys(res.body.data).sort()).toEqual(['accessToken', 'refreshToken']);
   const decoded = jwt.verify(
     res.body.data.accessToken,
     process.env.JWT_ACCESS_SECRET!,
@@ -54,6 +55,7 @@ const expectRejected = (res: request.Response, status = 401) => {
 
 describe('POST /auth/refresh-token', () => {
   beforeEach(() => {
+  (prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
     findUnique.mockImplementation(async ({ where }: { where: { id: string } }) =>
       account({ id: where.id }),
     );

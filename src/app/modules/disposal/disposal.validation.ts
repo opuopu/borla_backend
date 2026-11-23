@@ -44,6 +44,25 @@ const evidenceZodSchema = z.object({
     .passthrough(),
 });
 
+// MA-6d0: extra photo on a flagged trip (GPS fix as for the first photo).
+const extraEvidenceZodSchema = z.object({
+  params: idParam,
+  body: z
+    .object({ ...fix, capturedAt: isoTime })
+    .passthrough(),
+});
+
+// MA-6d0: appeal of a flag. Multipart: statement, optional bookingId, photos 0-3.
+const appealZodSchema = z.object({
+  params: idParam,
+  body: z
+    .object({
+      statement: z.string().trim().min(10).max(1000),
+      bookingId: objectId.optional(),
+    })
+    .strict(),
+});
+
 const idParamZodSchema = z.object({ params: idParam });
 
 const listTripsZodSchema = z.object({
@@ -90,6 +109,8 @@ export const disposalValidations = {
   startTripZodSchema,
   arriveZodSchema,
   evidenceZodSchema,
+  extraEvidenceZodSchema,
+  appealZodSchema,
   idParamZodSchema,
   listTripsZodSchema,
   verifyZodSchema,

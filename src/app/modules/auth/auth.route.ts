@@ -8,6 +8,10 @@ import { authValidations } from './auth.validation';
 import fileUpload from '../../middleware/fileUpload';
 import parseData from '../../middleware/parseData';
 import extractFilePaths from '../../middleware/extractFilePaths';
+import {
+  resetRequestEmailLimiter,
+  resetRequestIpLimiter,
+} from '../../middleware/security';
 
 import { twoFactorRoutes } from './twofactor.route';
 import { twoFactorValidations } from './twofactor.validation';
@@ -95,8 +99,11 @@ router.patch(
 
 router.patch(
   '/forgot-password',
+  resetRequestIpLimiter,
   upload.none(),
   validateRequest(authValidations.forgotPasswordZodSchema),
+  // K32: after validation, which normalises the email.
+  resetRequestEmailLimiter,
   authControllers.forgotPassword,
 );
 

@@ -1,8 +1,15 @@
 // P0-SEC-4 (K14, K29): HTTP hardening shared by the REST app and Socket.IO.
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import rateLimit, {
+  MemoryStore,
+  RateLimitExceededEventHandler,
+} from 'express-rate-limit';
+import type { Request } from 'express';
+import httpStatus from 'http-status';
+import AppError from '../error/AppError';
 import { CorsOptions } from 'cors';
 import config from '../config';
+import { getRequestId } from '../utils/requestContext';
 
 const toInt = (value: string | undefined, fallback: number) => {
   const n = Number(value);
@@ -45,6 +52,8 @@ export const corsOptions = (): CorsOptions => ({
   origin: corsOrigin(),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  // MA-9b: the dashboard may read the request id of a failed call.
+  exposedHeaders: ['X-Request-Id', 'X-Correlation-Id'],
 });
 
 export const helmetMiddleware = helmet({
@@ -64,7 +73,11 @@ export const apiRateLimiter = rateLimit({
   limit: toInt(config.rate_limit_per_minute, 300),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  message: { success: false, message: 'Too many requests, slow down' },
+  message: () => ({
+    success: false,
+    message: 'Too many requests, slow down',
+    requestId: getRequestId(),
+  }),
 });
 
 // Login, signup, OTP and password-reset endpoints: brute-force protection.
@@ -73,10 +86,11 @@ export const authRateLimiter = rateLimit({
   limit: toInt(config.auth_rate_limit_per_15_min, 10),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  message: {
+  message: () => ({
     success: false,
     message: 'Too many attempts, please try again in 15 minutes',
-  },
+    requestId: getRequestId(),
+  }),
 });
 
 export const AUTH_LIMITED_PATHS = [
@@ -89,3 +103,52 @@ export const AUTH_LIMITED_PATHS = [
   '/api/v1/otp/verify-otp',
   '/api/v1/otp/resend-otp',
 ];
+
+// K32 / CD-98: password-reset requests (PATCH /auth/forgot-password).
+// Operational values (not business rules): change here if support needs it.
+// In-memory like the limiters above, so per pod until the Redis store lands.
+export const RESET_REQUESTS_PER_EMAIL_PER_HOUR = 5;
+export const RESET_REQUESTS_PER_IP_PER_HOUR = 20;
+export const TOO_MANY_RESET_REQUESTS = 'TOO_MANY_RESET_REQUESTS';
+
+// Exposed so tests can clear the counters.
+export const resetRequestStores = {
+  ip: new MemoryStore(),
+  email: new MemoryStore(),
+};
+
+const rejectResetRequest: RateLimitExceededEventHandler = (
+  _req,
+  _res,
+  next,
+) =>
+  next(
+    new AppError(
+      httpStatus.TOO_MANY_REQUESTS,
+      'Too many reset requests. Please try again later',
+      '',
+      TOO_MANY_RESET_REQUESTS,
+    ),
+  );
+
+/** Per client IP; runs before body validation. */
+export const resetRequestIpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: RESET_REQUESTS_PER_IP_PER_HOUR,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  store: resetRequestStores.ip,
+  handler: rejectResetRequest,
+});
+
+/** Per email; runs after validation, which lower-cases `body.email`. */
+export const resetRequestEmailLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: RESET_REQUESTS_PER_EMAIL_PER_HOUR,
+  standardHeaders: false,
+  legacyHeaders: false,
+  store: resetRequestStores.email,
+  keyGenerator: (req: Request) =>
+    `reset-email:${String(req.body?.email ?? '').toLowerCase()}`,
+  handler: rejectResetRequest,
+});

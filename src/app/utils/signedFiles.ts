@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { NextFunction, Request, Response } from 'express';
 import config from '../config';
+import { getRequestId } from './requestContext';
 
 const PROTECTED_FOLDERS = ['ghana-cards'];
 
@@ -73,7 +74,11 @@ export const verifySignedRequest = (
 // Mount before express.static.
 export const protectUploads = (req: Request, res: Response, next: NextFunction) => {
   if (verifySignedRequest(req.path, req.query.exp, req.query.sig)) return next();
-  res.status(401).json({ success: false, message: 'File link is missing or expired' });
+  res.status(401).json({
+    success: false,
+    message: 'File link is missing or expired',
+    requestId: getRequestId(),
+  });
 };
 
 // Signs every protected path inside a response payload (plain objects and

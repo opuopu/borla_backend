@@ -22,6 +22,21 @@ type Actor = { type: 'rider' | 'system'; id?: string };
 const retryWindowMs = async () =>
   ((await settingsServices.resolveSetting('payment.momoRetryMinutes')).value as number) * 60_000;
 
+/**
+ * CD-52 retry window start: the later of the pickup and the last payment-method
+ * switch, so a cash -> MoMo switch after pickup (MA-9a rider report, or the
+ * customer) still gets the full window from the switch.
+ */
+export const momoRetryAnchor = (b: {
+  garbageCollectedAt?: Date | null;
+  paymentMethodChangedAt?: Date | null;
+  updatedAt: Date;
+}): Date => {
+  const collected = b.garbageCollectedAt ?? b.updatedAt;
+  const switched = b.paymentMethodChangedAt;
+  return switched && switched.getTime() > collected.getTime() ? switched : collected;
+};
+
 /** Moves the job to payment_collected and allocates it on the ledger. */
 export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
   if (!booking.riderId) throw new AppError(httpStatus.CONFLICT, 'No rider on this job');
@@ -37,7 +52,7 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
   if (paidOnline) method = 'momo';
   else if (cashDeclared) method = 'cash';
   else {
-    const since = booking.garbageCollectedAt ?? booking.updatedAt;
+    const since = momoRetryAnchor(booking);
     const waitMs = since.getTime() + (await retryWindowMs()) - Date.now();
     if (booking.paymentMethod !== 'hubtel' || waitMs > 0) {
       throw new AppError(
@@ -163,6 +178,12 @@ export const processMomoRetryExpiry = async () => {
         paymentMethod: 'hubtel',
         garbageCollectedAt: { lte: cutoff },
         riderId: { not: null },
+        // A switch to MoMo after pickup restarts the window (momoRetryAnchor).
+        OR: [
+          { paymentMethodChangedAt: null },
+          { paymentMethodChangedAt: { isSet: false } },
+          { paymentMethodChangedAt: { lte: cutoff } },
+        ],
       },
       take: 50,
     });

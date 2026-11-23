@@ -189,8 +189,10 @@ describe('GET /wallets/me/payout-options', () => {
       withdrawnTodayPesewas: 3000,
       remainingTodayPesewas: 197000,
       topUpMinimumPesewas: 100,
-      extraWithdrawalFeePesewas: 150,
+      payoutScheduledTime: null,
     });
+    // CD-108: the never-charged extra withdrawal fee is not returned.
+    expect(res.body.data).not.toHaveProperty('extraWithdrawalFeePesewas');
   });
 });
 

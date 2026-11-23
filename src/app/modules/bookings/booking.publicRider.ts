@@ -1,3 +1,6 @@
+import prisma from '../../shared/prisma';
+import { splitForBooking } from '../ledger/ledger.postings';
+
 // MA-1z: what a customer may see about the rider on their booking.
 // Never email or other account fields. Phone and live location are only
 // returned while the job is still open (the app calls and tracks the rider);
@@ -170,6 +173,93 @@ export const riderJobFigures = (b: {
   estimatedDistanceKm:
     typeof b.estimatedDistance === 'number' ? b.estimatedDistance : null,
 });
+
+// MA-8f: read-only price split for the rider (offer card, open-job row, cash
+// confirm and MoMo wait). Before allocation it uses the versioned commission
+// (rate fixed on the job's quote, else the current setting; CD-01, CD-33,
+// CD-51) through `splitForBooking`, the same function `allocateJob` posts
+// with; once the job is allocated it is read from the posted allocation row.
+// `owedPesewas` = commission + tax, what a cash rider owes (as allocateJob).
+// Integer pesewas; no ledger or wallet write. All null for a legacy job
+// without `pricePesewas` (the Float price is never converted) or on any error.
+export type RiderPriceSplit = {
+  pricePesewas: number | null;
+  commissionPesewas: number | null;
+  taxPesewas: number | null;
+  owedPesewas: number | null;
+  riderKeepsPesewas: number | null;
+  commissionBps: number | null;
+};
+
+export const EMPTY_PRICE_SPLIT: RiderPriceSplit = {
+  pricePesewas: null,
+  commissionPesewas: null,
+  taxPesewas: null,
+  owedPesewas: null,
+  riderKeepsPesewas: null,
+  commissionBps: null,
+};
+
+type PostedSplitRow = {
+  status: string;
+  grossPesewas: number;
+  taxPesewas: number;
+  commissionPesewas: number;
+  riderSharePesewas: number;
+  commissionBps: number;
+};
+
+const idOf = (v: unknown): string | null => {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && typeof (v as { $oid?: unknown }).$oid === 'string') {
+    return (v as { $oid: string }).$oid;
+  }
+  return null;
+};
+
+export const riderPriceSplit = async (
+  b: { pricePesewas?: number | null; quoteId?: unknown },
+  posted?: PostedSplitRow | null,
+): Promise<RiderPriceSplit> => {
+  try {
+    if (posted && posted.status === 'allocated') {
+      return {
+        pricePesewas: posted.grossPesewas,
+        commissionPesewas: posted.commissionPesewas,
+        taxPesewas: posted.taxPesewas,
+        owedPesewas: posted.commissionPesewas + posted.taxPesewas,
+        riderKeepsPesewas: posted.riderSharePesewas,
+        commissionBps: posted.commissionBps,
+      };
+    }
+    if (typeof b.pricePesewas !== 'number') return { ...EMPTY_PRICE_SPLIT };
+    const split = await splitForBooking(prisma, {
+      pricePesewas: b.pricePesewas,
+      quoteId: idOf(b.quoteId),
+    });
+    return {
+      pricePesewas: split.grossPesewas,
+      commissionPesewas: split.commissionPesewas,
+      taxPesewas: split.taxPesewas,
+      owedPesewas: split.commissionPesewas + split.taxPesewas,
+      riderKeepsPesewas: split.riderSharePesewas,
+      commissionBps: split.commissionBps,
+    };
+  } catch (error) {
+    // Display only: never fail an offer, a list or a job read because of it.
+    console.error('Rider price split failed:', (error as Error)?.name);
+    return { ...EMPTY_PRICE_SPLIT };
+  }
+};
+
+// MA-8f (MA-1z2): the customer as an offered (not yet assigned) rider sees
+// them: name and photo only, never email or phone.
+export const toCustomerViewForOffer = (
+  customer: { id?: string | null; name?: string | null; profilePicture?: string | null } | null | undefined,
+) =>
+  customer
+    ? { id: customer.id ?? null, name: customer.name ?? null, profilePicture: customer.profilePicture ?? null }
+    : null;
 
 export type PaymentStatus =
   | 'unpaid'

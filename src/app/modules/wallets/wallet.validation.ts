@@ -56,4 +56,45 @@ const withdrawChannel = (req: Request, _res: Response, next: NextFunction) => {
   next();
 };
 
-export const walletValidations = { topUp, withdrawChannel };
+// SEC-FIX-7 (provisional): no settings key for a bonus ceiling exists yet, so
+// one send is capped at GHS 1,000 until the owner sets a rule.
+export const BONUS_MAX_PESEWAS = 100_000;
+
+const bonusSend = z.object({
+  body: z
+    .object({
+      riderId: z.string().regex(/^[0-9a-fA-F]{24}$/, 'riderId must be an id'),
+      amountPesewas: z
+        .number({ error: 'amountPesewas must be a number' })
+        .int('amountPesewas must be a whole number of pesewas')
+        .positive('amountPesewas must be positive')
+        .max(BONUS_MAX_PESEWAS, `amountPesewas must be at most ${BONUS_MAX_PESEWAS}`),
+      reason: z.string().trim().min(1).max(200),
+    })
+    .strict(),
+});
+
+/** Bonus send needs an Idempotency-Key header (8-100 chars); read it from res.locals.idempotencyKey. */
+const bonusIdempotencyKey = (req: Request, res: Response, next: NextFunction) => {
+  const header = req.headers['idempotency-key'];
+  const parsed = z
+    .string()
+    .trim()
+    .min(8)
+    .max(100)
+    .safeParse(Array.isArray(header) ? header[0] : header);
+  if (!parsed.success) {
+    return next(
+      new AppError(
+        httpStatus.BAD_REQUEST,
+        'Idempotency-Key header is required (8 to 100 characters)',
+        '',
+        'IDEMPOTENCY_KEY_REQUIRED',
+      ),
+    );
+  }
+  res.locals.idempotencyKey = parsed.data;
+  next();
+};
+
+export const walletValidations = { topUp, withdrawChannel, bonusSend, bonusIdempotencyKey };

@@ -8,7 +8,7 @@ import { USER_ROLE } from '../users/user.constants';
 import { requirePermission } from '../access/access.middleware';
 import { disposalControllers } from './disposal.controller';
 import { disposalValidations } from './disposal.validation';
-import { EVIDENCE_MAX_BYTES } from './disposal.constants';
+import { EVIDENCE_MAX_BYTES, MAX_APPEAL_PHOTOS } from './disposal.constants';
 
 const router = Router();
 const VIEW = requirePermission('disposal.evidence:view', 'jobs.view:view');
@@ -24,6 +24,16 @@ const upload = multer({
     const pdf =
       file.fieldname === 'receipt' && file.mimetype === 'application/pdf';
     if (image || pdf) return cb(null, true);
+    cb(new AppError(httpStatus.BAD_REQUEST, 'Unsupported file type'));
+  },
+});
+
+// Appeal photos: images only, up to 3 of 5 MB each.
+const appealUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: EVIDENCE_MAX_BYTES, files: MAX_APPEAL_PHOTOS },
+  fileFilter: (_req, file, cb) => {
+    if (/^image\/(png|jpe?g|webp)$/.test(file.mimetype)) return cb(null, true);
     cb(new AppError(httpStatus.BAD_REQUEST, 'Unsupported file type'));
   },
 });
@@ -57,6 +67,22 @@ router.post(
   ]),
   validateRequest(disposalValidations.evidenceZodSchema),
   disposalControllers.submitEvidence,
+);
+// MA-6d0: extra photo while flagged; never clears a flag or releases a hold.
+router.post(
+  '/:id/extra-evidence',
+  auth(USER_ROLE.rider),
+  upload.fields([{ name: 'photo', maxCount: 1 }]),
+  validateRequest(disposalValidations.extraEvidenceZodSchema),
+  disposalControllers.addEvidence,
+);
+// MA-6d0: appeal a flag (statement 10-1000 chars, up to 3 photos).
+router.post(
+  '/:id/appeal',
+  auth(USER_ROLE.rider),
+  appealUpload.array('photos', MAX_APPEAL_PHOTOS),
+  validateRequest(disposalValidations.appealZodSchema),
+  disposalControllers.appeal,
 );
 router.patch(
   '/:id/complete',

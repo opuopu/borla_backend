@@ -26,11 +26,8 @@ const deputyZodSchema = z.object({
 
 const twoFactorResetZodSchema = z.object({
   params: z.object({ userId: objectId }),
-  body: z
-    .object({ reason: z.string().trim().min(5).max(500).optional() })
-    .strict()
-    .optional()
-    .default({}),
+  // SEC-FIX-4: a reason is always required (at least 10 characters).
+  body: z.object({ reason: z.string().trim().min(10).max(500) }).strict(),
 });
 
 export const accessValidations = {

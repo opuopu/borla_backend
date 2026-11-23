@@ -181,7 +181,7 @@ const assignProfiles = async (
   if (touchesPrivileged && !viaApproval && !actorAccess?.isFounder) {
     throw new AppError(
       httpStatus.FORBIDDEN,
-      'Granting or removing FND, FAP or SYS needs an approval request (admin.privileged_profile)',
+      'Granting or removing FND, FAP, SYS or FAN needs an approval request (admin.privileged_profile)',
     );
   }
 

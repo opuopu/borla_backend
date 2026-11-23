@@ -134,6 +134,13 @@ router.patch(
 
 // P1-PRC-1: revised quotation at the door (rider re-counts in standard bags,
 // with up to 5 photos); the customer accepts or rejects it.
+// MA-8f (R16): read-only price of a re-count, same unit price as the quote in force.
+router.get(
+  '/:id/revised-quote/preview',
+  auth(USER_ROLE.rider),
+  validateRequest(bookingValidations.revisedQuotePreviewZodSchema),
+  bookingControllers.previewRevisedQuote,
+);
 router.post(
   '/:id/revised-quote',
   auth(USER_ROLE.rider),
@@ -159,6 +166,36 @@ router.patch(
   auth(USER_ROLE.rider),
   validateRequest(bookingValidations.decideQuoteZodSchema),
   bookingControllers.withdrawRevisedQuote,
+);
+// MA-6a0 (CD-37): the customer switches a cash job to MoMo (Hubtel) before paying.
+router.patch(
+  '/:id/payment-method',
+  auth(USER_ROLE.user, USER_ROLE.institute),
+  validateRequest(bookingValidations.paymentMethodSwitchZodSchema),
+  bookingControllers.switchPaymentMethod,
+);
+// MA-9a (CD-100, provisional): the assigned rider reports the customer cannot pay cash;
+// the job switches to MoMo and the customer is told to pay.
+router.patch(
+  '/:id/cash-unavailable',
+  auth(USER_ROLE.rider),
+  validateRequest(bookingValidations.cashUnavailableZodSchema),
+  bookingControllers.reportCashUnavailable,
+);
+// MA-6b0 (CD-32): the rider reports hazardous waste at the pickup (1-5 photos); the job is
+// cancelled without a fee or penalty. Customer, rider or staff read it back.
+router.post(
+  '/:id/hazardous-report',
+  auth(USER_ROLE.rider),
+  upload.array('photos', 5),
+  validateRequest(bookingValidations.hazardousReportZodSchema),
+  bookingControllers.reportHazard,
+);
+router.get(
+  '/:id/hazardous-report',
+  auth(...ALL_ROLES),
+  validateRequest(bookingValidations.bookingIdParamZodSchema),
+  bookingControllers.getHazardReport,
 );
 router.get(
   '/:id/quotes',

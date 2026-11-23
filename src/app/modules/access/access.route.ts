@@ -3,8 +3,13 @@ import httpStatus from 'http-status';
 import validateRequest from '../../middleware/validateRequest';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { getAccess, requirePermission, resolveStaffAccess } from './access.middleware';
-import { twoFactorServices } from '../auth/twofactor.service';
+import {
+  assertTwoFactorSession,
+  getAccess,
+  requirePermission,
+  resolveStaffAccess,
+} from './access.middleware';
+import { twoFactorResetServices } from './access.twoFactorReset';
 import { accessServices } from './access.service';
 import { accessValidations } from './access.validation';
 
@@ -79,22 +84,36 @@ router.put(
 );
 
 // P2-SEC-1: lost device. SYS clears another user's 2FA (never their own).
+// SEC-FIX-4: reason required; a target with money or approval power is reset
+// only through an approved `admin.2fa_reset` request (answers 202).
 router.post(
   '/staff/:userId/2fa-reset',
   requirePermission('admin.staff:do'),
   validateRequest(accessValidations.twoFactorResetZodSchema),
   catchAsync(async (req: Request, res: Response) => {
-    const result = await twoFactorServices.reset(
+    const result = await twoFactorResetServices.requestReset(
       String(req.params.userId),
+      req.body.reason,
       actorOf(req),
       getAccess(res),
-      req.body?.reason,
+      { assertTwoFactor: () => assertTwoFactorSession(req) },
     );
+    if (result.mode === 'approval') {
+      sendResponse(res, {
+        statusCode: httpStatus.ACCEPTED,
+        success: true,
+        message: result.created
+          ? 'Approval request created: the Founder must approve this 2FA reset'
+          : 'An approval request for this 2FA reset is already pending',
+        data: { approvalRequired: true, enabled: true, request: result.request },
+      });
+      return;
+    }
     sendResponse(res, {
       statusCode: httpStatus.OK,
       success: true,
       message: 'Two-factor authentication reset',
-      data: result,
+      data: { approvalRequired: false, enabled: result.enabled },
     });
   }),
 );

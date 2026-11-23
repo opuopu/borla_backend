@@ -5,11 +5,12 @@ jest.mock('@app/shared/prisma', () => {
   const db: any = {
     user: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn() },
     booking: { findMany: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() },
+    disposalTripEvidence: { findMany: jest.fn() },
     disposalTrip: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
     station: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), count: jest.fn() },
     wallet: { findMany: jest.fn() },
     ledgerAccount: { findMany: jest.fn() },
-    paymentAllocation: { groupBy: jest.fn() },
+    paymentAllocation: { groupBy: jest.fn(), findMany: jest.fn() },
     systemSetting: { findMany: jest.fn() },
   };
   return { __esModule: true, default: db };
@@ -43,11 +44,15 @@ beforeEach(() => {
   db.wallet.findMany.mockResolvedValue([]);
   db.ledgerAccount.findMany.mockResolvedValue([]);
   db.paymentAllocation.groupBy.mockResolvedValue([]);
+  db.paymentAllocation.findMany.mockResolvedValue([]);
+  db.disposalTripEvidence.findMany.mockResolvedValue([]);
+  db.booking.findMany.mockResolvedValue([]);
+  db.station.findUnique.mockResolvedValue({ name: 'Spintex' });
 });
 
 describe('active trip', () => {
   it('includes verified trips that are not resumed yet', async () => {
-    db.disposalTrip.findFirst.mockResolvedValue({ id: TRIP, status: 'verified' });
+    db.disposalTrip.findFirst.mockResolvedValue({ id: TRIP, status: 'verified', bookingIds: [], stationId: STATION });
     await disposalServices.getMyActiveTrip(RIDER);
     const where = db.disposalTrip.findFirst.mock.calls[0][0].where;
     expect(where.riderId).toBe(RIDER);
@@ -61,7 +66,7 @@ describe('active trip', () => {
 
 describe('own trip read', () => {
   it('returns the rider own trip and 404s otherwise', async () => {
-    db.disposalTrip.findUnique.mockResolvedValue({ id: TRIP, riderId: RIDER });
+    db.disposalTrip.findUnique.mockResolvedValue({ id: TRIP, riderId: RIDER, status: 'verified', bookingIds: [], stationId: STATION });
     await expect(disposalServices.getMyTrip(TRIP, RIDER)).resolves.toMatchObject({ id: TRIP });
     await expect(disposalServices.getMyTrip(TRIP, OTHER)).rejects.toMatchObject({ statusCode: 404 });
     db.disposalTrip.findUnique.mockResolvedValue(null);

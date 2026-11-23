@@ -18,6 +18,8 @@ import { recordJobEvent } from '../jobEvents/jobEvent.service';
 import { ledgerTransaction } from '../ledger/ledger.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { refundServices } from '../refunds/refund.service';
+import { describeError } from '../../utils/safeLog';
+import { notePaymentMethodSwitch } from '../bookings/booking.paymentMethod';
 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
@@ -62,7 +64,7 @@ const settleOnlineBookingPayment = async (
     where: { reference },
     include: {
       booking: {
-        select: { id: true, userId: true, riderId: true, jobNumber: true },
+        select: { id: true, userId: true, riderId: true, jobNumber: true, paymentMethod: true },
       },
     },
   });
@@ -81,7 +83,8 @@ const settleOnlineBookingPayment = async (
   const booking = txn.booking;
   const now = new Date();
 
-  return ledgerTransaction(async tx => {
+  let firstPayment = false;
+  const result = await ledgerTransaction(async tx => {
     const moved = await tx.transaction.updateMany({
       where: { id: txn.id, status: txn.status },
       data: {
@@ -196,8 +199,20 @@ const settleOnlineBookingPayment = async (
       actor: { type: 'system' },
       data: { transactionId: txn.id, amountPesewas },
     });
+    firstPayment = true;
     return { ...base, credited: true };
   });
+  // MA-6a0 (CD-37): a cash job paid online keeps its original method. Written
+  // after the money commit, best effort: audit metadata must never roll back
+  // a settled payment.
+  if (firstPayment && booking.paymentMethod === 'cash') {
+    try {
+      await notePaymentMethodSwitch(prisma, booking.id, 'cash', now);
+    } catch (error) {
+      console.error('Original payment method not recorded:', describeError(error));
+    }
+  }
+  return result;
 };
 
 export const paymentSettlement = { settleOnlineBookingPayment };

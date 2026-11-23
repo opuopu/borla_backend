@@ -25,6 +25,8 @@ export const JOB_EVENT = {
   quoteWithdrawn: 'job.quote_withdrawn',
   quoteExpired: 'job.quote_expired',
   cashDeclared: 'job.cash_declared',
+  // MA-6a0 (CD-37): the customer switched a cash job to MoMo before paying.
+  paymentMethodChanged: 'job.payment_method_changed',
   paidOnline: 'job.paid_online',
   // A payment that arrived after the job was already paid or cancelled
   // (recorded, not credited; Finance refunds it).
@@ -54,6 +56,9 @@ export const JOB_EVENT = {
   customerReceivableOpened: 'job.customer_receivable_opened',
   refundRequested: 'job.refund_requested',
   cancelled: 'job.cancelled',
+  // MA-6b0 (CD-32): the rider reported hazardous waste; the job is cancelled
+  // without a fee or rider penalty (the job status event is part of this one).
+  hazardousReported: 'job.hazardous_reported',
   deleted: 'job.deleted',
   // Legacy generic transitions (PATCH /bookings/:id/status, start-collection,
   // arrived-dropoff, request-payment); replaced by the transition table.

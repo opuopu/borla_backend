@@ -99,7 +99,7 @@ describe('inboundEmail', () => {
   });
 
   it('threads a tagged reply onto the case', async () => {
-    db.supportCase.findUnique.mockResolvedValue({ id: 'c1', status: 'investigating' });
+    db.supportCase.findUnique.mockResolvedValue({ id: 'c1', status: 'investigating', requesterEmail: 'ama@example.com' });
     const r = await supportInboxServices.inboundEmail({ ...mail, subject: 'Re: [BB-SC-261114-AB12CD] Help' });
     expect(db.supportCase.findUnique).toHaveBeenCalledWith({ where: { caseNumber: 'SC-261114-AB12CD' } });
     expect(r).toMatchObject({ caseId: 'c1', created: false });
@@ -111,10 +111,10 @@ describe('inboundEmail', () => {
     expect(db.supportCase.create).not.toHaveBeenCalled();
   });
 
-  it('opens an email case, linked to the user by email', async () => {
+  it('opens an email case, linked to the user by email when SPF and DKIM passed', async () => {
     db.user.findFirst.mockResolvedValue({ id: 'user1', role: 'user', zoneId: null });
     db.supportCase.create.mockResolvedValue({ id: 'c2' });
-    const r = await supportInboxServices.inboundEmail(mail);
+    const r = await supportInboxServices.inboundEmail({ ...mail, authenticationResults: 'mx; spf=pass; dkim=pass' });
     expect(r).toMatchObject({ caseId: 'c2', created: true });
     expect(db.supportCase.create.mock.calls[0][0].data).toMatchObject({
       channel: 'email',

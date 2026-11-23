@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { newPasswordSchema } from '../../utils/passwordPolicy';
 export const optionalEmail = z.preprocess(
   value =>
     typeof value === 'string' ? value.trim().toLowerCase() || undefined : value,
@@ -53,10 +54,8 @@ const signupZodSchema = z
         wasteCapacity: z.coerce.number().finite().positive().optional(),
         // MA-0s: the rider agreed to the Safety & Sanitation Toolkit before the form.
         safetyToolkitAccepted: z.boolean().optional(),
-        password: z
-          .string()
-          .nonempty('Password is required')
-          .min(6, 'Password must be at least 6 characters'),
+        // K33 / CD-99: shared password rule.
+        password: newPasswordSchema('Password is required'),
         confirmPassword: z.string().nonempty('Confirm password is required'),
       })
       .refine(data => !!(data.email || data.phoneNumber), {
@@ -143,10 +142,7 @@ const changePasswordZodSchema = z.object({
   body: z
     .object({
       oldPassword: z.string().nonempty('Old password is required'),
-      newPassword: z
-        .string()
-        .nonempty('New password is required')
-        .min(6, 'Password must be at least 6 characters'),
+      newPassword: newPasswordSchema('New password is required'),
       confirmPassword: z.string().nonempty('Confirm password is required'),
     })
     .refine(data => data.newPassword === data.confirmPassword, {
@@ -157,20 +153,19 @@ const changePasswordZodSchema = z.object({
 
 const forgotPasswordZodSchema = z.object({
   body: z.object({
-    email: z
-      .string()
-      .nonempty('Email is required')
-      .email('Invalid email format'),
+    // K32: normalised so the per-email reset limit cannot be dodged by case.
+    email: z.preprocess(
+      value =>
+        typeof value === 'string' ? value.trim().toLowerCase() : value,
+      z.string().nonempty('Email is required').email('Invalid email format'),
+    ),
   }),
 });
 
 const resetPasswordZodSchema = z.object({
   body: z
     .object({
-      newPassword: z
-        .string()
-        .nonempty('New password is required')
-        .min(6, 'Password must be at least 6 characters'),
+      newPassword: newPasswordSchema('New password is required'),
       confirmPassword: z.string().nonempty('Confirm password is required'),
     })
     .refine(data => data.newPassword === data.confirmPassword, {

@@ -5,6 +5,7 @@ import validateRequest from '../../middleware/validateRequest';
 import { USER_ROLE } from '../users/user.constants';
 import { placesValidation } from './places.validation';
 import { placesController } from './places.controller';
+import { getRequestId } from '../../utils/requestContext';
 
 const router = Router();
 
@@ -25,7 +26,11 @@ const perUserLimit = rateLimit({
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   keyGenerator: req => String(req.user?.userId ?? 'anonymous'),
-  message: { success: false, message: 'Too many requests, slow down' },
+  message: () => ({
+    success: false,
+    message: 'Too many requests, slow down',
+    requestId: getRequestId(),
+  }),
 });
 
 router.get(

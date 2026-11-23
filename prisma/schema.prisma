@@ -112,7 +112,11 @@ model User {
   safetyToolkitAcceptedVersion    String?
   safetyToolkitAcceptedSectionIds String[]  @default([])
   riskStatus            String? // P2-RSK-2: cached none|restricted|frozen (null = none); the risk_measures rows are the source
-  expireAt            DateTime?          @default(now())
+  // SEC-FIX-11: live refresh-token families, one per sign-in/device: [{fam, jti, exp}]
+  // (jti = the one current token of the family, exp = seconds). Capped at 10. Optional and
+  // not indexed, so no db push is needed.
+  refreshFamilies       Json?
+  expireAt          DateTime?          @default(now())
   isDeleted           Boolean            @default(false)
 
   location     Json? // 👈 GeoJSON Point
@@ -259,6 +263,25 @@ model EmergencySupport {
   @@map("emergency_support")
 }
 
+// MA-6b0 (CD-32, CD-41): a rider reports hazardous waste at the pickup; the job is
+// cancelled with no fee and no rider penalty. One report per job (bookingId unique).
+model HazardousReport {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId  String   @unique @db.ObjectId
+  jobNumber  String?
+  riderId    String   @db.ObjectId
+  customerId String   @db.ObjectId
+  type       String // medical | chemical | batteries | flammable | other
+  note       String?
+  photos     String[] @default([])
+  caseId     String?  @db.ObjectId // Emergency & Safety case opened for this report
+  createdAt  DateTime @default(now())
+
+  @@index([riderId, createdAt])
+  @@index([customerId])
+  @@map("hazardous_reports")
+}
+
 enum EmergencySupportStatus {
   pending
   resolved
@@ -395,6 +418,8 @@ model SavedPlace {
   placeName  String
   address    String
   location   Json // GeoJSON Point
+  // MA-8b2 (CD-105): optional directions for the rider (gate, landmark).
+  gateNote   String?
   isDeleted  Boolean   @default(false)
 
   createdAt DateTime @default(now())
@@ -498,6 +523,7 @@ model Transaction {
   hubtelId            String?
   salesInvoiceId      String?
   checkoutId          String?
+  checkoutUrl         String? // MA-8d2: hosted checkout of a pending booking attempt (returned again on a repeat initiate)
   description         String?
   reference           String          @unique // Paystack Reference
   createdAt           DateTime        @default(now())
@@ -682,6 +708,7 @@ enum placeType {
   office
   shop
   hotel
+  other
 }
 
 type BookingNeighbour {
@@ -724,6 +751,9 @@ model Booking {
   // Location details
   pickupLocation  Json // GeoJSON Point
   pickupAddress   String
+  // MA-8b2 (CD-105): private directions for the rider; returned only to the
+  // customer and the assigned rider (never in offers or open-job rows).
+  gateNote        String?
   dropoffLocation Json? // GeoJSON Point (optional for now)
   dropoffAddress  String?
 
@@ -734,6 +764,10 @@ model Booking {
 
   // Payment details
   paymentMethod      paymentMethod
+  // MA-6a0 (CD-37): the method chosen at booking, kept on the first switch
+  // (cash -> MoMo, MoMo -> cash in the retry window, or a cash job paid online).
+  originalPaymentMethod  paymentMethod?
+  paymentMethodChangedAt DateTime?
   price              Float? // legacy GHS mirror of pricePesewas; do not compute with it
   // P1-MON-1: final approved price in pesewas (mirrors the quote in force).
   pricePesewas       Int?
@@ -1485,6 +1519,13 @@ model DisposalTrip {
   verifiedAt            DateTime?
   verifiedBy            String? // system or the staff user id
   resumedAt             DateTime?
+  // MA-6d0: rider appeal of a flag (CD-25, CD-59). The appeal is a support case; the
+  // outcome is recorded when Compliance clears the flag ("upheld" = for the rider).
+  appealCaseId          String?   @db.ObjectId
+  appealedAt            DateTime?
+  appealDueAt           DateTime?
+  appealOutcome         String?
+  appealDecidedAt       DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -1492,6 +1533,25 @@ model DisposalTrip {
   @@index([status, createdAt])
   @@index([stationId, createdAt])
   @@map("disposal_trips")
+}
+
+// MA-6d0: extra photos a rider adds while a trip is flagged ("extra") and photos sent
+// with an appeal ("appeal"). Append-only; never replaces the trip's own evidence and
+// never clears a flag or releases a hold.
+model DisposalTripEvidence {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  tripId         String   @db.ObjectId
+  riderId        String   @db.ObjectId
+  kind           String // extra | appeal
+  url            String
+  location       Json?
+  isMockLocation Boolean  @default(false)
+  capturedAt     DateTime?
+  caseId         String?  @db.ObjectId
+  createdAt      DateTime @default(now())
+
+  @@index([tripId, createdAt])
+  @@map("disposal_trip_evidence")
 }
 
 // P1-DSP-4 (CD-41, CD-56): cancellation fee after the rider arrived. Off

@@ -7,6 +7,10 @@ import { IGetChatsQuery, IGetMessagesQuery } from './message.interface';
 import { ADMIN_SUPPORT_ROOM, emitToRooms } from '../../utils/socket';
 import { toPublicUploadPath } from '@app/utils/filePathSanitizer';
 import { removeUploadedFiles } from './message.cleanup';
+import {
+  getMyThreads as getMyThreadsService,
+  IThreadQuery,
+} from './message.threads';
 
 const sendMessage = catchAsync(async (req: Request, res: Response) => {
   const imagePaths = Array.isArray(req.files)
@@ -117,6 +121,21 @@ const getMyChats = catchAsync(async (req: Request, res: Response) => {
     success: true,
     message: 'Chats retrieved successfully',
     data: result.chats,
+    meta: result.meta,
+  });
+});
+
+// MA-6f0: Messages screen thread list (booking threads + open support cases).
+const getMyThreads = catchAsync(async (req: Request, res: Response) => {
+  const result = await getMyThreadsService(
+    req.user.userId,
+    req.query as unknown as IThreadQuery,
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Threads retrieved successfully',
+    data: { threads: result.data, support: result.support },
     meta: result.meta,
   });
 });
@@ -271,6 +290,7 @@ export const messageControllers = {
   markBookingMessagesSeen,
   getBookingMessages,
   getMyChats,
+  getMyThreads,
   sendSupportMessageByUser,
   getMySupportChats,
   getMySupportMessages,

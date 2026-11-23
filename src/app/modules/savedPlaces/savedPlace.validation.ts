@@ -1,10 +1,13 @@
 import { z } from 'zod';
+import { gateNoteField } from '../../utils/gateNote';
+
+// MA-8b2 (CD-106): 'other' is the type of a place saved from the pin screen.
+const PLACE_TYPES = ['home', 'office', 'shop', 'hotel', 'other'] as const;
+const PLACE_TYPE_MESSAGE = 'Place type must be one of: home, office, shop, hotel, other';
 
 const createSavedPlaceZodSchema = z.object({
   body: z.object({
-    placeType: z.enum(['home', 'office', 'shop', 'hotel'], {
-      message: 'Place type must be one of: home, office, shop, hotel',
-    }),
+    placeType: z.enum(PLACE_TYPES, { message: PLACE_TYPE_MESSAGE }),
     placeTitle: z
       .string({
         message: 'Place title is required',
@@ -47,15 +50,14 @@ const createSavedPlaceZodSchema = z.object({
       .refine(val => val >= -180 && val <= 180, {
         message: 'Longitude must be between -180 and 180',
       }),
+    gateNote: gateNoteField,
   }),
 });
 
 const updateSavedPlaceZodSchema = z.object({
   body: z.object({
     placeType: z
-      .enum(['home', 'office', 'shop', 'hotel'], {
-        message: 'Place type must be one of: home, office, shop, hotel',
-      })
+      .enum(PLACE_TYPES, { message: PLACE_TYPE_MESSAGE })
       .optional(),
     placeTitle: z
       .string()
@@ -98,6 +100,8 @@ const updateSavedPlaceZodSchema = z.object({
         message: 'Longitude must be between -180 and 180',
       })
       .optional(),
+    // null (or blank) clears the note; omitted leaves it as it is.
+    gateNote: gateNoteField,
   }),
 });
 

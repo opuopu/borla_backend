@@ -17,6 +17,11 @@ import { sendEmail } from '../../utils/mailSender';
 import fs from 'fs';
 import prisma from '../../shared/prisma';
 import { PASSWORD_RESET_PURPOSE } from '../auth/user.utils';
+import { reserveGhostAttempt } from './otp.ghostAttempts';
+
+// SEC-FIX-1 (provisional): new codes allowed per account per window.
+export const MAX_RESENDS_PER_WINDOW = 5;
+export const RESEND_WINDOW_MS = 60 * 60 * 1000;
 
 const resendOtp = async (payload: {
   email?: string | null;
@@ -37,6 +42,7 @@ const resendOtp = async (payload: {
         ...(email ? { email } : {}),
         ...(phoneNumber ? { phoneNumber } : {}),
       },
+      include: { verification: true },
     });
 
     if (!user)
@@ -51,18 +57,47 @@ const resendOtp = async (payload: {
     if (user?.isDeleted)
       throw new AppError(httpStatus.FORBIDDEN, 'This user has been deleted');
 
-    const otp = generateOtp(4);
+    // SEC-FIX-1: resend only serves a pending flow: sign-up not yet verified
+    // (status false) or a reset started by /auth/forgot-password (status stays
+    // true, a code is outstanding: otp != 0, SEC-FIX-1b). A verified account
+    // with no pending code is never touched: no new code, no un-verifying.
+    // The answer has the same shape so it reveals nothing.
+    if (user.verification?.status === true && !user.verification.otp) {
+      return {
+        token: jwt.sign(
+          { email: user.email, userId: user.id },
+          config.jwt_access_secret as Secret,
+          { expiresIn: '3m' },
+        ),
+      };
+    }
+
+    // Per-account cap on new codes (in memory, per pod, like the IP limiter).
+    if (
+      !reserveGhostAttempt(
+        `resend:${user.id}`,
+        Date.now() + RESEND_WINDOW_MS,
+        MAX_RESENDS_PER_WINDOW,
+      )
+    ) {
+      throw new AppError(
+        httpStatus.TOO_MANY_REQUESTS,
+        'Too many code requests. Please try again later',
+      );
+    }
+
+    const otp = generateOtp();
     const expiresAt = moment().utc().add(3, 'minute');
 
+    // SEC-FIX-1: the failed-attempt counter and `status` are left alone on an
+    // existing row, so resending never buys fresh guesses.
     const updateOtp = await prisma.verification.upsert({
       where: {
         userId: user.id,
       },
       update: {
         otp: Number(otp),
-        attempts: 0,
         expiredAt: expiresAt.toDate(),
-        status: false, // Force user to verify OTP again
       },
 
       create: {
@@ -131,6 +166,9 @@ const resendOtp = async (payload: {
   }
 };
 
+const OTP_MISMATCH_MESSAGE = 'OTP did not match';
+const TOO_MANY_WRONG_CODES = 'Too many wrong codes. Please request a new OTP';
+
 // Wrong codes allowed per issued OTP before it is voided (P0-SEC-4).
 export const MAX_OTP_ATTEMPTS = 5;
 
@@ -172,8 +210,18 @@ const verifyOtp = async (
     include: { verification: true },
   });
 
+  // K32: a token from /auth/forgot-password for an unknown email names no
+  // user. No code ever succeeds; it answers like a wrong code and locks out
+  // after MAX_OTP_ATTEMPTS exactly like a real account, so it reveals nothing.
   if (!user) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'User not found');
+    const expiresAtMs =
+      typeof decode.exp === 'number' ? decode.exp * 1000 : Date.now();
+    if (
+      !reserveGhostAttempt(String(decode.userId), expiresAtMs, MAX_OTP_ATTEMPTS)
+    ) {
+      throw new AppError(httpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
+    }
+    throw new AppError(httpStatus.BAD_REQUEST, OTP_MISMATCH_MESSAGE);
   }
 
   if (!user.verification) {
@@ -212,14 +260,11 @@ const verifyOtp = async (
     data: { attempts: { increment: 1 } },
   });
   if (count === 0) {
-    throw new AppError(
-      httpStatus.TOO_MANY_REQUESTS,
-      'Too many wrong codes. Please request a new OTP',
-    );
+    throw new AppError(httpStatus.TOO_MANY_REQUESTS, TOO_MANY_WRONG_CODES);
   }
 
   if (Number(otp) !== Number(user.verification.otp)) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'OTP did not match');
+    throw new AppError(httpStatus.BAD_REQUEST, OTP_MISMATCH_MESSAGE);
   }
 
   // MA-0s: `expireAt` is set when the account is created and cleared by its

@@ -82,7 +82,10 @@ export const APPROVAL_TYPES = {
   'risk.appeal': t('Appeal decision', 'risk.appeal', { appeal: true }),
   'growth.campaign': t('Campaign, referral or loyalty rule', 'growth.campaigns'),
   'growth.reward_budget': t('Reward budget change', 'growth.rewardBudget'),
-  'admin.privileged_profile': t('Grant or remove FND, FAP or SYS profile', 'admin.privileged'),
+  'admin.privileged_profile': t('Grant or remove a privileged (FND, FAP, SYS or FAN) profile', 'admin.privileged'),
+  // SEC-FIX-4: privileged changes keep the SYS prepares / Founder approves split.
+  'settings.security': t('Security setting change (for example 2FA enforcement)', 'admin.privileged'),
+  'admin.2fa_reset': t('Reset 2FA of a staff member who holds money or approval power', 'admin.privileged'),
 } satisfies Record<string, ApprovalTypeDef>;
 
 export type ApprovalType = keyof typeof APPROVAL_TYPES;

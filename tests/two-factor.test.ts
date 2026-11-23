@@ -23,7 +23,7 @@ const whereOk = (row: Row, where: Row) =>
 
 jest.mock('@app/shared/prisma', () => {
   const m: any = {
-    user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
+    user: { updateMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
     staffAccess: { findUnique: jest.fn() },
     auditLog: { create: jest.fn() },
     twoFactor: {
@@ -124,6 +124,8 @@ const accessToken = (claims: Record<string, unknown> = {}) =>
   jwt.sign({ userId: USER_ID, role: 'sub_admin', ...claims }, 'test-access-secret');
 
 const staffUser = {
+  updatedAt: new Date(), // SEC-FIX-11: a full row seeds the refresh family write
+  refreshFamilies: null,
   id: USER_ID,
   role: 'sub_admin',
   accountType: null,
@@ -153,6 +155,7 @@ const setAccess = (profiles: string[]) => {
 
 describe('requirePermission and 2FA', () => {
   beforeEach(() => {
+  (prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
     (global as any).__enforced = true;
     tf.row = { userId: USER_ID, enabled: true };
   });
@@ -226,6 +229,7 @@ describe('staff login with 2FA', () => {
     hash = await bcrypt.hash('secret-pass', 4);
   });
   beforeEach(() => {
+  (prisma.user as any).updateMany.mockResolvedValue({ count: 1 }); // SEC-FIX-11: refresh family write
     db.user.findFirst.mockResolvedValue({
       ...staffUser,
       email: 'staff@example.com',

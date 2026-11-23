@@ -171,6 +171,8 @@ const inboundEmailZodSchema = z.object({
       text: z.string().max(20_000).default(''),
       messageId: z.string().trim().min(1).max(300),
       inReplyTo: z.string().trim().max(300).optional(),
+      // Provider's Authentication-Results value; needed to link the sender to an account.
+      authenticationResults: z.string().trim().max(2000).optional(),
     })
     .strict(),
 });

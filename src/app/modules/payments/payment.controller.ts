@@ -10,6 +10,8 @@ import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
 import AppError from '../../error/AppError';
+import { ADMIN_ROLES } from '../users/user.constants';
+import { accessServices, hasAnyPermission } from '../access/access.service';
 
 const getMyPaymentHistory = catchAsync(async (req: Request, res: Response) => {
   const result = await paymentServices.getCustomerPaymentHistory(
@@ -45,7 +47,16 @@ const initiatePayment = catchAsync(async (req: Request, res: Response) => {
     bookingId,
     req.user.userId,
   );
-  console.log('Payment initiated:', { bookingId: booking.id });
+  console.log('Payment initiated:', { bookingId: booking.id, reused: result.reused });
+  // MA-8d2: a repeat initiate returned the pending attempt; nothing new to announce.
+  if (result.reused) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Payment session already started.',
+      data: result,
+    });
+  }
   if (booking.riderId) {
     console.log(`Emitting payment:initiated event to Rider ${booking.riderId}`);
     emitToUser(booking.riderId, 'payment:initiated', {
@@ -136,6 +147,8 @@ const handleBookingCallback = catchAsync(
           emitToUser(targetUserId, 'payment:callback', {
             bookingId: updatedBooking.id,
             transactionId: updatedTransaction.id,
+            // MA-8d2: the attempt this event belongs to.
+            clientReference,
             status: 'success',
             message: 'Booking payment callback confirmed successful payment.',
           });
@@ -170,12 +183,15 @@ const handleBookingCallback = catchAsync(
                 id: true,
                 userId: true,
                 riderId: true,
+                isPaid: true,
               },
             },
           },
         });
 
-        const targetUsers = [
+        // MA-8d2: only this attempt is marked failed. Once the booking is
+        // paid (another attempt succeeded) a stale failure is not announced.
+        const targetUsers = failedTransaction.booking?.isPaid ? [] : [
           failedTransaction.booking?.userId,
           failedTransaction.booking?.riderId,
         ].filter(Boolean) as string[];
@@ -198,6 +214,8 @@ const handleBookingCallback = catchAsync(
             emitToUser(targetUserId, 'payment:callback', {
               bookingId: failedTransaction.booking?.id || null,
               transactionId: failedTransaction.id,
+              // MA-8d2: the attempt this event belongs to.
+              clientReference: failedTransaction.clientReference,
               status: 'failed',
               message:
                 Message ||
@@ -330,10 +348,37 @@ const initiateBookingPaymentCash = catchAsync(
 // payment.controller.ts
 const verifyPaymentStatus = catchAsync(async (req: Request, res: Response) => {
   const { clientReference } = req.params;
-  console.log('Verifying payment status for clientReference:', clientReference);
+  const { userId, role } = req.user as { userId: string; role: string };
+
+  // SEC-FIX-7: owner or finance staff only; others get the same 404 as an
+  // unknown reference, and the per-reference cooldown applies.
+  let canViewAll = false;
+  if ((ADMIN_ROLES as string[]).includes(role)) {
+    const staff = await prisma.user.findFirst({
+      where: { id: userId, isDeleted: false },
+      select: { id: true, role: true, accountType: true },
+    });
+    if (staff) {
+      const access = await accessServices.resolveAccess(staff);
+      canViewAll = hasAnyPermission(access, ['ledger.view:view']);
+    }
+  }
   const result = await paymentServices.syncTransactionStatus(
     clientReference as string,
+    { throttle: true, requester: { userId, canViewAll } },
   );
+
+  if (result.status === 'not_found') {
+    throw new AppError(httpStatus.NOT_FOUND, 'Transaction not found');
+  }
+  if (result.status === 'throttled') {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Status was checked a moment ago. Try again shortly.',
+      data: { success: false, status: 'throttled' },
+    });
+  }
 
   // If there was an error communicating with Hubtel, show it clearly
   if (result.status === 'Error') {

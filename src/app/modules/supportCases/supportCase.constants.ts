@@ -48,6 +48,7 @@ export const CASE_CATEGORIES = [
   'payment',
   'rider_conduct',
   'safety',
+  'disposal', // MA-6d0: rider disposal appeals
   'account',
   'other',
 ] as const;

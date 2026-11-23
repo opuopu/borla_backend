@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { paymentControllers } from './payment.controller';
 import auth from '../../middleware/auth';
-import { MONEY_ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
+import { ADMIN_ROLES, MONEY_ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
 import validateRequest from '../../middleware/validateRequest';
 import { paymentValidations } from './payment.validation';
 
@@ -53,7 +53,8 @@ router.post(
  */
 router.get(
   '/verify/:clientReference',
-  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider),
+  // SEC-FIX-7: owner, or staff who may view payments (checked in the controller).
+  auth(USER_ROLE.user, USER_ROLE.institute, USER_ROLE.rider, ...ADMIN_ROLES),
   paymentControllers.verifyPaymentStatus,
 );
 
