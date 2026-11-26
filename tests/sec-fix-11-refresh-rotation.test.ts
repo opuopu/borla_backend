@@ -194,6 +194,13 @@ describe('refresh-token rotation (SEC-FIX-11)', () => {
     expect((await refresh(b1)).status).toBe(200); // device B is unaffected
   });
 
+  it('SEC-FIX-12: the family read opts back in to the globally omitted field', async () => {
+    await newSession();
+    expect(db.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ omit: { refreshFamilies: false } }),
+    );
+  });
+
   it('a token of an unknown family is refused', async () => {
     const t1 = (await newSession()).refreshToken;
     families = [];

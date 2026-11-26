@@ -57,6 +57,8 @@ const loadUser = (userId: string) =>
   prisma.user.findUnique({
     where: { id: userId },
     include: { verification: { select: { status: true } } },
+    // SEC-FIX-12: the field is omitted globally (shared/prisma.ts).
+    omit: { refreshFamilies: false },
   });
 
 const isFullRow = (row: unknown, userId: string): row is LoadedUser => {

@@ -27,8 +27,12 @@ const loggingExtension = Prisma.defineExtension({
   },
 });
 
+// SEC-FIX-12: live refresh-token ids (SEC-FIX-11) never leave the database
+// layer by accident. Only auth/refreshFamily.ts opts back in
+// (`omit: { refreshFamilies: false }`).
 const prisma = new PrismaClient({
   transactionOptions: { maxWait: 10000, timeout: 10000 },
+  omit: { user: { refreshFamilies: true } },
 }).$extends(loggingExtension);
 
 // const prisma = new PrismaClient({
