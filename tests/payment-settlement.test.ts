@@ -39,7 +39,9 @@ const booking = () => T().booking.find(b => b.id === BOOKING)!;
 
 const RATES: Record<string, number> = {
   'commission.rateBasisPoints': 2500,
-  'tax.rateBasisPoints': 0,
+  'tax.vatBasisPoints': 0,
+  'tax.nhilBasisPoints': 0,
+  'tax.getFundBasisPoints': 0,
   'payment.momoRetryMinutes': 10,
 };
 

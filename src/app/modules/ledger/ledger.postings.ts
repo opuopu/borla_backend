@@ -6,8 +6,10 @@
 // When money moves (provisional reading of CD-62, owner may refine):
 // - MoMo confirmed by Hubtel   -> customer funds held (not revenue yet).
 // - Payment confirmed at pickup (pickup + payment done) -> allocation:
-//     MoMo: funds held -> commission revenue + tax + rider withdrawable.
-//     Cash: rider owes commission (+ tax) -> settled from the reservation,
+//     MoMo: funds held (total = subtotal + tax, P1-TAX-1) -> commission
+//           revenue + TAX_PAYABLE + rider withdrawable.
+//     Cash: rider collects the total and owes commission + tax (CD-115)
+//           -> settled from the reservation,
 //           then earnings, then the operating wallet (CD-54 order).
 //     MoMo failed, retry window over (CD-52): customer receivable -> revenue
 //           + rider withdrawable (the rider is paid normally).
@@ -17,7 +19,13 @@
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
-import { DEFAULT_CURRENCY, legacyFloatToPesewas, splitJobPrice } from '../../utils/money';
+import {
+  DEFAULT_CURRENCY,
+  TaxRates,
+  legacyFloatToPesewas,
+  splitJobOnTop,
+  splitJobPrice,
+} from '../../utils/money';
 import { settingsServices } from '../settings/settings.service';
 import { ACCOUNT, LEDGER_KIND } from './ledger.constants';
 import {
@@ -39,22 +47,56 @@ const SYSTEM: Actor = { type: 'system' };
 export const bookingPricePesewas = (b: { pricePesewas?: number | null; price?: number | null }) =>
   typeof b.pricePesewas === 'number' ? b.pricePesewas : legacyFloatToPesewas(b.price);
 
-/** Rates fixed on the quote in force (CD-51); current settings for legacy jobs. */
-const ratesForBooking = async (db: Tx | typeof prisma, booking: { quoteId?: string | null }) => {
+type BookingRates = {
+  commissionBps: number;
+  commissionVersion: number | null;
+  taxBps: number;
+  /** P1-TAX-1: set when the quote carries the tax-on-top breakdown. */
+  onTop: { subtotalPesewas: number; rates: TaxRates } | null;
+};
+
+/**
+ * Rates fixed on the quote in force; the current commission for a job without
+ * one. P1-TAX-1 (CD-115): a quote priced with tax on top carries its subtotal
+ * and three tax rates. Legacy quotes (and jobs without a quote) keep the
+ * tax-inclusive reading with their stored rate (0% in practice), so their
+ * numbers never change.
+ */
+const ratesForBooking = async (
+  db: Tx | typeof prisma,
+  booking: { quoteId?: string | null },
+): Promise<BookingRates> => {
   if (booking.quoteId) {
     const q = await db.jobQuote.findUnique({
       where: { id: booking.quoteId },
-      select: { commissionBps: true, commissionVersion: true, taxBps: true },
+      select: {
+        commissionBps: true,
+        commissionVersion: true,
+        taxBps: true,
+        subtotalPesewas: true,
+        vatBps: true,
+        nhilBps: true,
+        getFundBps: true,
+      },
     });
     if (q && typeof q.commissionBps === 'number') {
-      return { commissionBps: q.commissionBps, commissionVersion: q.commissionVersion, taxBps: q.taxBps ?? 0 };
+      const onTop =
+        typeof q.subtotalPesewas === 'number'
+          ? {
+              subtotalPesewas: q.subtotalPesewas,
+              rates: { vatBps: q.vatBps ?? 0, nhilBps: q.nhilBps ?? 0, getFundBps: q.getFundBps ?? 0 },
+            }
+          : null;
+      return {
+        commissionBps: q.commissionBps,
+        commissionVersion: q.commissionVersion ?? null,
+        taxBps: onTop ? onTop.rates.vatBps + onTop.rates.nhilBps + onTop.rates.getFundBps : (q.taxBps ?? 0),
+        onTop,
+      };
     }
   }
-  const [c, t] = await Promise.all([
-    settingsServices.resolveSetting('commission.rateBasisPoints'),
-    settingsServices.resolveSetting('tax.rateBasisPoints'),
-  ]);
-  return { commissionBps: c.value as number, commissionVersion: c.version, taxBps: t.value as number };
+  const c = await settingsServices.resolveSetting('commission.rateBasisPoints');
+  return { commissionBps: c.value as number, commissionVersion: c.version ?? null, taxBps: 0, onTop: null };
 };
 
 export const splitForBooking = async (
@@ -62,8 +104,25 @@ export const splitForBooking = async (
   booking: { pricePesewas?: number | null; price?: number | null; quoteId?: string | null },
 ) => {
   const rates = await ratesForBooking(db, booking);
-  return { ...splitJobPrice(bookingPricePesewas(booking), rates.commissionBps, rates.taxBps), rates };
+  const price = bookingPricePesewas(booking);
+  if (rates.onTop) {
+    const split = splitJobOnTop(rates.onTop.subtotalPesewas, rates.commissionBps, rates.onTop.rates);
+    // The job price mirrors the quote in force (subtotal + tax); a mismatch
+    // means the job and its quote disagree, so nothing is posted.
+    if (split.grossPesewas !== price) {
+      throw new AppError(httpStatus.CONFLICT, 'The job price does not match its quote; contact Finance');
+    }
+    return { ...split, rates: ratesOut(rates) };
+  }
+  return { ...splitJobPrice(price, rates.commissionBps, rates.taxBps), rates: ratesOut(rates) };
 };
+
+// Rates as stamped on journals and allocations (no nested objects).
+const ratesOut = (r: BookingRates) => ({
+  commissionBps: r.commissionBps,
+  commissionVersion: r.commissionVersion,
+  taxBps: r.taxBps,
+});
 
 /**
  * Funds still held for THIS job: the job's entries on the customer's
@@ -231,6 +290,14 @@ export const allocateJob = async (
       commissionBps: split.rates.commissionBps,
       commissionVersion: split.rates.commissionVersion ?? undefined,
       taxBps: split.rates.taxBps,
+      // P1-TAX-1 (CD-115): tax lines; all of the tax goes to TAX_PAYABLE.
+      taxBasis: split.taxBasis,
+      vatPesewas: split.vatPesewas,
+      nhilPesewas: split.nhilPesewas,
+      getFundPesewas: split.getFundPesewas,
+      vatBps: split.vatBps,
+      nhilBps: split.nhilBps,
+      getFundBps: split.getFundBps,
       currency: DEFAULT_CURRENCY,
       transactionId: p.transactionId ?? undefined,
       status: 'allocated',
@@ -250,7 +317,14 @@ export const allocateJob = async (
     riderId,
     customerId,
     actor: p.actor,
-    data: { method, ...split.rates, grossPesewas: split.grossPesewas },
+    data: {
+      method,
+      ...split.rates,
+      grossPesewas: split.grossPesewas,
+      taxBasis: split.taxBasis,
+      subtotalPesewas: split.subtotalPesewas,
+      taxPesewas: split.taxPesewas,
+    },
   };
 
   if (method === 'cash') {

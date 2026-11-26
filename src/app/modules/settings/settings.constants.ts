@@ -346,14 +346,33 @@ export const SETTINGS = {
     default: '+233 00 000 0000',
     source: 'CD-67 (placeholder)',
   },
-  'tax.rateBasisPoints': {
+  // P1-TAX-1 (CD-115): tax is added on top of the service price, three lines
+  // on the same base, each rounded half-up to the pesewa. Fixed on each quote
+  // when priced, so a change never reprices an existing job.
+  'tax.vatBasisPoints': {
     description:
-      'Tax included in the job price (0 = none); commission is computed on the price before tax. 0% is a placeholder, not an exemption',
+      'VAT added on top of the service price (1500 = 15%); commission is computed on the price before tax',
     unit: 'basis_points',
     zoneOverridable: false,
     schema: z.number().int().min(0).max(5_000),
-    default: 0,
-    source: 'CD-51, CD-68',
+    default: 1500,
+    source: 'CD-115',
+  },
+  'tax.nhilBasisPoints': {
+    description: 'NHIL added on top of the service price, same base as VAT (250 = 2.5%)',
+    unit: 'basis_points',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(5_000),
+    default: 250,
+    source: 'CD-115',
+  },
+  'tax.getFundBasisPoints': {
+    description: 'GETFund levy added on top of the service price, same base as VAT (250 = 2.5%)',
+    unit: 'basis_points',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(5_000),
+    default: 250,
+    source: 'CD-115',
   },
   'payment.momoRetryMinutes': {
     description:

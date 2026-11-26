@@ -7,7 +7,7 @@ import {
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
 import { paymentSettlement } from './payment.settlement';
 import { notePaymentMethodSwitch } from '../bookings/booking.paymentMethod';
-import { hasPendingQuote } from '../pricing/pricing.service';
+import { bookingPriceBreakdown, hasPendingQuote, quoteTaxRatesOf } from '../pricing/pricing.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
@@ -348,7 +348,14 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
   // MA-1y item 2 (CD-50, provisional): display estimate of the MoMo fee the
   // customer pays on top. Read before any row is written; not sent to Hubtel.
-  const figures = checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints());
+  const figures = {
+    ...checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints()),
+    // P1-TAX-1 (CD-115): receipt lines before the fee (pricePesewas = their
+    // total). Null when paying an outstanding receivable.
+    priceBreakdown: payingReceivable
+      ? null
+      : bookingPriceBreakdown({ ...booking, pricePesewas }, await quoteTaxRatesOf(booking.quoteId)),
+  };
 
   // MA-8d2: a repeat (double tap, retry) while an attempt is pending gets the
   // same attempt back; no second checkout is opened.

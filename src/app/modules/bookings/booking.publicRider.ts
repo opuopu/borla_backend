@@ -182,19 +182,35 @@ export const riderJobFigures = (b: {
 // `owedPesewas` = commission + tax, what a cash rider owes (as allocateJob).
 // Integer pesewas; no ledger or wallet write. All null for a legacy job
 // without `pricePesewas` (the Float price is never converted) or on any error.
+// P1-TAX-1 (CD-115): `pricePesewas` = `totalPesewas` = subtotal + tax (what
+// the customer owes and a cash rider collects); the tax lines are listed too.
 export type RiderPriceSplit = {
   pricePesewas: number | null;
-  commissionPesewas: number | null;
+  subtotalPesewas: number | null;
+  vatPesewas: number | null;
+  nhilPesewas: number | null;
+  getFundPesewas: number | null;
   taxPesewas: number | null;
+  totalPesewas: number | null;
+  commissionPesewas: number | null;
   owedPesewas: number | null;
   riderKeepsPesewas: number | null;
   commissionBps: number | null;
+  /** Tax rates for labels ("VAT 15%"); only on tax-on-top jobs. */
+  vatBps?: number;
+  nhilBps?: number;
+  getFundBps?: number;
 };
 
 export const EMPTY_PRICE_SPLIT: RiderPriceSplit = {
   pricePesewas: null,
-  commissionPesewas: null,
+  subtotalPesewas: null,
+  vatPesewas: null,
+  nhilPesewas: null,
+  getFundPesewas: null,
   taxPesewas: null,
+  totalPesewas: null,
+  commissionPesewas: null,
   owedPesewas: null,
   riderKeepsPesewas: null,
   commissionBps: null,
@@ -203,11 +219,47 @@ export const EMPTY_PRICE_SPLIT: RiderPriceSplit = {
 type PostedSplitRow = {
   status: string;
   grossPesewas: number;
+  netPesewas?: number | null;
   taxPesewas: number;
+  vatPesewas?: number | null;
+  nhilPesewas?: number | null;
+  getFundPesewas?: number | null;
   commissionPesewas: number;
   riderSharePesewas: number;
   commissionBps: number;
+  taxBasis?: string | null;
+  vatBps?: number | null;
+  nhilBps?: number | null;
+  getFundBps?: number | null;
 };
+
+const ratesOf = (r: {
+  taxBasis?: string | null;
+  vatBps?: number | null;
+  nhilBps?: number | null;
+  getFundBps?: number | null;
+}) =>
+  r.taxBasis === 'on_top'
+    ? { vatBps: r.vatBps ?? 0, nhilBps: r.nhilBps ?? 0, getFundBps: r.getFundBps ?? 0 }
+    : {};
+
+/** Allocation columns `riderPriceSplit` reads (P1-TAX-1 adds the tax lines). */
+export const POSTED_SPLIT_SELECT = {
+  status: true,
+  grossPesewas: true,
+  netPesewas: true,
+  taxPesewas: true,
+  vatPesewas: true,
+  nhilPesewas: true,
+  getFundPesewas: true,
+  commissionPesewas: true,
+  riderSharePesewas: true,
+  commissionBps: true,
+  taxBasis: true,
+  vatBps: true,
+  nhilBps: true,
+  getFundBps: true,
+} as const;
 
 const idOf = (v: unknown): string | null => {
   if (typeof v === 'string') return v;
@@ -225,11 +277,18 @@ export const riderPriceSplit = async (
     if (posted && posted.status === 'allocated') {
       return {
         pricePesewas: posted.grossPesewas,
-        commissionPesewas: posted.commissionPesewas,
+        subtotalPesewas: posted.netPesewas ?? posted.grossPesewas - posted.taxPesewas,
+        // Legacy allocations have no lines: their single tax shows as VAT.
+        vatPesewas: posted.vatPesewas ?? posted.taxPesewas,
+        nhilPesewas: posted.nhilPesewas ?? 0,
+        getFundPesewas: posted.getFundPesewas ?? 0,
         taxPesewas: posted.taxPesewas,
+        totalPesewas: posted.grossPesewas,
+        commissionPesewas: posted.commissionPesewas,
         owedPesewas: posted.commissionPesewas + posted.taxPesewas,
         riderKeepsPesewas: posted.riderSharePesewas,
         commissionBps: posted.commissionBps,
+        ...ratesOf(posted),
       };
     }
     if (typeof b.pricePesewas !== 'number') return { ...EMPTY_PRICE_SPLIT };
@@ -239,11 +298,17 @@ export const riderPriceSplit = async (
     });
     return {
       pricePesewas: split.grossPesewas,
-      commissionPesewas: split.commissionPesewas,
+      subtotalPesewas: split.subtotalPesewas,
+      vatPesewas: split.vatPesewas,
+      nhilPesewas: split.nhilPesewas,
+      getFundPesewas: split.getFundPesewas,
       taxPesewas: split.taxPesewas,
+      totalPesewas: split.totalPesewas,
+      commissionPesewas: split.commissionPesewas,
       owedPesewas: split.commissionPesewas + split.taxPesewas,
       riderKeepsPesewas: split.riderSharePesewas,
       commissionBps: split.commissionBps,
+      ...ratesOf(split),
     };
   } catch (error) {
     // Display only: never fail an offer, a list or a job read because of it.

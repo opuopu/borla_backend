@@ -53,6 +53,14 @@ const settings = (rows: Array<{ key: string; value: unknown }>) =>
     rows.map((r, i) => ({ zoneKey: 'global', version: i + 1, effectiveFrom: new Date(0), ...r })),
   );
 
+// P1-TAX-1: receipt lines on every split (legacy job: price = subtotal, no tax).
+const lines = (subtotal: number, total = subtotal, vat = 0, nhil = 0, getFund = 0) => ({
+  subtotalPesewas: subtotal, vatPesewas: vat, nhilPesewas: nhil, getFundPesewas: getFund, totalPesewas: total,
+});
+const NULL_LINES = {
+  subtotalPesewas: null, vatPesewas: null, nhilPesewas: null, getFundPesewas: null, totalPesewas: null,
+};
+
 beforeEach(() => {
   jest.resetAllMocks();
   clearSettingsCache();
@@ -71,7 +79,7 @@ beforeEach(() => {
 describe('riderPriceSplit', () => {
   it('GHS 40 at the default 25%: 10 commission, 30 kept', async () => {
     await expect(riderPriceSplit({ pricePesewas: 4000 })).resolves.toEqual({
-      pricePesewas: 4000, commissionPesewas: 1000, taxPesewas: 0, owedPesewas: 1000,
+      ...lines(4000), pricePesewas: 4000, commissionPesewas: 1000, taxPesewas: 0, owedPesewas: 1000,
       riderKeepsPesewas: 3000, commissionBps: 2500,
     });
   });
@@ -86,7 +94,7 @@ describe('riderPriceSplit', () => {
   it('uses the rate fixed on the accepted quote (versioned), also for a raw $oid', async () => {
     db.jobQuote.findUnique.mockResolvedValue({ commissionBps: 2000, commissionVersion: 3, taxBps: 0 });
     await expect(riderPriceSplit({ pricePesewas: 12000, quoteId: { $oid: QUOTE } })).resolves.toEqual({
-      pricePesewas: 12000, commissionPesewas: 2400, taxPesewas: 0, owedPesewas: 2400,
+      ...lines(12000), pricePesewas: 12000, commissionPesewas: 2400, taxPesewas: 0, owedPesewas: 2400,
       riderKeepsPesewas: 9600, commissionBps: 2000,
     });
     expect(db.jobQuote.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: QUOTE } }));
@@ -101,7 +109,7 @@ describe('riderPriceSplit', () => {
 
   it('legacy job without pricePesewas: all null, no float conversion', async () => {
     await expect(riderPriceSplit({ pricePesewas: null })).resolves.toEqual({
-      pricePesewas: null, commissionPesewas: null, taxPesewas: null, owedPesewas: null,
+      ...NULL_LINES, pricePesewas: null, commissionPesewas: null, taxPesewas: null, owedPesewas: null,
       riderKeepsPesewas: null, commissionBps: null,
     });
   });
@@ -138,7 +146,7 @@ describe('payloads', () => {
     });
     const d: any = await bookingServices.getBookingById(BOOKING, RIDER);
     expect(d.priceSplit).toEqual({
-      pricePesewas: 8000, commissionPesewas: 2000, taxPesewas: 0, owedPesewas: 2000,
+      ...lines(8000), pricePesewas: 8000, commissionPesewas: 2000, taxPesewas: 0, owedPesewas: 2000,
       riderKeepsPesewas: 6000, commissionBps: 2500,
     });
     expect(d.commissionPesewas).toBeNull();
@@ -148,25 +156,59 @@ describe('payloads', () => {
 });
 
 describe('money review fixes', () => {
-  it('tax > 0: owed = commission + tax, the parts add up to the price (CD-51)', async () => {
-    settings([{ key: 'tax.rateBasisPoints', value: 1500 }]);
-    const s = await riderPriceSplit({ pricePesewas: 4000 });
-    const expected = splitJobPrice(4000, 2500, 1500);
+  // P1-TAX-1 (CD-115): tax on top of the subtotal stamped on the quote.
+  const ON_TOP_QUOTE = {
+    commissionBps: 2500, commissionVersion: 2, taxBps: 2000,
+    subtotalPesewas: 4000, vatBps: 1500, nhilBps: 250, getFundBps: 250,
+  };
+
+  it('tax on top: GHS 40 -> 10.00 / 30.00, tax 8.00, total 48.00; a cash rider owes commission + tax', async () => {
+    db.jobQuote.findUnique.mockResolvedValue(ON_TOP_QUOTE);
+    const s = await riderPriceSplit({ pricePesewas: 4800, quoteId: QUOTE });
     expect(s).toEqual({
-      pricePesewas: 4000,
-      commissionPesewas: expected.commissionPesewas,
-      taxPesewas: expected.taxPesewas,
-      owedPesewas: expected.commissionPesewas + expected.taxPesewas,
-      riderKeepsPesewas: expected.riderSharePesewas,
+      ...lines(4000, 4800, 600, 100, 100),
+      pricePesewas: 4800,
+      taxPesewas: 800,
+      commissionPesewas: 1000,
+      owedPesewas: 1800,
+      riderKeepsPesewas: 3000,
       commissionBps: 2500,
+      vatBps: 1500, nhilBps: 250, getFundBps: 250,
     });
-    expect(s.taxPesewas).toBeGreaterThan(0);
-    expect(s.commissionPesewas! + s.taxPesewas! + s.riderKeepsPesewas!).toBe(4000);
+    expect(s.commissionPesewas! + s.taxPesewas! + s.riderKeepsPesewas!).toBe(4800);
+  });
+
+  it('a job whose price disagrees with its on-top quote gets no split (never a guess)', async () => {
+    db.jobQuote.findUnique.mockResolvedValue(ON_TOP_QUOTE);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(riderPriceSplit({ pricePesewas: 4000, quoteId: QUOTE })).resolves.toMatchObject({
+      pricePesewas: null, owedPesewas: null,
+    });
+    log.mockRestore();
+  });
+
+  it('legacy job without a quote: no tax from the new settings, numbers unchanged', async () => {
+    settings([{ key: 'tax.vatBasisPoints', value: 1500 }]);
+    await expect(riderPriceSplit({ pricePesewas: 4000 })).resolves.toMatchObject({
+      pricePesewas: 4000, taxPesewas: 0, commissionPesewas: 1000, riderKeepsPesewas: 3000,
+    });
+  });
+
+  it('legacy inclusive quote (stored taxBps) keeps its stored reading', async () => {
+    db.jobQuote.findUnique.mockResolvedValue({ commissionBps: 2500, commissionVersion: 1, taxBps: 1500 });
+    const expected = splitJobPrice(4000, 2500, 1500);
+    await expect(riderPriceSplit({ pricePesewas: 4000, quoteId: QUOTE })).resolves.toMatchObject({
+      pricePesewas: 4000,
+      taxPesewas: expected.taxPesewas,
+      commissionPesewas: expected.commissionPesewas,
+      riderKeepsPesewas: expected.riderSharePesewas,
+    });
   });
 
   it('equals what allocateJob posts for the same job', async () => {
-    db.jobQuote.findUnique.mockResolvedValue({ commissionBps: 2500, commissionVersion: 2, taxBps: 1000 });
-    const booking = { id: BOOKING, userId: CUSTOMER, riderId: RIDER, pricePesewas: 8001, quoteId: QUOTE };
+    // 8001 subtotal: VAT 1200.15 -> 1200, NHIL 200.025 -> 200, GETFund 200.
+    db.jobQuote.findUnique.mockResolvedValue({ ...ON_TOP_QUOTE, subtotalPesewas: 8001 });
+    const booking = { id: BOOKING, userId: CUSTOMER, riderId: RIDER, pricePesewas: 9601, quoteId: QUOTE };
     let posted: any = null;
     const stop = new Error('stop');
     const tx: any = {
@@ -182,14 +224,25 @@ describe('money review fixes', () => {
     await expect(
       moneyPostings.allocateJob(tx, { booking, method: 'cash', actor: { type: 'system' } } as any),
     ).rejects.toBe(stop);
+    expect(posted).toMatchObject({
+      grossPesewas: 9601, netPesewas: 8001, taxPesewas: 1600, vatPesewas: 1200, nhilPesewas: 200,
+      getFundPesewas: 200, commissionPesewas: 2000, riderSharePesewas: 6001, taxBasis: 'on_top',
+      commissionOutstandingPesewas: 3600,
+    });
     const s = await riderPriceSplit(booking);
     expect(s).toEqual({
       pricePesewas: posted.grossPesewas,
+      subtotalPesewas: posted.netPesewas,
+      vatPesewas: posted.vatPesewas,
+      nhilPesewas: posted.nhilPesewas,
+      getFundPesewas: posted.getFundPesewas,
+      totalPesewas: posted.grossPesewas,
       commissionPesewas: posted.commissionPesewas,
       taxPesewas: posted.taxPesewas,
       owedPesewas: posted.commissionOutstandingPesewas,
       riderKeepsPesewas: posted.riderSharePesewas,
       commissionBps: posted.commissionBps,
+      vatBps: posted.vatBps, nhilBps: posted.nhilBps, getFundBps: posted.getFundBps,
     });
   });
 
@@ -205,7 +258,9 @@ describe('money review fixes', () => {
     db.jobQuote.findFirst.mockResolvedValue({ unitPricePesewas: 4000, priceVersion: 1, totalPesewas: 8000 });
     settings([{ key: 'pricing.standardBagPrice', value: 5000 }]);
     await expect(pricingServices.previewRevisedQuote(BOOKING, RIDER, 3)).resolves.toMatchObject({
-      bagCount: 3, totalPesewas: 12000, bookedTotalPesewas: 8000, maxWeightPerBagKg: 13,
+      // Legacy quote in force (no stamped tax): the re-count stays at 0% tax.
+      bagCount: 3, subtotalPesewas: 12000, taxPesewas: 0, totalPesewas: 12000,
+      bookedTotalPesewas: 8000, maxWeightPerBagKg: 13,
     });
     await expect(pricingServices.previewRevisedQuote(BOOKING, CUSTOMER, 3)).rejects.toMatchObject({
       statusCode: 404,
@@ -224,10 +279,13 @@ describe('money review fixes', () => {
     });
     const d: any = await bookingServices.getBookingById(BOOKING, RIDER);
     expect(d.priceSplit).toEqual({
-      pricePesewas: 8000, commissionPesewas: 1600, taxPesewas: 0, owedPesewas: 1600,
+      ...lines(8000), pricePesewas: 8000, commissionPesewas: 1600, taxPesewas: 0, owedPesewas: 1600,
       riderKeepsPesewas: 6400, commissionBps: 2000,
     });
-    expect(db.systemSetting.findMany).not.toHaveBeenCalled();
+    // No commission or tax setting is read (only unrelated display settings).
+    const keysRead = db.systemSetting.findMany.mock.calls.flatMap((c: any) => c[0].where.key.in);
+    expect(keysRead.filter((k: string) => /^(commission|tax)\./.test(k))).toEqual([]);
+    expect(db.jobQuote.findUnique).not.toHaveBeenCalled();
   });
 
   it('a rider who is only offered the job gets no priceSplit (403)', async () => {
@@ -244,7 +302,7 @@ describe('money review fixes', () => {
     db.jobQuote.findUnique.mockRejectedValue(Object.assign(new Error('secret detail'), { name: 'DbDown' }));
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(riderPriceSplit({ pricePesewas: 4000, quoteId: QUOTE })).resolves.toEqual({
-      pricePesewas: null, commissionPesewas: null, taxPesewas: null, owedPesewas: null,
+      ...NULL_LINES, pricePesewas: null, commissionPesewas: null, taxPesewas: null, owedPesewas: null,
       riderKeepsPesewas: null, commissionBps: null,
     });
     expect(log).toHaveBeenCalledWith('Rider price split failed:', 'DbDown');

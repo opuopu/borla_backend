@@ -2,6 +2,7 @@ import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
 import { emitToUser } from '../../utils/socket';
+import { TaxBreakdown, TaxRates, ZERO_TAX_RATES, priceBreakdownOf, taxOnTop } from '../../utils/money';
 import { settingsServices } from '../settings/settings.service';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import {
@@ -25,15 +26,136 @@ import {
 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
-export type PriceQuote = {
+// P1-TAX-1 (CD-115): totalPesewas = subtotal (bags x unit price) + VAT + NHIL
+// + GETFund, each line half-up. The rates are fixed on the quote.
+export type PriceQuote = TaxBreakdown & {
   bagCount: number;
   unitPricePesewas: number;
-  totalPesewas: number;
   currency: 'GHS';
   priceVersion: number | null;
   maxBagsPerJob: number;
   maxWeightPerBagKg: number;
 };
+
+/** P1-TAX-1 (CD-115): the three tax rates in force now (uncached, money rule). */
+export const resolveTaxRates = async (): Promise<TaxRates> => {
+  const [vat, nhil, getFund] = await Promise.all([
+    settingsServices.resolveSetting('tax.vatBasisPoints'),
+    settingsServices.resolveSetting('tax.nhilBasisPoints'),
+    settingsServices.resolveSetting('tax.getFundBasisPoints'),
+  ]);
+  return {
+    vatBps: vat.value as number,
+    nhilBps: nhil.value as number,
+    getFundBps: getFund.value as number,
+  };
+};
+
+/** Stamped tax rates of a quote, or null for a legacy (tax-inclusive) quote. */
+export const stampedTaxRates = (q: {
+  subtotalPesewas?: number | null;
+  vatBps?: number | null;
+  nhilBps?: number | null;
+  getFundBps?: number | null;
+}): TaxRates | null =>
+  typeof q.subtotalPesewas === 'number'
+    ? { vatBps: q.vatBps ?? 0, nhilBps: q.nhilBps ?? 0, getFundBps: q.getFundBps ?? 0 }
+    : null;
+
+/** JobQuote columns for a quote's breakdown (P1-TAX-1). */
+export const quoteTaxFields = (q: TaxBreakdown) => ({
+  subtotalPesewas: q.subtotalPesewas,
+  vatBps: q.vatBps,
+  nhilBps: q.nhilBps,
+  getFundBps: q.getFundBps,
+  vatPesewas: q.vatPesewas,
+  nhilPesewas: q.nhilPesewas,
+  getFundPesewas: q.getFundPesewas,
+  taxPesewas: q.taxPesewas,
+  taxBps: q.vatBps + q.nhilBps + q.getFundBps,
+});
+
+/**
+ * P1-TAX-1: the receipt lines of a job (before any MoMo fee). A legacy job
+ * without stored lines shows its price as the subtotal with no tax (its tax
+ * was 0% inclusive). Null when the job has no integer price.
+ */
+export type JobPriceBreakdown = {
+  subtotalPesewas: number;
+  vatPesewas: number;
+  nhilPesewas: number;
+  getFundPesewas: number;
+  taxPesewas: number;
+  totalPesewas: number;
+  /** Rates from the quote (label "VAT 15%"); absent on legacy jobs. */
+  vatBps?: number;
+  nhilBps?: number;
+  getFundBps?: number;
+};
+
+export const bookingPriceBreakdown = (
+  b: {
+    pricePesewas?: number | null;
+    subtotalPesewas?: number | null;
+    vatPesewas?: number | null;
+    nhilPesewas?: number | null;
+    getFundPesewas?: number | null;
+    taxPesewas?: number | null;
+  },
+  quote?: Parameters<typeof stampedTaxRates>[0] | null,
+): JobPriceBreakdown | null => {
+  if (typeof b.pricePesewas !== 'number') return null;
+  if (typeof b.subtotalPesewas !== 'number') {
+    return {
+      subtotalPesewas: b.pricePesewas,
+      vatPesewas: 0,
+      nhilPesewas: 0,
+      getFundPesewas: 0,
+      taxPesewas: 0,
+      totalPesewas: b.pricePesewas,
+    };
+  }
+  const rates = quote ? stampedTaxRates(quote) : null;
+  return {
+    subtotalPesewas: b.subtotalPesewas,
+    vatPesewas: b.vatPesewas ?? 0,
+    nhilPesewas: b.nhilPesewas ?? 0,
+    getFundPesewas: b.getFundPesewas ?? 0,
+    taxPesewas: b.taxPesewas ?? 0,
+    totalPesewas: b.pricePesewas,
+    ...(rates ?? {}),
+  };
+};
+
+/** Tax rates of a booking's quote in force (null when none / legacy). */
+export const quoteTaxRatesOf = async (quoteId: unknown) => {
+  const id =
+    typeof quoteId === 'string'
+      ? quoteId
+      : quoteId && typeof quoteId === 'object' && typeof (quoteId as { $oid?: unknown }).$oid === 'string'
+        ? (quoteId as { $oid: string }).$oid
+        : null;
+  if (!id) return null;
+  return prisma.jobQuote.findUnique({
+    where: { id },
+    select: { subtotalPesewas: true, vatBps: true, nhilBps: true, getFundBps: true },
+  });
+};
+
+/** Booking columns for the breakdown of the quote in force (P1-TAX-1). */
+export const bookingTaxFields = (q: {
+  subtotalPesewas: number;
+  vatPesewas: number;
+  nhilPesewas: number;
+  getFundPesewas: number;
+  taxPesewas: number;
+}) => ({
+  subtotalPesewas: q.subtotalPesewas,
+  vatPesewas: q.vatPesewas,
+  nhilPesewas: q.nhilPesewas,
+  getFundPesewas: q.getFundPesewas,
+  taxPesewas: q.taxPesewas,
+});
 
 /** pesewas -> legacy GHS float stored in Booking.price (exact for integers). */
 export const pesewasToGhs = (pesewas: number) => pesewas / 100;
@@ -47,11 +169,13 @@ export const pesewasToGhs = (pesewas: number) => pesewas / 100;
 export const quoteForBags = async (
   bagCount: number,
   fixedUnit?: { unitPricePesewas: number; priceVersion: number | null },
+  fixedTax?: TaxRates | null,
 ): Promise<PriceQuote> => {
-  const [price, maxBags, maxKg] = await Promise.all([
+  const [price, maxBags, maxKg, taxRates] = await Promise.all([
     fixedUnit ? null : settingsServices.resolveSetting('pricing.standardBagPrice'),
     settingsServices.resolveSetting('pricing.maxBagsPerJob'),
     settingsServices.resolveSetting('pricing.standardBagMaxWeightKg'),
+    fixedTax ?? resolveTaxRates(),
   ]);
   const unitPricePesewas = fixedUnit
     ? fixedUnit.unitPricePesewas
@@ -70,9 +194,9 @@ export const quoteForBags = async (
     );
   }
   return {
+    ...taxOnTop(unitPricePesewas * bagCount, taxRates),
     bagCount,
     unitPricePesewas,
-    totalPesewas: unitPricePesewas * bagCount,
     currency: 'GHS',
     priceVersion: fixedUnit ? fixedUnit.priceVersion : price!.version,
     maxBagsPerJob,
@@ -95,7 +219,7 @@ const estimate = async (bagCount: number, weightKg?: number) => {
   return {
     bagCount: quote.bagCount,
     unitPricePesewas: quote.unitPricePesewas,
-    totalPesewas: quote.totalPesewas,
+    ...priceBreakdownOf(quote),
     estimatedPrice: pesewasToGhs(quote.totalPesewas),
     currency: quote.currency,
     priceVersion: quote.priceVersion,
@@ -105,19 +229,16 @@ const estimate = async (bagCount: number, weightKg?: number) => {
 };
 
 /**
- * P1-MON-3 (CD-51): commission and tax rates in force now. Stamped on a quote
- * when it is accepted, so a later rate change never reprices an accepted job.
+ * P1-MON-3: commission rate in force now. Stamped on a quote when it is
+ * accepted, so a later rate change never reprices an accepted job. Tax rates
+ * are stamped with the quote's breakdown when it is priced (P1-TAX-1).
  * Read uncached (money rule).
  */
 export const resolveMoneyRates = async () => {
-  const [commission, tax] = await Promise.all([
-    settingsServices.resolveSetting('commission.rateBasisPoints'),
-    settingsServices.resolveSetting('tax.rateBasisPoints'),
-  ]);
+  const commission = await settingsServices.resolveSetting('commission.rateBasisPoints');
   return {
     commissionBps: commission.value as number,
     commissionVersion: commission.version,
-    taxBps: tax.value as number,
   };
 };
 export type MoneyRates = Awaited<ReturnType<typeof resolveMoneyRates>>;
@@ -133,6 +254,7 @@ export const createInitialQuote = (
   tx.jobQuote.create({
     data: {
       ...rates,
+      ...quoteTaxFields(quote),
       bookingId,
       kind: 'initial',
       bagCount: quote.bagCount,
@@ -147,6 +269,37 @@ export const createInitialQuote = (
       decidedAt: new Date(),
     },
   });
+
+// The quote in force, as a revised quote needs it. P1-TAX-1: a revised quote
+// keeps the tax rates fixed on it; a legacy (tax-inclusive, 0%) quote has
+// none, so its re-count stays at 0% tax (the job keeps its original terms).
+// A legacy quote with an inclusive tax above 0% cannot be re-counted on the
+// on-top model (it would drop or change the tax): 409, Operations handles it.
+const revisedTaxRates = (
+  current: Parameters<typeof stampedTaxRates>[0] & { taxBps?: number | null },
+) => {
+  const stamped = stampedTaxRates(current);
+  if (stamped) return stamped;
+  if ((current.taxBps ?? 0) > 0) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This job was priced with tax included and cannot be re-counted automatically; contact Operations',
+      '',
+      'LEGACY_TAX_QUOTE',
+    );
+  }
+  return ZERO_TAX_RATES;
+};
+const QUOTE_IN_FORCE_SELECT = {
+  unitPricePesewas: true,
+  priceVersion: true,
+  totalPesewas: true,
+  taxBps: true,
+  subtotalPesewas: true,
+  vatBps: true,
+  nhilBps: true,
+  getFundBps: true,
+} as const;
 
 // Statuses in which the rider may re-count at the door (before collection).
 const REVISABLE_STATUSES = ['arrived_pickup', 'garbage_ready'];
@@ -280,13 +433,13 @@ const proposeRevisedQuote = async (
   }
   const current = await prisma.jobQuote.findFirst({
     where: { id: booking.quoteId, bookingId, status: 'accepted' },
-    select: { unitPricePesewas: true, priceVersion: true },
+    select: QUOTE_IN_FORCE_SELECT,
   });
   if (!current) {
     throw new AppError(httpStatus.CONFLICT, 'The booking changed; refresh and try again');
   }
-  // Same unit price and price book version as the quote in force.
-  const quote = await quoteForBags(input.bagCount, current);
+  // Same unit price, price book version and tax rates as the quote in force.
+  const quote = await quoteForBags(input.bagCount, current, revisedTaxRates(current));
   const timeout = (
     await settingsServices.resolveSetting('pricing.revisedQuoteTimeoutMinutes')
   ).value as number;
@@ -299,6 +452,7 @@ const proposeRevisedQuote = async (
       data: {
         bookingId,
         kind: 'revised',
+        ...quoteTaxFields(quote),
         bagCount: quote.bagCount,
         unitPricePesewas: quote.unitPricePesewas,
         totalPesewas: quote.totalPesewas,
@@ -424,6 +578,15 @@ const decideRevisedQuote = async (
               binQuantity: quote.bagCount,
               price: pesewasToGhs(quote.totalPesewas),
               pricePesewas: quote.totalPesewas,
+              ...(typeof quote.subtotalPesewas === 'number'
+                ? bookingTaxFields({
+                    subtotalPesewas: quote.subtotalPesewas,
+                    vatPesewas: quote.vatPesewas ?? 0,
+                    nhilPesewas: quote.nhilPesewas ?? 0,
+                    getFundPesewas: quote.getFundPesewas ?? 0,
+                    taxPesewas: quote.taxPesewas ?? 0,
+                  })
+                : {}),
               revisedQuoteExpected: false,
             }
           : {}),
@@ -531,7 +694,7 @@ const previewRevisedQuote = async (bookingId: string, riderId: string, bagCount:
   const current = booking.quoteId
     ? await prisma.jobQuote.findFirst({
         where: { id: booking.quoteId, bookingId, status: 'accepted' },
-        select: { unitPricePesewas: true, priceVersion: true, totalPesewas: true },
+        select: QUOTE_IN_FORCE_SELECT,
       })
     : null;
   if (!current) {
@@ -540,13 +703,13 @@ const previewRevisedQuote = async (bookingId: string, riderId: string, bagCount:
       'This booking has no bag-based quote; contact Operations',
     );
   }
-  const quote = await quoteForBags(bagCount, current);
+  const quote = await quoteForBags(bagCount, current, revisedTaxRates(current));
   return {
     bagCount: quote.bagCount,
     bookedBagCount: booking.bagCount ?? null,
     bookedTotalPesewas: current.totalPesewas,
     unitPricePesewas: quote.unitPricePesewas,
-    totalPesewas: quote.totalPesewas,
+    ...priceBreakdownOf(quote),
     currency: quote.currency,
     priceVersion: quote.priceVersion,
     maxBagsPerJob: quote.maxBagsPerJob,

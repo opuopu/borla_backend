@@ -15,6 +15,7 @@ import {
   riderPriceSplit,
   toCustomerViewForOffer,
   EMPTY_PRICE_SPLIT,
+  POSTED_SPLIT_SELECT,
   derivePaymentStatus,
 } from './booking.publicRider';
 import {
@@ -30,7 +31,10 @@ import {
 } from './booking.utils';
 import { calculateDistance } from './../riders/rider.utils';
 import {
+  bookingPriceBreakdown,
+  bookingTaxFields,
   createInitialQuote,
+  quoteTaxRatesOf,
   resolveMoneyRates,
   hasPendingQuote,
   isRevisedQuoteExpected,
@@ -546,6 +550,8 @@ const createBooking = async (
       // P1-MON-1: pesewas is the amount; price (GHS) is a legacy mirror.
       price: pesewasToGhs(quote.totalPesewas),
       pricePesewas: quote.totalPesewas,
+      // P1-TAX-1 (CD-115): the price is subtotal + tax; lines kept on the job.
+      ...bookingTaxFields(quote),
       currency: quote.currency,
       bagCount: quote.bagCount,
       revisedQuoteExpected: isRevisedQuoteExpected(quote, payload.wasteSize),
@@ -842,6 +848,8 @@ const getAvailableBookingsForRider = async (
       paymentMethod: 1,
       price: 1,
       pricePesewas: 1,
+      subtotalPesewas: 1,
+      taxPesewas: 1,
       quoteId: 1,
       bagCount: 1,
       neighbours: 1,
@@ -1349,16 +1357,7 @@ const getBookingById = async (bookingId: string, userId: string) => {
   const allocation = isRiderView
     ? await prisma.paymentAllocation.findUnique({
         where: { id: booking.id },
-        select: {
-          riderId: true,
-          method: true,
-          status: true,
-          grossPesewas: true,
-          taxPesewas: true,
-          commissionPesewas: true,
-          riderSharePesewas: true,
-          commissionBps: true,
-        },
+        select: { ...POSTED_SPLIT_SELECT, riderId: true, method: true },
       })
     : null;
   const detail = isRiderView
@@ -1405,18 +1404,28 @@ const getBookingById = async (bookingId: string, userId: string) => {
         }
       : {};
 
+  // P1-TAX-1: receipt lines (customer and rider), with the quote's rates for
+  // labels; legacy jobs: no rates, price shown as the subtotal.
+  const priceBreakdown = bookingPriceBreakdown(
+    booking,
+    typeof booking.subtotalPesewas === 'number'
+      ? await quoteTaxRatesOf(booking.quoteId).catch(() => null)
+      : null,
+  );
+
   // Add rider stats if rider exists
   if (booking.riderId) {
     const riderStats = await getRiderStats(booking.riderId);
     return {
       ...detail,
       ...customerExtra,
+      priceBreakdown,
       ratedByMe,
       rider: toPublicRider(booking.rider, booking.status, riderStats),
     };
   }
 
-  return { ...detail, ...customerExtra, ratedByMe };
+  return { ...detail, ...customerExtra, priceBreakdown, ratedByMe };
 };
 
 // Accept booking (Rider)
@@ -1462,6 +1471,8 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
       pickupLocation: true,
       price: true,
       pricePesewas: true,
+      subtotalPesewas: true,
+      taxPesewas: true,
       paymentMethod: true,
       quoteId: true,
       wasteSize: true,

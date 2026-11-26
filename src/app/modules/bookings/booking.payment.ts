@@ -96,6 +96,8 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
           status: 'success',
           amountPesewas: split.grossPesewas,
           commissionPesewas: split.commissionPesewas,
+          // P1-TAX-1: tax the rider collected and owes with the commission.
+          taxPesewas: split.taxPesewas,
           riderSharePesewas: split.riderSharePesewas,
           currency: 'GHS',
           // legacy mirrors (display only)
@@ -103,7 +105,7 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
           commission: pesewasToGhs(split.commissionPesewas),
           comissionPercentage: split.commissionBps / 100,
           riderEarnings: pesewasToGhs(split.riderSharePesewas),
-          description: 'Cash collected by the rider; commission owed to Borla (not platform cash)',
+          description: 'Cash collected by the rider; commission and tax owed to Borla (not platform cash)',
         },
       });
       if (moved.count !== 1) throw new AppError(httpStatus.CONFLICT, 'Payment already confirmed');
@@ -150,6 +152,7 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
         method,
         grossPesewas: allocation.grossPesewas,
         commissionPesewas: allocation.commissionPesewas,
+        taxPesewas: allocation.taxPesewas,
         riderSharePesewas: allocation.riderSharePesewas,
         commissionBps: allocation.commissionBps,
       },

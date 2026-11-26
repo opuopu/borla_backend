@@ -35,7 +35,9 @@ export type ProposeInput = {
 const simulationProposal = (key: SettingKey, value: unknown) => {
   if (key === 'pricing.standardBagPrice') return { standardBagPricePesewas: value as number };
   if (key === 'commission.rateBasisPoints') return { commissionBps: value as number };
-  if (key === 'tax.rateBasisPoints') return { taxBps: value as number };
+  if (key === 'tax.vatBasisPoints') return { vatBps: value as number };
+  if (key === 'tax.nhilBasisPoints') return { nhilBps: value as number };
+  if (key === 'tax.getFundBasisPoints') return { getFundBps: value as number };
   return null;
 };
 

@@ -514,6 +514,8 @@ model Transaction {
   // P1-MON-1: integer pesewas (the Float fields above are legacy mirrors).
   amountPesewas       Int?
   commissionPesewas   Int?
+  // P1-TAX-1: tax of a cash job (owed with the commission, never revenue).
+  taxPesewas          Int?
   riderSharePesewas   Int?
   currency            String?         @default("GHS")
   lastCheckedAt       DateTime? // P0-MONEY-5: last Hubtel status check (reconcile rotates by it)
@@ -581,7 +583,17 @@ model JobQuote {
   // P1-MON-3 (CD-51): commission and tax rates fixed when this quote is accepted.
   commissionBps     Int?
   commissionVersion Int?
-  taxBps            Int?
+  taxBps            Int? // legacy (CD-51): single tax-inclusive rate; P1-TAX-1 quotes: sum of the three rates
+  // P1-TAX-1 (CD-115): tax ON TOP, fixed when the quote is priced. Set on every
+  // new quote; absent on legacy (tax-inclusive) quotes. totalPesewas = subtotal + tax.
+  subtotalPesewas   Int?
+  vatBps            Int?
+  nhilBps           Int?
+  getFundBps        Int?
+  vatPesewas        Int?
+  nhilPesewas       Int?
+  getFundPesewas    Int?
+  taxPesewas        Int?
   status            String // accepted, proposed, rejected, superseded, withdrawn, expired
   proposedById      String    @db.ObjectId
   proposedByRole    String
@@ -771,6 +783,13 @@ model Booking {
   price              Float? // legacy GHS mirror of pricePesewas; do not compute with it
   // P1-MON-1: final approved price in pesewas (mirrors the quote in force).
   pricePesewas       Int?
+  // P1-TAX-1 (CD-115): breakdown of the quote in force; pricePesewas is the
+  // total (subtotal + tax). Absent on legacy tax-inclusive jobs.
+  subtotalPesewas    Int?
+  vatPesewas         Int?
+  nhilPesewas        Int?
+  getFundPesewas     Int?
+  taxPesewas         Int?
   currency           String?            @default("GHS")
   // P1-MON-3: customer still owes this job (MoMo failed after pickup, CD-52).
   paymentReceivable  Boolean?
@@ -1419,6 +1438,14 @@ model PaymentAllocation {
   commissionBps                Int
   commissionVersion            Int?
   taxBps                       Int
+  // P1-TAX-1 (CD-115): tax lines (on top); absent on legacy allocations.
+  taxBasis                     String? // on_top, inclusive
+  vatPesewas                   Int?
+  nhilPesewas                  Int?
+  getFundPesewas               Int?
+  vatBps                       Int?
+  nhilBps                      Int?
+  getFundBps                   Int?
   currency                     String   @default("GHS")
   transactionId                String?  @db.ObjectId
   status                       String // allocated, reversed

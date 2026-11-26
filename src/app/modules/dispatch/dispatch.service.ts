@@ -101,6 +101,51 @@ export type TJobForDispatch = {
   paymentMethod?: string | null;
   pricePesewas?: number | null;
   price?: number | null;
+  // P1-TAX-1 (CD-115): stamped breakdown; absent on legacy jobs.
+  subtotalPesewas?: number | null;
+  taxPesewas?: number | null;
+  /** The quote in force; its stamped commission rate drives the cash gate. */
+  quoteId?: unknown;
+};
+
+/**
+ * What a cash rider would owe Borla on this job (CD-34, CD-115): commission on
+ * the pre-tax subtotal + the tax the rider collects. Legacy job (no stored
+ * breakdown, tax 0% inclusive): commission on the price. Same figure accept
+ * reserves (splitForBooking); `commissionBps` is the rate stamped on the
+ * job's quote (`commissionBpsForJob`), the current setting only without one.
+ */
+export const cashOwedForDispatch = (job: TJobForDispatch, commissionBps: number) =>
+  typeof job.subtotalPesewas === 'number'
+    ? percentOf(job.subtotalPesewas, commissionBps) + (job.taxPesewas ?? 0)
+    : percentOf(bookingPricePesewas(job), commissionBps);
+
+const quoteIdOf = (v: unknown): string | null => {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && typeof (v as { $oid?: unknown }).$oid === 'string') {
+    return (v as { $oid: string }).$oid;
+  }
+  return null;
+};
+
+/**
+ * P1-TAX-1: the commission rate accept will use (stamped on the quote in
+ * force, as `splitForBooking`), else `fallback` (the current setting).
+ */
+export const commissionBpsForJob = async (job: TJobForDispatch, fallback: number) => {
+  const quoteId = quoteIdOf(job.quoteId);
+  if (!quoteId) return fallback;
+  // Pre-filter only: on a read error fall back; accept re-checks with the
+  // quote's rate inside its transaction (splitForBooking).
+  try {
+    const q = await prisma.jobQuote.findUnique({
+      where: { id: quoteId },
+      select: { commissionBps: true },
+    });
+    return typeof q?.commissionBps === 'number' ? q.commissionBps : fallback;
+  } catch {
+    return fallback;
+  }
 };
 
 /** Safe load of one vehicle type (CD-49); weight and volume are planning values. */
@@ -448,7 +493,7 @@ const evaluate = (
   ) {
     reasons.push(EXCLUSION.outOfZone);
   }
-  // CD-34: available - commission(new cash job) >= minimum (the reserved
+  // CD-34/CD-115: available - (commission + tax of the new cash job) >= minimum (the reserved
   // commission of open cash jobs is already out of the available balance).
   if (
     ctx.walletGateEnabled &&
@@ -456,8 +501,8 @@ const evaluate = (
     derived.walletPesewas !== null &&
     derived.walletPesewas >= ctx.minimumBalancePesewas
   ) {
-    const commission = percentOf(bookingPricePesewas(job), ctx.commissionBps);
-    if (derived.walletPesewas - commission < ctx.minimumBalancePesewas) {
+    const owed = cashOwedForDispatch(job, ctx.commissionBps);
+    if (derived.walletPesewas - owed < ctx.minimumBalancePesewas) {
       reasons.push(EXCLUSION.cashExposure);
     }
   }
@@ -534,10 +579,11 @@ export const evaluateRidersForJob = async (job: TJobForDispatch) => {
         select: riderSelect,
       })
     : [];
-  const [ctx, livePoints] = await Promise.all([
+  const [baseCtx, livePoints] = await Promise.all([
     loadContext(inZone.map(r => r.id)),
     loadFreshLocations(inZone.map(r => r.id)),
   ]);
+  const ctx = { ...baseCtx, commissionBps: await commissionBpsForJob(job, baseCtx.commissionBps) };
   const riders = inZone
     .map(r => evaluate(r, job, ctx, livePoints?.get(r.id) ?? null))
     .sort(rank);
@@ -593,7 +639,8 @@ export const assertRiderCanTakeJob = async (
     select: riderSelect,
   });
   if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
-  const ctx = await loadContext([riderId]);
+  const baseCtx = await loadContext([riderId]);
+  const ctx = { ...baseCtx, commissionBps: await commissionBpsForJob(job, baseCtx.commissionBps) };
   const result = evaluate(rider, job, ctx);
   if (!result.eligible) {
     const account = result.reasons.some(r => ACCOUNT_EXCLUSIONS.includes(r));
@@ -879,6 +926,9 @@ export const explainJobEligibility = async (bookingId: string) => {
       binQuantity: true,
       paymentMethod: true,
       pricePesewas: true,
+      subtotalPesewas: true,
+      taxPesewas: true,
+      quoteId: true,
       price: true,
     },
   });

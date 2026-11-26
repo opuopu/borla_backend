@@ -75,7 +75,7 @@ beforeEach(() => {
   db.jobQuote.findUniqueOrThrow.mockResolvedValue({ id: NEW_QUOTE });
   // The quote in force (initial): unit price and version reused on revision.
   db.jobQuote.findFirst.mockImplementation(async ({ where }: any) =>
-    where.id === OLD_QUOTE ? { unitPricePesewas: 4000, priceVersion: null } : proposed,
+    where.id === OLD_QUOTE ? { unitPricePesewas: 4000, priceVersion: null, totalPesewas: 9600, subtotalPesewas: 8000, vatBps: 1500, nhilBps: 250, getFundBps: 250 } : proposed,
   );
   db.jobEvent.create.mockImplementation(async ({ data }: any) => data);
 });
@@ -100,7 +100,7 @@ describe('quote socket events', () => {
   it('proposed goes to the customer and the rider', async () => {
     db.booking.findUnique.mockResolvedValue(booking());
     await pricingServices.proposeRevisedQuote(BOOKING, RIDER, { bagCount: 3, reason: 'heavier' });
-    expect(emit).toHaveBeenCalledWith(CUSTOMER, 'booking:quote:proposed', expect.objectContaining({ bookingId: BOOKING, status: 'proposed', bagCount: 3, totalPesewas: 12000 }));
+    expect(emit).toHaveBeenCalledWith(CUSTOMER, 'booking:quote:proposed', expect.objectContaining({ bookingId: BOOKING, status: 'proposed', bagCount: 3, totalPesewas: 14400 }));
     expect(emit).toHaveBeenCalledWith(RIDER, 'booking:quote:proposed', expect.objectContaining({ status: 'proposed' }));
   });
 
@@ -144,7 +144,7 @@ describe('quoteForBags', () => {
     await expect(quoteForBags(3)).resolves.toMatchObject({
       bagCount: 3,
       unitPricePesewas: 4000,
-      totalPesewas: 12000,
+      totalPesewas: 14400, subtotalPesewas: 12000, vatPesewas: 1800, nhilPesewas: 300, getFundPesewas: 300, taxPesewas: 2400,
       currency: 'GHS',
       priceVersion: null,
     });
@@ -156,7 +156,7 @@ describe('quoteForBags', () => {
         ? [{ key: 'pricing.standardBagPrice', zoneKey: 'global', version: 2, value: 4500, effectiveFrom: new Date(0) }]
         : [],
     );
-    await expect(quoteForBags(2)).resolves.toMatchObject({ totalPesewas: 9000, priceVersion: 2 });
+    await expect(quoteForBags(2)).resolves.toMatchObject({ subtotalPesewas: 9000, taxPesewas: 1800, totalPesewas: 10800, priceVersion: 2 });
   });
 
   it.each([0, 1.5, 11])('rejects %p bags (zero, fractional, above the cap of 10)', async bags => {
@@ -173,8 +173,8 @@ describe('POST /bookings/estimate-price', () => {
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({
       bagCount: 2,
-      totalPesewas: 8000,
-      estimatedPrice: 80,
+      subtotalPesewas: 8000, vatPesewas: 1200, nhilPesewas: 200, getFundPesewas: 200, taxPesewas: 1600, totalPesewas: 9600,
+      estimatedPrice: 96,
       revisedQuoteExpected: true,
     });
   });
@@ -184,7 +184,7 @@ describe('POST /bookings/estimate-price', () => {
       .post('/api/v1/bookings/estimate-price')
       .set('Authorization', signedInAs(CUSTOMER, 'user'))
       .send({ weight: 10 });
-    expect(res.body.data).toMatchObject({ bagCount: 1, estimatedPrice: 40, revisedQuoteExpected: false });
+    expect(res.body.data).toMatchObject({ bagCount: 1, estimatedPrice: 48, subtotalPesewas: 4000, totalPesewas: 4800, revisedQuoteExpected: false });
   });
 });
 
@@ -201,7 +201,7 @@ describe('revised quote (rider re-counts in bags)', () => {
         : [],
     );
     const quote = await propose(3);
-    expect(quote).toMatchObject({ kind: 'revised', status: 'proposed', bagCount: 3, totalPesewas: 12000, priceVersion: null });
+    expect(quote).toMatchObject({ kind: 'revised', status: 'proposed', bagCount: 3, subtotalPesewas: 12000, taxPesewas: 2400, totalPesewas: 14400, priceVersion: null });
     const lock = db.booking.updateMany.mock.calls[0][0];
     expect(lock.where).toMatchObject({ id: BOOKING, riderId: RIDER, status: 'arrived_pickup', quoteId: OLD_QUOTE });
     expect(lock.data.pendingQuoteId).toBe(NEW_QUOTE);
@@ -209,7 +209,44 @@ describe('revised quote (rider re-counts in bags)', () => {
     expect(db.jobEvent.create.mock.calls[0][0].data).toMatchObject({
       type: 'job.quote_revised',
       actorType: 'rider',
-      data: { fromBags: 2, toBags: 3, totalPesewas: 12000 },
+      data: { fromBags: 2, toBags: 3, totalPesewas: 14400 },
+    });
+  });
+
+  it('P1-TAX-1: a legacy quote with inclusive tax > 0 cannot be re-counted (409); 0% legacy can', async () => {
+    db.booking.findUnique.mockResolvedValue(booking());
+    db.jobQuote.findFirst.mockImplementation(async ({ where }: any) =>
+      where.id === OLD_QUOTE ? { unitPricePesewas: 4000, priceVersion: null, totalPesewas: 8000, taxBps: 1500 } : proposed,
+    );
+    await expect(propose(3)).rejects.toMatchObject({ statusCode: 409, code: 'LEGACY_TAX_QUOTE' });
+    db.jobQuote.findFirst.mockImplementation(async ({ where }: any) =>
+      where.id === OLD_QUOTE ? { unitPricePesewas: 4000, priceVersion: null, totalPesewas: 8000, taxBps: 0 } : proposed,
+    );
+    await expect(propose(3)).resolves.toMatchObject({ subtotalPesewas: 12000, taxPesewas: 0, totalPesewas: 12000 });
+  });
+
+  it('P1-TAX-1: a re-count keeps the tax rates fixed on the quote in force, not newer settings', async () => {
+    db.booking.findUnique.mockResolvedValue(booking());
+    db.jobQuote.findFirst.mockImplementation(async ({ where }: any) =>
+      where.id === OLD_QUOTE
+        ? { unitPricePesewas: 4000, priceVersion: null, totalPesewas: 8800, subtotalPesewas: 8000, vatBps: 1000, nhilBps: 0, getFundBps: 0 }
+        : proposed,
+    );
+    db.systemSetting.findMany.mockImplementation(async ({ where }: any) =>
+      where.key.in[0] === 'tax.vatBasisPoints'
+        ? [{ key: 'tax.vatBasisPoints', zoneKey: 'global', version: 3, value: 2500, effectiveFrom: new Date(0) }]
+        : [],
+    );
+    const quote = await propose(3);
+    expect(quote).toMatchObject({
+      subtotalPesewas: 12000,
+      vatBps: 1000,
+      nhilBps: 0,
+      getFundBps: 0,
+      vatPesewas: 1200,
+      taxPesewas: 1200,
+      taxBps: 1000,
+      totalPesewas: 13200,
     });
   });
 

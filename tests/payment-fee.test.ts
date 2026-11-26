@@ -103,6 +103,11 @@ describe('POST /payments/initiate figures', () => {
       feeProvisional: true,
       currency: 'GHS',
       reused: false,
+      // Legacy job (no stored tax lines): price shown as the subtotal, no tax.
+      priceBreakdown: {
+        subtotalPesewas: 4_000, vatPesewas: 0, nhilPesewas: 0, getFundPesewas: 0,
+        taxPesewas: 0, totalPesewas: 4_000,
+      },
     });
     // /payments/verify/:clientReference looks the row up by `reference`.
     expect(db.transaction.create.mock.calls[0][0].data.reference).toBe(ref);
@@ -113,6 +118,27 @@ describe('POST /payments/initiate figures', () => {
     const split = splitJobPrice(res.pricePesewas, 2_500);
     expect(split).toEqual(splitJobPrice(4_000, 2_500));
     expect(split.commissionPesewas + split.riderSharePesewas).toBe(4_000);
+  });
+
+  it('P1-TAX-1: tax-on-top job charges subtotal + tax; the fee is on top and untaxed', async () => {
+    feeBps.mockResolvedValue(200);
+    db.booking.findUnique.mockResolvedValue({
+      ...booking, price: 48, pricePesewas: 4_800, subtotalPesewas: 4_000,
+      vatPesewas: 600, nhilPesewas: 100, getFundPesewas: 100, taxPesewas: 800,
+    });
+    const res = await paymentServices.initiateBookingPayment(booking.id, USER);
+    expect(res).toMatchObject({
+      pricePesewas: 4_800,
+      feePesewas: 96,
+      totalPesewas: 4_896,
+      priceBreakdown: {
+        subtotalPesewas: 4_000, vatPesewas: 600, nhilPesewas: 100, getFundPesewas: 100,
+        taxPesewas: 800, totalPesewas: 4_800,
+      },
+    });
+    // Hubtel and the settlement row get subtotal + tax, never the fee.
+    expect(post.mock.calls[0][1].totalAmount).toBe(48);
+    expect(db.transaction.create.mock.calls[0][0].data.amountPesewas).toBe(4_800);
   });
 
   it('a repeat initiate for the same booking returns the same figures', async () => {

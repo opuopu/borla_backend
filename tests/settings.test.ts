@@ -583,19 +583,29 @@ describe('approved proposal executor', () => {
 });
 
 describe('tariff simulation', () => {
-  const current = { standardBagPricePesewas: 4000, commissionBps: 2500, taxBps: 0 };
-  const rows = [{ method: 'cash' as const, bagCount: 1, grossPesewas: 4000 }];
+  // P1-TAX-1 (CD-115): tax on top, VAT 15% + NHIL 2.5% + GETFund 2.5%.
+  const current = { standardBagPricePesewas: 4000, commissionBps: 2500, vatBps: 1500, nhilBps: 250, getFundBps: 250 };
+  const rows = [{ method: 'cash' as const, bagCount: 1, subtotalPesewas: 4000 }];
 
-  it('GHS 40 at 25% splits 10 / 30 and a 26% proposal moves 4 pesewas', () => {
+  it('GHS 40 at 25% splits 10 / 30 with 8.00 tax on top, and a 26% proposal moves 4 pesewas', () => {
     const r = simulateTariff(rows, current, { commissionBps: 2600 });
     expect(r.byMethod.cash.current).toMatchObject({
       jobs: 1,
-      grossPesewas: 4000,
+      subtotalPesewas: 4000,
+      vatPesewas: 600,
+      nhilPesewas: 100,
+      getFundPesewas: 100,
+      taxPesewas: 800,
+      grossPesewas: 4800,
       commissionPesewas: 1000,
       riderSharePesewas: 3000,
     });
     expect(r.byMethod.cash.proposed.commissionPesewas).toBe(1040);
     expect(r.total.difference).toEqual({
+      subtotalPesewas: 0,
+      vatPesewas: 0,
+      nhilPesewas: 0,
+      getFundPesewas: 0,
       grossPesewas: 0,
       taxPesewas: 0,
       commissionPesewas: 40,
@@ -604,15 +614,28 @@ describe('tariff simulation', () => {
     expect(r.byMethod.momo.current.jobs).toBe(0);
   });
 
+  it('a VAT proposal changes tax and total only, never commission or rider share', () => {
+    const r = simulateTariff(rows, current, { vatBps: 1250 });
+    expect(r.total.difference).toMatchObject({
+      vatPesewas: -100,
+      taxPesewas: -100,
+      grossPesewas: -100,
+      commissionPesewas: 0,
+      riderSharePesewas: 0,
+    });
+  });
+
   it('a new bag price reprices both sides by bags', () => {
     const r = simulateTariff(
-      [{ method: 'momo', bagCount: 3, grossPesewas: 9999 }],
+      [{ method: 'momo', bagCount: 3, subtotalPesewas: 9999 }],
       current,
       { standardBagPricePesewas: 5000 },
     );
-    expect(r.byMethod.momo.current.grossPesewas).toBe(12000);
+    expect(r.byMethod.momo.current.subtotalPesewas).toBe(12000);
+    expect(r.byMethod.momo.current.grossPesewas).toBe(14400);
     expect(r.byMethod.momo.proposed).toMatchObject({
-      grossPesewas: 15000,
+      subtotalPesewas: 15000,
+      grossPesewas: 18000,
       commissionPesewas: 3750,
       riderSharePesewas: 11250,
     });

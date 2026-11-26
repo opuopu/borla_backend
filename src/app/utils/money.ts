@@ -66,20 +66,116 @@ export const divRoundHalfUp = (numerator: number, denominator: number): number =
 export const percentOf = (amountPesewas: number, basisPoints: number) =>
   divRoundHalfUp(assertPesewas(amountPesewas) * basisPoints, 10_000);
 
+// P1-TAX-1 (CD-115): tax is added ON TOP of the service price. Three lines on
+// the same base (the pre-tax subtotal), each rounded half-up to the pesewa;
+// total = subtotal + the sum of the lines. The MoMo fee is not taxed.
+export interface TaxRates {
+  vatBps: number;
+  nhilBps: number;
+  getFundBps: number;
+}
+
+export interface TaxBreakdown extends TaxRates {
+  subtotalPesewas: number; // service price before tax
+  vatPesewas: number;
+  nhilPesewas: number;
+  getFundPesewas: number;
+  taxPesewas: number; // vat + nhil + getFund
+  totalPesewas: number; // subtotal + tax (what the customer owes, before any MoMo fee)
+}
+
+export const ZERO_TAX_RATES: TaxRates = { vatBps: 0, nhilBps: 0, getFundBps: 0 };
+
+const assertBps = (bps: number, label: string) => {
+  if (!Number.isSafeInteger(bps) || bps < 0 || bps > 10_000) {
+    throw new Error(`${label} must be integer basis points between 0 and 10000`);
+  }
+  return bps;
+};
+
+/** CD-115: subtotal + VAT + NHIL + GETFund, each line half-up to the pesewa. */
+export const taxOnTop = (subtotalPesewas: number, rates: TaxRates): TaxBreakdown => {
+  assertPesewas(subtotalPesewas, 'subtotal');
+  const vatBps = assertBps(rates.vatBps, 'vatBps');
+  const nhilBps = assertBps(rates.nhilBps, 'nhilBps');
+  const getFundBps = assertBps(rates.getFundBps, 'getFundBps');
+  const vatPesewas = percentOf(subtotalPesewas, vatBps);
+  const nhilPesewas = percentOf(subtotalPesewas, nhilBps);
+  const getFundPesewas = percentOf(subtotalPesewas, getFundBps);
+  const taxPesewas = vatPesewas + nhilPesewas + getFundPesewas;
+  return {
+    subtotalPesewas,
+    vatBps,
+    nhilBps,
+    getFundBps,
+    vatPesewas,
+    nhilPesewas,
+    getFundPesewas,
+    taxPesewas,
+    totalPesewas: assertPesewas(subtotalPesewas + taxPesewas, 'total'),
+  };
+};
+
 export interface JobSplit {
-  grossPesewas: number; // final approved price, tax-inclusive (CD-51)
+  // What the customer owes for the job before any MoMo fee: subtotal + tax
+  // (CD-115). For a legacy tax-inclusive job (CD-51) it is the stored price.
+  grossPesewas: number;
   taxPesewas: number;
-  netPesewas: number; // price before tax
+  netPesewas: number; // price before tax (= subtotalPesewas)
   commissionPesewas: number; // Borla share of the pre-tax price
   riderSharePesewas: number; // remainder of the pre-tax price
   commissionBps: number;
-  taxBps: number;
+  taxBps: number; // sum of the tax rates (legacy: the single inclusive rate)
+  /** 'on_top' (CD-115) or 'inclusive' (legacy CD-51 rows, kept as stored). */
+  taxBasis: 'on_top' | 'inclusive';
+  subtotalPesewas: number;
+  vatPesewas: number;
+  nhilPesewas: number;
+  getFundPesewas: number;
+  totalPesewas: number; // = grossPesewas
+  vatBps: number;
+  nhilBps: number;
+  getFundBps: number;
 }
 
 /**
- * CD-01, CD-33, CD-51: the price is tax-inclusive; tax = gross x t/(1+t);
- * commission = rate x (gross - tax), half-up to the pesewa; the rider gets the
- * remainder of the pre-tax price. With tax 0% (CD-68) net = gross.
+ * CD-115 + CD-33: tax on top of `subtotalPesewas`; commission = rate x the
+ * pre-tax subtotal, half-up; the rider gets the rest of the subtotal. The tax
+ * is a liability, never revenue or rider earnings. GHS 40 at 25% / 20% tax:
+ * commission 10.00, rider 30.00, tax 8.00, total 48.00.
+ */
+export const splitJobOnTop = (
+  subtotalPesewas: number,
+  commissionBps: number,
+  rates: TaxRates,
+): JobSplit => {
+  const t = taxOnTop(subtotalPesewas, rates);
+  const commissionPesewas = percentOf(subtotalPesewas, commissionBps);
+  return {
+    grossPesewas: t.totalPesewas,
+    taxPesewas: t.taxPesewas,
+    netPesewas: subtotalPesewas,
+    commissionPesewas,
+    riderSharePesewas: subtotalPesewas - commissionPesewas,
+    commissionBps,
+    taxBps: t.vatBps + t.nhilBps + t.getFundBps,
+    taxBasis: 'on_top',
+    subtotalPesewas,
+    vatPesewas: t.vatPesewas,
+    nhilPesewas: t.nhilPesewas,
+    getFundPesewas: t.getFundPesewas,
+    totalPesewas: t.totalPesewas,
+    vatBps: t.vatBps,
+    nhilBps: t.nhilBps,
+    getFundBps: t.getFundBps,
+  };
+};
+
+/**
+ * LEGACY (CD-51, superseded by CD-115): a tax-inclusive price; tax = gross x
+ * t/(1+t); commission = rate x (gross - tax), half-up. Used only for jobs
+ * quoted before P1-TAX-1 so their stored numbers never change. The single
+ * inclusive tax is reported as one line (VAT) in the breakdown.
  */
 export const splitJobPrice = (
   grossPesewas: number,
@@ -98,8 +194,41 @@ export const splitJobPrice = (
     riderSharePesewas: netPesewas - commissionPesewas,
     commissionBps,
     taxBps,
+    taxBasis: 'inclusive',
+    subtotalPesewas: netPesewas,
+    vatPesewas: taxPesewas,
+    nhilPesewas: 0,
+    getFundPesewas: 0,
+    totalPesewas: grossPesewas,
+    vatBps: taxBps,
+    nhilBps: 0,
+    getFundBps: 0,
   };
 };
+
+/** The public breakdown fields every price response carries (P1-TAX-1). */
+export const priceBreakdownOf = (s: {
+  subtotalPesewas: number;
+  vatPesewas: number;
+  nhilPesewas: number;
+  getFundPesewas: number;
+  taxPesewas: number;
+  totalPesewas: number;
+  vatBps: number;
+  nhilBps: number;
+  getFundBps: number;
+}) => ({
+  subtotalPesewas: s.subtotalPesewas,
+  vatPesewas: s.vatPesewas,
+  nhilPesewas: s.nhilPesewas,
+  getFundPesewas: s.getFundPesewas,
+  taxPesewas: s.taxPesewas,
+  totalPesewas: s.totalPesewas,
+  vatBps: s.vatBps,
+  nhilBps: s.nhilBps,
+  getFundBps: s.getFundBps,
+});
+export type PriceBreakdown = ReturnType<typeof priceBreakdownOf>;
 
 // Number -> plain decimal string without exponent (1e-7 -> "0.0000001").
 const numberToPlainString = (n: number) => {

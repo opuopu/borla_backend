@@ -374,10 +374,11 @@ const gatherJobs = async (start: Date, end: Date) => {
   }
   const allocations = await prisma.paymentAllocation.findMany({
     where: { allocatedAt: { gte: start, lt: end }, method: { not: 'legacy' } },
-    select: { id: true, method: true, grossPesewas: true, commissionPesewas: true, status: true, jobNumber: true },
+    select: { id: true, method: true, grossPesewas: true, commissionPesewas: true, taxPesewas: true, status: true, jobNumber: true },
     take: 50_000,
   });
-  const cash = { count: 0, grossPesewas: 0, commissionPesewas: 0 };
+  // P1-TAX-1: commission (revenue) and tax (TAX_PAYABLE) kept apart; owed = both.
+  const cash = { count: 0, grossPesewas: 0, commissionPesewas: 0, taxPesewas: 0, owedPesewas: 0 };
   for (const ids of chunk(
     allocations.map(a => a.id),
     500,
@@ -404,6 +405,8 @@ const gatherJobs = async (start: Date, end: Date) => {
       cash.count++;
       cash.grossPesewas += a.grossPesewas;
       cash.commissionPesewas += a.commissionPesewas;
+      cash.taxPesewas += a.taxPesewas;
+      cash.owedPesewas += a.commissionPesewas + a.taxPesewas;
     }
   }
   return {

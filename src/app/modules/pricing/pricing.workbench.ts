@@ -10,7 +10,9 @@ export const PRICE_BOOK_KEYS = [
   'pricing.standardBagMaxWeightKg',
   'pricing.maxBagsPerJob',
   'commission.rateBasisPoints',
-  'tax.rateBasisPoints',
+  'tax.vatBasisPoints',
+  'tax.nhilBasisPoints',
+  'tax.getFundBasisPoints',
 ] as const satisfies readonly SettingKey[];
 
 // CD-31: provisional bands, not tariffs. Listed so Finance sees they exist;
