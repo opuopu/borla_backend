@@ -8,13 +8,14 @@ data:
   PORT: '5000'
   IP: 0.0.0.0
   SOCKET_PORT: '5000'
-  SERVER_URL: http://borla-backend-service.borla-backend.svc.cluster.local:5000
-  CLIENT_URL: '*'
+  # Public URL: Hubtel callbacks and payment return pages are built from it.
+  SERVER_URL: https://api.borlaborla.com
+  CLIENT_URL: https://dashboard.borlaborla.com
   # P0-SEC-4: browser origins allowed by CORS and Socket.IO (dashboard URL,
   # comma separated). Required in production, otherwise browsers are blocked.
-  # CORS_ORIGINS: https://admin.example.com
+  CORS_ORIGINS: https://dashboard.borlaborla.com
   # Proxy hops in front of the pods, so rate limits see the client IP.
-  # TRUST_PROXY: '1'
+  TRUST_PROXY: '1'
   BCRYPT_SALT_ROUNDS: '10'
   JWT_ACCESS_EXPIRES_IN: 1d
   JWT_REFRESH_EXPIRES_IN: 30d
