@@ -153,7 +153,7 @@ describe('allowed roles reach the handler', () => {
       const res = await request(app)
         [route.method](route.path)
         .set('Authorization', signedInAs(route.allowed))
-        .send({ orderId: 'x', reason: 'test', name: 'N', password: 'p' });
+        .send({ orderId: 'x', reason: 'test', name: 'N', password: 'Passw0rd1' });
       if (route.gone) {
         // Authorised callers get 410; the old handler is never reached.
         expect(res.status).toBe(410);
@@ -188,7 +188,7 @@ describe('POST /users body whitelist (scanner finding)', () => {
       const res = await request(app)
         .post('/api/v1/users')
         .set('Authorization', signedInAs('sub_admin'))
-        .send({ name: 'N', password: 'p', role });
+        .send({ name: 'N', password: 'Passw0rd1', role });
       expect(res.status).toBeGreaterThanOrEqual(400);
       expect(create()).not.toHaveBeenCalled();
     },
@@ -200,7 +200,7 @@ describe('POST /users body whitelist (scanner finding)', () => {
       .set('Authorization', signedInAs('admin'))
       .send({
         name: 'N',
-        password: 'p',
+        password: 'Passw0rd1',
         role: 'rider',
         status: 'active',
         isDeleted: false,
@@ -212,7 +212,7 @@ describe('POST /users body whitelist (scanner finding)', () => {
     expect(res.status).toBe(200);
     expect(create()).toHaveBeenCalledWith({
       name: 'N',
-      password: 'p',
+      password: 'Passw0rd1',
       role: 'rider',
     });
   });

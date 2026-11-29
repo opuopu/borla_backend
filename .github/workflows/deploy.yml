@@ -1,6 +1,7 @@
 # Build the API image, push it to GitHub Container Registry and roll it out on
 # the EC2 host. Setup steps: docs/cicd guide/EC2_DEPLOY.md.
 #
+# Stages: test (server-ci.yml) -> build image -> deploy (production environment).
 # Repository secrets: EC2_HOST, EC2_USER, EC2_SSH_KEY
 # Schema changes are NOT applied here: run `npm run prisma:migrate` as a
 # separate, deliberate step before deploying a schema change.
@@ -20,7 +21,12 @@ permissions:
   packages: write
 
 jobs:
+  # Same checks as pull requests: type-check + jest. A red test stops the deploy.
+  test:
+    uses: ./.github/workflows/server-ci.yml
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
