@@ -5,6 +5,7 @@ jest.mock('@app/shared/prisma', () => ({
     booking: { findUnique: jest.fn(), count: jest.fn().mockResolvedValue(1) },
     rating: { aggregate: jest.fn(), count: jest.fn() },
     paymentAllocation: { findUnique: jest.fn().mockResolvedValue(null) },
+    jobEvent: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
 jest.mock('@app/modules/messages/message.service', () => ({

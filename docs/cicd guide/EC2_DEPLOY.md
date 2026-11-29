@@ -105,16 +105,34 @@ server {
 If a load balancer or Cloudflare sits in front of nginx, change `TRUST_PROXY` in
 `deploy/compose.prod.yml` to `2`.
 
-## 5. Deploying, schema changes and rollback
+## 5. Pipeline, deploying, schema changes and rollback
 
-- Deploy: push to `main`, or run the workflow by hand (Actions → Run workflow).
-  Deploy the API first the first time.
+Flow: branch -> pull request -> CI green -> merge to `main` -> test -> build
+image -> deploy (waits for approval) -> health check.
+
+| Repository | Pull request check (required) | Deploy workflow stages | Rollback workflow |
+| --- | --- | --- | --- |
+| server | `server-ci.yml` job `test`: `tsc --noEmit` + jest | `deploy-api`: test -> build -> deploy | `rollback-api` |
+| dashboard | `ci.yml` job `build-check`: `next build` | `deploy-admin`: check -> build -> deploy | `rollback-admin` |
+
+- Deploy: merge a pull request into `main` (or Actions -> deploy-* -> Run
+  workflow). The deploy job waits until a reviewer approves the `production`
+  environment. Deploy the API first the first time.
+- A red test or build stops the pipeline before any image is pushed.
 - Schema changes are not applied by CI. Run `npm run prisma:migrate` against
   the production database as a deliberate step before deploying the code.
-- Rollback: on the host, set `IMAGE_TAG=<previous commit sha>` in
-  `/opt/borla/api/.env` (or `/opt/borla/admin/.env`) and run
-  `docker compose -f compose.prod.yml up -d`.
+- Rollback: Actions -> `rollback-api` (or `rollback-admin`) -> Run workflow ->
+  the full commit SHA of an earlier good deploy. Nothing is rebuilt; the same
+  health check decides success. Run the deploy workflow again to return to the
+  latest code.
 - Logs: `docker compose -f compose.prod.yml logs -f api`.
+
+GitHub settings for this flow (each repository):
+
+- Settings -> Environments -> `production` -> Required reviewers: the owner.
+- Settings -> Branches -> branch protection rule for `main`: require a pull
+  request before merging; require status checks to pass (`test` on the
+  server, `build-check` on the dashboard); do not allow force pushes.
 
 ## 6. Why 2FA keeps working after the move
 

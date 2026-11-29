@@ -8,6 +8,7 @@ jest.mock('@app/shared/prisma', () => ({
     notification: { findMany: jest.fn() },
     transaction: { findMany: jest.fn() },
     paymentAllocation: { findUnique: jest.fn(), findMany: jest.fn() },
+    jobEvent: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
 
