@@ -808,11 +808,12 @@ type PaymentRow = {
 };
 
 /**
- * PROVISIONAL: which stored Hubtel id is the Refund API order id. Hubtel named
- * the CheckoutId (2026-11-14); the docs also say "OrderId or TransactionId".
- * Setting `refund.api.orderIdSource`: `checkoutId` (default) or
- * `transactionId` (the status check's transactionId). Both are stored only
- * from a trusted response, never from a callback.
+ * Which stored Hubtel id is the Refund API order id. Setting
+ * `refund.api.orderIdSource`: `transactionId` (default: the collection status
+ * check's `transactionId`, the id the sandbox accepts, 2026-12-01) or
+ * `checkoutId` (refused with 4040 in the sandbox). Both are stored only from a
+ * trusted response, never from a callback. One source never stands in for the
+ * other.
  */
 const refundOrderId = (txn: PaymentRow, source: string) => {
   const id = source === 'transactionId' ? txn.hubtelId : txn.checkoutId;
@@ -846,6 +847,21 @@ export const chooseRefundRoute = (
 };
 
 /**
+ * P1-MON-HUB3: the payment has no stored transactionId. It is read from the
+ * collection status check (a trusted response) and stored on the payment row.
+ * Returns the row with the id, or null when Hubtel names none. Throws when
+ * Hubtel cannot be reached. The checkoutId is never used in its place.
+ */
+const loadPaymentTransactionId = async (txn: PaymentRow): Promise<PaymentRow | null> => {
+  const { fetchCollectionStatus } = await import('../payments/payment.service');
+  const data = await fetchCollectionStatus(txn.clientReference);
+  const id = data?.transactionId ?? data?.TransactionId;
+  if (!isHubtelOrderId(id)) return null;
+  if (!txn.hubtelId) await prisma.transaction.updateMany({ where: { id: txn.id }, data: { hubtelId: id } });
+  return { ...txn, hubtelId: id };
+};
+
+/**
  * Refund API refused it and nothing was refunded: back to the queue, for Send
  * Money. `refundApiOrderId` stays on the row, so a later `Refunded` on the
  * payment is still noticed (paid twice: Finance case).
@@ -873,7 +889,12 @@ const fallBackToSendMoney = (id: string, orderId: string, why: string) =>
  *   is status-checked first: `Paid` -> Send Money fallback; `Refunded` -> it
  *   stays `processing` and is completed by the confirmation; no clear answer
  *   -> `failed` for Finance (never a blind second payout).
- * - 3000 order not found and any other refusal: `failed`, Finance pays by hand.
+ * - 4000 "Refund amount must be between 0.01 and 0." (nothing left to refund,
+ *   so possibly already refunded): stays `processing`, never asked again and
+ *   never paid by Send Money; only the payment's status check (`Refunded`,
+ *   with the refund amount) completes it.
+ * - 3000 order not found / 4040 no completed payment with that id, and any
+ *   other refusal: `failed` with Hubtel's message, Finance pays by hand.
  */
 const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: string) => {
   const claimed = await prisma.refund.updateMany({
@@ -905,6 +926,11 @@ const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: str
     case 'already_processing':
     case 'unknown':
       return true;
+    case 'nothing_left':
+      console.error('Refund API: nothing left to refund on the order; waiting for the payment status check', {
+        refundId: r.id,
+      });
+      return true;
     case 'not_eligible':
     case 'too_small': {
       let paymentStatus = '';
@@ -926,7 +952,11 @@ const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: str
       return true;
     }
     case 'not_found':
-      await failProviderRefund(r.id, 'Refund API 3000: Hubtel has no order with this id; pay by hand');
+      // Nothing was refunded. Finance sees Hubtel's own message.
+      await failProviderRefund(
+        r.id,
+        `Refund API ${code}: ${asked.message ?? 'Hubtel has no completed payment with this id'}; pay by hand`,
+      );
       return true;
     default:
       await failProviderRefund(r.id, `Hubtel refused the refund (${code}); pay by hand`);
@@ -954,7 +984,7 @@ export const processProviderQueue = async () => {
   let sent = 0;
   try {
     const provider = (await getSetting('refund.provider')) as string;
-    const orderIdSource = await hubtelSetting('refund.api.orderIdSource', (v): v is string => typeof v === 'string', 'checkoutId');
+    const orderIdSource = await hubtelSetting('refund.api.orderIdSource', (v): v is string => typeof v === 'string', 'transactionId');
     const maxAgeDays = await hubtelSetting('refund.api.maxAgeDays', isCount, 45);
     const apiReady = provider === 'refundApi' && refundApiConfigured();
     const payoutReady = sendMoneyConfigured();
@@ -969,15 +999,28 @@ export const processProviderQueue = async () => {
     for (const r of queued) {
       if (sent >= PROVIDER_BATCH) break;
       try {
-        const txn =
+        let txn =
           apiReady && r.transactionId
             ? ((await prisma.transaction.findUnique({ where: { id: r.transactionId } })) as PaymentRow | null)
             : null;
-        const choice = chooseRefundRoute(r, txn, {
-          provider: apiReady ? 'refundApi' : 'sendMoney',
-          orderIdSource,
-          maxAgeDays,
-        });
+        const routeOptions = { provider: apiReady ? 'refundApi' : 'sendMoney', orderIdSource, maxAgeDays };
+        let choice = chooseRefundRoute(r, txn, routeOptions);
+        if (txn && choice.reason === 'no_order_id' && orderIdSource === 'transactionId') {
+          // Otherwise eligible, only the transactionId is not stored: ask the
+          // collection status check for it. Not reachable -> the refund stays
+          // queued for the next run (nothing is claimed or sent).
+          let withId: PaymentRow | null;
+          try {
+            withId = await loadPaymentTransactionId(txn);
+          } catch (error) {
+            console.error('Refund API: the payment transactionId could not be read; refund left queued:', describeError(error));
+            continue;
+          }
+          if (withId) {
+            txn = withId;
+            choice = chooseRefundRoute(r, txn, routeOptions);
+          }
+        }
         if (choice.route === 'refundApi' && txn && choice.orderId) {
           if (await sendRefundByRefundApi(r, txn, choice.orderId)) sent++;
         } else if (payoutReady) {

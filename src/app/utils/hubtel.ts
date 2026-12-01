@@ -130,6 +130,31 @@ export const payoutFailureReason = (code: PayoutFailureCode | undefined) =>
       ? 'Hubtel 3050: number not registered for mobile money'
       : 'Hubtel reported the payout failed';
 
+/**
+ * P1-MON-HUB3 (sandbox, 2026-12-01): a payout status record that failed for a
+ * low balance carries no code, only `Description: "Insufficient prepaid
+ * balance."`. That exact text reads as 4075; any other description names
+ * nothing.
+ */
+export const payoutFailureCodeOfDescription = (raw: unknown): PayoutFailureCode | undefined =>
+  typeof raw === 'string' && /^insufficient prepaid balance\.?$/i.test(raw.trim()) ? '4075' : undefined;
+
+/**
+ * P1-MON-HUB3 (sandbox, 2026-12-01): the payout status answer for a reference
+ * Hubtel has never seen is HTTP 400 `{ ResponseCode: "error", Data: "Your
+ * status check did not match any records..." }`. Both parts must be present.
+ */
+export const isPayoutStatusNoRecordBody = (body: unknown) => {
+  const code = pick(body, 'ResponseCode');
+  const text = pick(body, 'Data');
+  return (
+    typeof code === 'string' &&
+    code.trim().toLowerCase() === 'error' &&
+    typeof text === 'string' &&
+    /did not match any records/i.test(text)
+  );
+};
+
 /** Payout status check: `ResponseCode` is "success" or "0000" when `Data` is valid. */
 export const payoutStatusResponseOk = (responseCode: unknown) => {
   const code = String(responseCode ?? '').trim().toLowerCase();

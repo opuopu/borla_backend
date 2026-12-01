@@ -18,7 +18,11 @@ export const HUBTEL_REFUND_TIMEOUT_MS = 30_000;
  * - pending (0001 / HTTP 202, also a 2xx 0000): Hubtel took it.
  * - already_processing (4515 / HTTP 423): an earlier request for the same
  *   order is in progress. Never sent again.
- * - not_found (3000): Hubtel has no order with that id. Nothing was refunded.
+ * - not_found (3000, 4040): Hubtel has no order / no completed payment with
+ *   that id. Nothing was refunded.
+ * - nothing_left (4000 "Refund amount must be between 0.01 and 0."): Hubtel
+ *   has nothing left to refund on the order, so it may already be refunded.
+ *   Never asked again; only the payment's status check settles it.
  * - too_small (4000 for an order under GHS 1): nothing was refunded. Hubtel
  *   uses 4000 for other validation errors too, so it counts only when the
  *   amount we asked for is under GHS 1 or the message says so; any other 4000
@@ -31,12 +35,19 @@ export type RefundApiOutcome =
   | 'pending'
   | 'already_processing'
   | 'not_found'
+  | 'nothing_left'
   | 'too_small'
   | 'not_eligible'
   | 'rejected'
   | 'unknown';
 
 const UNDER_ONE_CEDI = /\b(less than|under|below|minimum|at least)\b[^.]{0,40}(\b1(\.0{1,2})?\b|\bone\b)/i;
+// "Refund amount must be between 0.01 and 0.": the upper bound is zero.
+const REFUND_RANGE = /refund amount must be between\s+\d+(?:\.\d+)?\s+and\s+(\d+(?:\.\d+)?)/i;
+const nothingLeftToRefund = (message: string) => {
+  const upper = REFUND_RANGE.exec(message)?.[1];
+  return upper !== undefined && /^0+(\.0+)?$/.test(upper);
+};
 const messageOf = (body: unknown) => {
   const m = pick(body, 'Message');
   return typeof m === 'string' ? m : '';
@@ -50,8 +61,9 @@ export const classifyRefundApiResponse = (
   const code = String(pick(body, 'ResponseCode') ?? '').trim();
   if (code === '0001' || code === '0000') return 'pending';
   if (code === '4515' || httpStatus === 423) return 'already_processing';
-  if (code === '3000') return 'not_found';
+  if (code === '3000' || code === '4040') return 'not_found';
   if (code === '4000') {
+    if (nothingLeftToRefund(messageOf(body))) return 'nothing_left';
     const small = (typeof amountPesewas === 'number' && amountPesewas < 100) || UNDER_ONE_CEDI.test(messageOf(body));
     return small ? 'too_small' : 'rejected';
   }
@@ -64,7 +76,13 @@ export const classifyRefundApiResponse = (
   return 'unknown';
 };
 
-export type RefundApiResult = { outcome: RefundApiOutcome; httpStatus?: number; responseCode?: string };
+export type RefundApiResult = {
+  outcome: RefundApiOutcome;
+  httpStatus?: number;
+  responseCode?: string;
+  /** Hubtel's own message, cut to 160 characters (shown to Finance). */
+  message?: string;
+};
 
 export const refundApiConfigured = () =>
   Boolean(config.HUBTEL_API_ID && config.HUBTEL_API_KEY && config.HUBTEL_POS_ID);
@@ -85,6 +103,7 @@ export const requestHubtelRefund = async (orderId: string, amountPesewas?: numbe
       outcome: classifyRefundApiResponse(status, data, amountPesewas),
       httpStatus: status,
       responseCode: code === undefined ? undefined : String(code),
+      message: messageOf(data).replace(/\s+/g, ' ').trim().slice(0, 160) || undefined,
     };
   };
   try {

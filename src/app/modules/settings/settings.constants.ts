@@ -455,12 +455,12 @@ export const SETTINGS = {
   },
   'refund.api.orderIdSource': {
     description:
-      'Which stored Hubtel id is sent to the Refund API as the order id: checkoutId (from the checkout response) or transactionId (from the payment status check). Provisional until the sandbox test shows which one Hubtel accepts',
+      'Which stored Hubtel id is sent to the Refund API as the order id: checkoutId (from the checkout response) or transactionId (from the payment status check). The sandbox accepts the transactionId only (2026-12-01); a checkoutId gets 4040',
     unit: 'text',
     zoneOverridable: false,
     schema: z.enum(['checkoutId', 'transactionId']),
-    default: 'checkoutId',
-    source: 'CD-117 (provisional)',
+    default: 'transactionId',
+    source: 'CD-117 (sandbox run 2026-12-01)',
   },
   // P1-MON-HUB2 (CD-117): Disbursement balance pre-check, top-up and wallet
   // name lookup. None of these changes an amount or a payout rule.

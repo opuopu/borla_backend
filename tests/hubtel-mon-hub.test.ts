@@ -259,6 +259,30 @@ describe('payout failure that arrives late (callback after an accepted 0001)', (
     expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(0);
   });
 
+  it('HUB3: failed with "Insufficient prepaid balance." and no code or callback reads as 4075 (hold back, alert)', async () => {
+    status('failed', { Description: 'Insufficient prepaid balance.' });
+    const out = await walletServices.syncWithdrawalOrBonusStatus(REF);
+    expect(out).toMatchObject({ status: 'failed', failureCode: '4075' });
+    expect(row()).toMatchObject({ status: 'failed', description: expect.stringMatching(/4075/) });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(0);
+    expect(journals().sort()).toEqual(['wd:wd1:failed', 'wd:wd1:hold']);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(1);
+  });
+
+  it('HUB3: any other failed description stays a generic failure (no 4075, no balance alert)', async () => {
+    status('failed', { Description: 'Insufficient prepaid balance on the recipient side' });
+    const out = await walletServices.syncWithdrawalOrBonusStatus(REF);
+    expect(out).toMatchObject({ status: 'failed' });
+    expect(out.failureCode).toBeUndefined();
+    expect(row().status).toBe('failed');
+    expect(row().description).not.toMatch(/4075/);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(0);
+    // The description never turns a record that is not `failed` into a failure.
+    status('processing', { Description: 'Insufficient prepaid balance.' });
+    expect((await fetchSendMoneyStatus(REF)).failureCode).toBeUndefined();
+  });
+
   it('a callback code alone never fails a payout: unknown or missing status stays pending', async () => {
     for (const value of ['processing', 'queued', 'reversed', 'declined', '', undefined]) {
       status(value);
@@ -702,6 +726,22 @@ describe('Send Money status record: fee and amount (no float maths)', () => {
     await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
   });
 
+  it('HUB3: HTTP 400 "error" + "did not match any records" is not_found; any other 400 still throws', async () => {
+    const noRecord = 'Your status check did not match any records. Please check the reference and try again.';
+    get.mockRejectedValue({ response: { status: 400, data: { ResponseCode: 'error', Data: noRecord } } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'not_found', feePesewas: 0 });
+    // Only one of the two parts: nothing is proved.
+    get.mockRejectedValue({ response: { status: 400, data: { ResponseCode: 'error', Data: 'Invalid merchant account' } } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+    get.mockRejectedValue({ response: { status: 400, data: { ResponseCode: '4000', Data: noRecord } } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+    get.mockRejectedValue({ response: { status: 400, data: noRecord } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+    // The same body on another status is not the documented answer.
+    get.mockRejectedValue({ response: { status: 500, data: { ResponseCode: 'error', Data: noRecord } } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+  });
+
   it('an unreadable value is never rounded: fee 0, amount null (a mismatch)', async () => {
     record({ Fees: 0.1 + 0.2, Amount: '50.123' });
     const out = await fetchSendMoneyStatus(REF);
@@ -1069,6 +1109,12 @@ describe('HUB2 Refund API answers and route choice', () => {
     expect(classifyRefundApiResponse(404, { responseCode: '4000', message: 'Order amount is less than GHS 1.00' }, 4800)).toBe('too_small');
     expect(classifyRefundApiResponse(404, { responseCode: '4000', message: 'Amount must be at least 1 cedi' })).toBe('too_small');
     expect(classifyRefundApiResponse(404, { responseCode: '4509' })).toBe('not_eligible');
+    // HUB3 (sandbox): 4040 = no completed payment with that id; 4000 with a zero upper bound = nothing left.
+    expect(classifyRefundApiResponse(404, { message: 'No completed payment with transaction ID abc.', responseCode: '4040' }, 4800)).toBe('not_found');
+    expect(classifyRefundApiResponse(400, { message: 'Refund amount must be between 0.01 and 0.', responseCode: '4000' }, 4800)).toBe('nothing_left');
+    expect(classifyRefundApiResponse(400, { message: 'Refund amount must be between 0.01 and 0.00', responseCode: '4000' }, 4800)).toBe('nothing_left');
+    expect(classifyRefundApiResponse(400, { message: 'Refund amount must be between 0.01 and 48.00', responseCode: '4000' }, 4800)).toBe('rejected');
+    expect(classifyRefundApiResponse(400, { message: 'Refund amount must be between 0.01 and 0.5', responseCode: '4000' }, 4800)).toBe('rejected');
     expect(classifyRefundApiResponse(403, { responseCode: '4030' })).toBe('rejected');
     expect(classifyRefundApiResponse(401, {})).toBe('rejected');
     expect(classifyRefundApiResponse(undefined, undefined)).toBe('unknown');
@@ -1105,6 +1151,7 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
   const BOOKING = '64b7f0c2a1b2c3d4e5f60a02';
   const REFUND = `refund:${BOOKING}:auto_unassigned:t1`;
   const ORDER = 'c'.repeat(32);
+  const CHECKOUT = 'e'.repeat(32);
   const refund = () => T().refund.find(r => r.id === REFUND)!;
 
   beforeEach(async () => {
@@ -1114,7 +1161,8 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
     T().booking.push({ id: BOOKING, userId: CUSTOMER, isRefunded: false });
     T().transaction.push({
       id: 't1', reference: 'BKpay1', clientReference: 'BKpay1', type: 'RIDE_PAYMENT', status: 'success', userId: CUSTOMER,
-      bookingId: BOOKING, amount: 48, amountPesewas: 4800, checkoutId: ORDER, providerPaymentMethod: 'mobilemoney', createdAt: new Date(),
+      bookingId: BOOKING, amount: 48, amountPesewas: 4800, checkoutId: CHECKOUT, hubtelId: ORDER,
+      providerPaymentMethod: 'mobilemoney', createdAt: new Date(),
     });
     T().refund.push({
       id: REFUND, bookingId: BOOKING, customerId: CUSTOMER, transactionId: 't1', kind: 'auto_unassigned',
@@ -1324,6 +1372,90 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
     h.routeGet({ 'api-txnstatus': payment('Refunded', '48.00') });
     expect(await confirmProviderRefunds()).toEqual({ completed: 1 });
     expect(paidJournals()).toHaveLength(1);
+  });
+
+  // ---- P1-MON-HUB3 (sandbox run 2026-12-01) ----
+  const payTxn = () => T().transaction.find(t => t.id === 't1')!;
+
+  it('HUB3: the order id is the stored transactionId by default, never the checkoutId', async () => {
+    post.mockResolvedValue({ status: 200, data: { responseCode: '0001', message: 'Transaction pending' } });
+    expect(await processProviderQueue()).toEqual({ sent: 1 });
+    expect(String(post.mock.calls[0][0])).toBe(`https://refund-api.hubtel.com/refund/1010/order/${ORDER}`);
+    expect(refund()).toMatchObject({ status: 'processing', providerReference: ORDER, refundApiOrderId: ORDER });
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('HUB3: a transactionId that is not stored is read from the collection status check before the call', async () => {
+    const TXID = 'f'.repeat(32);
+    delete payTxn().hubtelId;
+    h.routeGet({ 'api-txnstatus': () => ({ data: { data: { status: 'Paid', transactionId: TXID } } }) });
+    post.mockResolvedValue({ status: 200, data: { responseCode: '0001' } });
+    expect(await processProviderQueue()).toEqual({ sent: 1 });
+    expect(String(post.mock.calls[0][0])).toBe(`https://refund-api.hubtel.com/refund/1010/order/${TXID}`);
+    expect(payTxn().hubtelId).toBe(TXID);
+    expect(refund()).toMatchObject({ status: 'processing', providerRoute: 'refundApi', refundApiOrderId: TXID });
+  });
+
+  it('HUB3: no transactionId -> the checkoutId is never sent; an unreachable status check leaves the refund queued', async () => {
+    delete payTxn().hubtelId;
+    get.mockRejectedValue(new Error('timeout'));
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(post).not.toHaveBeenCalled();
+    expect(refund()).toMatchObject({ status: 'pending_provider', providerReference: null });
+
+    // Hubtel answers but names no transactionId: not the Refund API at all.
+    h.routeGet({ 'api-txnstatus': () => ({ data: { data: { status: 'Paid' } } }) });
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    expect(h.urls(post, 'refund-api')).toBe(0);
+    expect(post.mock.calls.some(c => String(c[0]).includes(CHECKOUT))).toBe(false);
+    expect(refund().refundApiOrderId).toBeUndefined();
+  });
+
+  it('HUB3: 4040 (no completed payment with that id) goes to Finance with the Hubtel message, never refunded', async () => {
+    post.mockRejectedValueOnce({
+      response: { status: 404, data: { message: `No completed payment with transaction ID ${ORDER}.`, responseCode: '4040' } },
+    });
+    h.routeGet({ 'api-txnstatus': payment('Paid', 48) });
+    expect(await processProviderQueue()).toEqual({ sent: 1 });
+    expect(refund()).toMatchObject({ status: 'failed', providerRoute: 'refundApi' });
+    expect(refund().failureReason).toMatch(/4040/);
+    expect(refund().failureReason).toContain('No completed payment with transaction ID');
+    expect(paidJournals()).toHaveLength(0);
+    expect(T().booking[0].isRefunded).toBe(false);
+    // Not asked again and not paid by Send Money.
+    await processProviderQueue();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('failed');
+  });
+
+  it('HUB3: 4000 "nothing left to refund" is not a refusal: settled only by a Refunded status with the amount, never sent again', async () => {
+    post.mockRejectedValueOnce({
+      response: { status: 400, data: { message: 'Refund amount must be between 0.01 and 0.', responseCode: '4000' } },
+    });
+    h.routeGet({ 'api-txnstatus': payment('Paid', 48) });
+    expect(await processProviderQueue()).toEqual({ sent: 1 });
+    expect(refund()).toMatchObject({ status: 'processing', providerRoute: 'refundApi', refundApiOrderId: ORDER });
+
+    // Never asked again, never paid by Send Money.
+    await processProviderQueue();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(h.urls(post, 'smp')).toBe(0);
+
+    // Still Paid, or Refunded with another amount: nothing completes.
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    h.routeGet({ 'api-txnstatus': payment('Refunded', 40) });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+
+    h.routeGet({ 'api-txnstatus': payment('Refunded', 48) });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 1 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('succeeded');
+    expect(paidJournals()).toHaveLength(1);
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it('a partial refund and a card payment go straight to Send Money', async () => {

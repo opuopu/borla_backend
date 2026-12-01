@@ -14,7 +14,9 @@ import {
   classifyPayoutResponse,
   hubtelUrl,
   isHubtelReference,
+  isPayoutStatusNoRecordBody,
   payoutFailureCode,
+  payoutFailureCodeOfDescription,
   PayoutFailureCode,
   payoutStatusResponseOk,
   PayoutOutcome,
@@ -102,14 +104,17 @@ export type SendMoneyStatus = {
    * What the answer proves about our reference:
    * - `found`: Hubtel returned a record of it;
    * - `not_found`: Hubtel said explicitly that it has no such transaction
-   *   (HTTP 404 with Hubtel's JSON body, or a code in
-   *   `PAYOUT_STATUS_NOT_FOUND_CODES`);
+   *   (HTTP 404 with Hubtel's JSON body, HTTP 400 with the "did not match
+   *   any records" body, or a code in `PAYOUT_STATUS_NOT_FOUND_CODES`);
    * - `unknown`: anything else (an error body, another reference, no data).
    * Only `not_found` may be read as "nothing was sent"; `unknown` never
    * releases a hold and never allows a second payment.
    */
   record: 'found' | 'not_found' | 'unknown';
-  /** 4075 / 3050 when the status record itself names it. */
+  /**
+   * 4075 / 3050 when the status record itself names it; also 4075 for a
+   * `failed` record whose description is "Insufficient prepaid balance.".
+   */
   failureCode?: PayoutFailureCode;
   transactionId?: string;
   feePesewas: number;
@@ -152,9 +157,11 @@ export const PAYOUT_STATUS_NOT_FOUND_CODES: readonly string[] = [];
  * Send Money status check for one of OUR references. An answer whose
  * `ResponseCode` is not success/0000, or that names another reference, comes
  * back with an empty status (`record: 'unknown'`) so nothing settles on it.
- * HTTP 404 with Hubtel's JSON body is the one explicit "no such transaction"
- * (`record: 'not_found'`); a 404 without it is `unknown`.
- * Throws on every other transport or HTTP error (timeout, 5xx, 4xx).
+ * HTTP 404 with Hubtel's JSON body, and HTTP 400 with the exact "did not match
+ * any records" body (sandbox, 2026-12-01), are the explicit "no such
+ * transaction" (`record: 'not_found'`); a 404 without Hubtel's body is
+ * `unknown`.
+ * Throws on every other transport or HTTP error (timeout, 5xx, any other 4xx).
  */
 export const fetchSendMoneyStatus = async (clientReference: string): Promise<SendMoneyStatus> => {
   const url = hubtelUrl(
@@ -177,6 +184,10 @@ export const fetchSendMoneyStatus = async (clientReference: string): Promise<Sen
       const envelope = body !== undefined && (pick(body, 'ResponseCode') !== undefined || pick(body, 'Message') !== undefined);
       console.log(`Send Money status: HTTP 404 (${envelope ? 'no such transaction' : 'no Hubtel body, unknown'})`);
       return { status: '', record: envelope ? 'not_found' : 'unknown', feePesewas: 0 };
+    }
+    if (res?.status === 400 && isPayoutStatusNoRecordBody(res.data)) {
+      console.log('Send Money status: HTTP 400 (no record of this reference)');
+      return { status: '', record: 'not_found', feePesewas: 0, responseCode: 'error' };
     }
     throw error;
   }
@@ -204,10 +215,13 @@ export const fetchSendMoneyStatus = async (clientReference: string): Promise<Sen
   const txId = pick(data, 'TransactionId');
   // The fee (`Fees`) is a separate field: `Amount` alone is compared with the
   // amount of our row.
+  const status = String(pick(data, 'transactionStatus') ?? '').trim().toLowerCase();
   return {
-    status: String(pick(data, 'transactionStatus') ?? '').trim().toLowerCase(),
+    status,
     record: 'found',
-    failureCode: payoutFailureCode(pick(data, 'ResponseCode')),
+    failureCode:
+      payoutFailureCode(pick(data, 'ResponseCode')) ??
+      (status === 'failed' ? payoutFailureCodeOfDescription(pick(data, 'Description')) : undefined),
     transactionId: typeof txId === 'string' && txId ? txId : undefined,
     feePesewas: typeof fees === 'number' && fees > 0 ? fees : 0,
     ...(amount === undefined ? {} : { amountPesewas: amount }),
