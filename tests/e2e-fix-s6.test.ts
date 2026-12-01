@@ -24,6 +24,7 @@ jest.mock('@app/modules/jobEvents/jobEvent.service', () => ({
   ...jest.requireActual('@app/modules/jobEvents/jobEvent.service'),
   transactionWithRetry: jest.fn(),
   recordJobEvent: jest.fn(async () => undefined),
+  recordNumberedJobEvents: jest.fn(async () => undefined),
   updateBookingWithEvent: jest.fn(),
 }));
 jest.mock('@app/modules/dispatch/dispatch.service', () => ({
@@ -135,7 +136,11 @@ beforeEach(() => {
     Object.assign(job, data);
     return { count: 1 };
   });
+  // E2E-FIX-S7: the accept answer's rider block comes from this read (no
+  // longer loaded inside the accept transaction).
   db.user.findUnique.mockResolvedValue({
+    id: RIDER,
+    name: 'Kofi Rider',
     role: 'rider',
     riderVerified: true,
     isDeleted: false,

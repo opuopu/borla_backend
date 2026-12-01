@@ -17,6 +17,8 @@ jest.mock('@app/shared/prisma', () => {
 });
 jest.mock('@app/modules/jobEvents/jobEvent.service', () => ({
   recordJobEvent: jest.fn(),
+  recordNumberedJobEvents: jest.fn(),
+  LONG_TX_TIMEOUT_MS: 45_000,
   transactionWithRetry: jest.fn(async (fn: any) => fn(require('@app/shared/prisma').default)),
 }));
 jest.mock('@app/utils/socket', () => ({
@@ -109,7 +111,8 @@ describe('start trip capacity', () => {
       })),
     );
     db.disposalTrip.create.mockResolvedValue({ id: TRIP });
-    db.booking.updateMany.mockResolvedValue({ count: 1 });
+    // E2E-60: one guarded write for every job of the trip.
+    db.booking.updateMany.mockResolvedValue({ count: bags.length });
   };
   const input = (n: number) => ({
     bookingIds: Array.from({ length: n }, (_, i) => bid(i + 1)),

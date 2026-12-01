@@ -68,37 +68,80 @@ const startEventSeq = async (tx: Tx, bookingId: string): Promise<number> => {
  * concurrent transitions of one booking therefore conflict and one retries or
  * fails instead of writing the same seq.
  */
-export const recordJobEvent = async (tx: Tx, input: JobEventInput) => {
+const eventRow = (input: JobEventInput, seq: number, jobNumber: string | null | undefined) => {
   const ctx = getRequestContext();
+  return {
+    bookingId: input.bookingId,
+    jobNumber: jobNumber ?? null,
+    seq,
+    type: input.type,
+    fromStatus: input.fromStatus ?? null,
+    toStatus: input.toStatus ?? null,
+    actorType: input.actor.type,
+    actorId: input.actor.id ?? null,
+    source: input.source ?? ctx?.source ?? 'system',
+    correlationId: input.correlationId ?? ctx?.correlationId ?? newCorrelationId(),
+    reason: input.reason ?? null,
+    ...(input.data ? { data: input.data as object } : {}),
+  };
+};
+
+export const recordJobEvent = async (tx: Tx, input: JobEventInput) => {
   const booking = await tx.booking.update({
     where: { id: input.bookingId },
     data: { eventSeq: { increment: 1 } },
     select: { eventSeq: true, jobNumber: true },
   });
   const seq = booking.eventSeq ?? (await startEventSeq(tx, input.bookingId));
-  return tx.jobEvent.create({
-    data: {
-      bookingId: input.bookingId,
-      jobNumber: booking.jobNumber ?? null,
-      seq,
-      type: input.type,
-      fromStatus: input.fromStatus ?? null,
-      toStatus: input.toStatus ?? null,
-      actorType: input.actor.type,
-      actorId: input.actor.id ?? null,
-      source: input.source ?? ctx?.source ?? 'system',
-      correlationId:
-        input.correlationId ?? ctx?.correlationId ?? newCorrelationId(),
-      reason: input.reason ?? null,
-      ...(input.data ? { data: input.data as object } : {}),
-    },
-  });
+  return tx.jobEvent.create({ data: eventRow(input, seq, booking.jobNumber) });
+};
+
+/** The booking fields a numbered event needs, as read back after the caller's own write. */
+export type NumberedBooking = { id: string; eventSeq?: number | null; jobNumber?: string | null };
+
+/**
+ * E2E-54/E2E-60: events for a caller whose own guarded booking write, in this
+ * transaction, already raised `eventSeq` by the number of events of that
+ * booking (`eventSeq: { increment: n }` in the same update that changes the
+ * job). `bookings` are the rows as read back after that write. One
+ * `createMany` for every event instead of two writes per event. The booking
+ * document is still written in the transaction, so two concurrent transitions
+ * of one booking conflict as before. A booking whose counter was never started
+ * (the increment left it empty) takes the single-event path.
+ */
+export const recordNumberedJobEvents = async (
+  tx: Tx,
+  bookings: NumberedBooking[],
+  events: JobEventInput[],
+) => {
+  const byId = new Map(bookings.map(b => [b.id, b]));
+  const perBooking = new Map<string, JobEventInput[]>();
+  for (const e of events) {
+    perBooking.set(e.bookingId, [...(perBooking.get(e.bookingId) ?? []), e]);
+  }
+  const rows: ReturnType<typeof eventRow>[] = [];
+  for (const [bookingId, list] of perBooking) {
+    const booking = byId.get(bookingId);
+    if (!booking) throw new Error(`No booking row for the job events of ${bookingId}`);
+    if (typeof booking.eventSeq !== 'number') {
+      for (const e of list) await recordJobEvent(tx, e);
+      continue;
+    }
+    const first = booking.eventSeq - list.length + 1;
+    list.forEach((e, i) => rows.push(eventRow(e, first + i, booking.jobNumber)));
+  }
+  if (rows.length === 1) await tx.jobEvent.create({ data: rows[0] });
+  else if (rows.length > 1) await tx.jobEvent.createMany({ data: rows });
 };
 
 // E2E-49: a conflicting writer is often still open when the loser retries, so
 // an immediate retry meets the same conflict. Each retry waits a little
 // longer (with jitter) first: about 1 s in total before the 409.
 const MAX_TX_ATTEMPTS = 5;
+export const TX_MAX_WAIT_MS = 10_000;
+export const TX_TIMEOUT_MS = 20_000;
+/** For a transaction over several jobs (disposal trip steps). */
+export const LONG_TX_TIMEOUT_MS = 45_000;
 const TX_RETRY_BASE_MS = 60;
 
 /** Pure: the wait before attempt `attempt + 1` (60, 120, 240, 480 ms, plus up to 50%). */
@@ -119,10 +162,17 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
  */
 export const transactionWithRetry = async <T>(
   fn: (tx: Tx) => Promise<T>,
+  options: { maxWait?: number; timeout?: number } = {},
 ): Promise<T> => {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await prisma.$transaction(fn);
+      // E2E-60: explicit limits (the client default is 10 s); a long step
+      // passes its own. A step that still runs out ends as P2028, which the
+      // error handler answers with a clear message.
+      return await prisma.$transaction(fn, {
+        maxWait: options.maxWait ?? TX_MAX_WAIT_MS,
+        timeout: options.timeout ?? TX_TIMEOUT_MS,
+      });
     } catch (error) {
       const code = (error as { code?: string })?.code;
       if (code === 'P2034' && attempt < MAX_TX_ATTEMPTS) {
@@ -161,8 +211,20 @@ export const updateBookingWithEvent = async (
   event: JobEventInput,
 ) =>
   transactionWithRetry(async tx => {
-    const { count } = await tx.booking.updateMany({ where, data });
-    if (count === 1) await recordJobEvent(tx, event);
+    // E2E-54: the event number is raised by the same write that changes the
+    // job (one read back instead of a second update).
+    const { count } = await tx.booking.updateMany({
+      where,
+      data: { ...(data as Record<string, unknown>), eventSeq: { increment: 1 } } as typeof data,
+    });
+    if (count === 1) {
+      const row = await tx.booking.findUnique({
+        where: { id: event.bookingId },
+        select: { id: true, eventSeq: true, jobNumber: true },
+      });
+      if (row) await recordNumberedJobEvents(tx, [row], [event]);
+      else await recordJobEvent(tx, event);
+    }
     return count;
   });
 

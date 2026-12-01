@@ -634,13 +634,14 @@ export const assertRiderCanTakeJob = async (
   riderId: string,
   job: TJobForDispatch,
 ) => {
-  const rider = await prisma.user.findUnique({
-    where: { id: riderId },
-    select: riderSelect,
-  });
+  // E2E-54: the three reads run together (-1 = no rate stamped on a quote).
+  const [rider, baseCtx, quoteBps] = await Promise.all([
+    prisma.user.findUnique({ where: { id: riderId }, select: riderSelect }),
+    loadContext([riderId]),
+    commissionBpsForJob(job, -1),
+  ]);
   if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
-  const baseCtx = await loadContext([riderId]);
-  const ctx = { ...baseCtx, commissionBps: await commissionBpsForJob(job, baseCtx.commissionBps) };
+  const ctx = { ...baseCtx, commissionBps: quoteBps === -1 ? baseCtx.commissionBps : quoteBps };
   const result = evaluate(rider, job, ctx);
   if (!result.eligible) {
     const account = result.reasons.some(r => ACCOUNT_EXCLUSIONS.includes(r));

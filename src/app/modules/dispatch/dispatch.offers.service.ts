@@ -337,6 +337,9 @@ export const createOffersForJob = async (
       offerId: offer.id,
       offerExpiresAt: expiresAt.toISOString(),
       offerTimeoutSeconds: Number(timeoutSeconds),
+      // E2E-62: every offer names its job, a repeated one too (the caller's
+      // payload did not always carry it).
+      jobNumber: job.jobNumber ?? null,
     };
     emitToUser(offer.riderId, 'offer.created', {
       ...riderPayload,
@@ -358,6 +361,7 @@ export const createOffersForJob = async (
       data: {
         offerId: offer.id,
         jobId: job.id,
+        ...(job.jobNumber ? { jobNumber: job.jobNumber } : {}),
         deepLink: `borla://job/${job.id}`,
       },
     });

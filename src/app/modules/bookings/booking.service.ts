@@ -53,6 +53,7 @@ import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import {
   nextJobNumber,
   recordJobEvent,
+  recordNumberedJobEvents,
   staleToConflict,
   transactionWithRetry,
   updateBookingWithEvent,
@@ -1496,12 +1497,19 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
         isDeleted: true,
         location: true,
         wasteCapacity: true,
+        // The accept answer's rider block (read here, not in the transaction).
+        id: true,
+        name: true,
+        email: true,
+        phoneNumber: true,
+        profilePicture: true,
       },
     }),
     prisma.booking.findUnique({
       where: { id: bookingId },
       select: {
         id: true,
+        userId: true,
         status: true,
         riderId: true,
         pickupLocation: true,
@@ -1591,7 +1599,15 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
 
   // P1-DSP-1: zone, state (online, not paused, no other busy job, not
   // transfer-bound), wallet minimum when enabled, capacity.
-  const { capacityBags } = await assertRiderCanTakeJob(riderId, booking);
+  // E2E-54: the customer block of the answer is read alongside, so the accept
+  // transaction does not load it.
+  const [{ capacityBags }, customer] = await Promise.all([
+    assertRiderCanTakeJob(riderId, booking),
+    prisma.user.findUnique({
+      where: { id: booking.userId },
+      select: { id: true, name: true, email: true, phoneNumber: true, profilePicture: true },
+    }),
+  ]);
   timer.mark('eligibility');
 
   // Calculate distance and time
@@ -1690,36 +1706,18 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
         riderSearchStatus: 'accepted',
         nextRiderSearchAt: null,
         riderSearchLockUntil: null,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            phoneNumber: true,
-            profilePicture: true,
-          },
-        },
-        rider: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            phoneNumber: true,
-            profilePicture: true,
-          },
-        },
+        // E2E-54: the event number is raised by this same write.
+        eventSeq: { increment: 1 },
       },
      });
-     await recordJobEvent(tx, {
+     await recordNumberedJobEvents(tx, [accepted], [{
        bookingId,
        type: JOB_EVENT.accepted,
        fromStatus: 'pending',
        toStatus: 'accepted',
        actor: { type: 'rider', id: riderId },
        data: { price: booking.price, estimatedDistance },
-     });
+     }]);
      // P1-MON-4 (CD-34): accepting a cash job reserves its commission (+ tax)
      // from the operating wallet, up to what is available; released on a
      // legitimate cancel or release, used when the cash is confirmed.
@@ -1736,7 +1734,17 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
          requiredPesewas: split.commissionPesewas + split.taxPesewas,
        });
      }
-     return accepted;
+     return {
+       ...accepted,
+       user: customer,
+       rider: {
+         id: rider.id,
+         name: rider.name,
+         email: rider.email,
+         phoneNumber: rider.phoneNumber,
+         profilePicture: rider.profilePicture,
+       },
+     };
     })
     .catch((error: unknown) => {
       if (
@@ -1798,11 +1806,10 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
   });
 
   // P1-DSP-3: ETA for the late-rider timers (a failure only leaves the job
-  // without a late check, never blocks the accept).
-  await onRiderAccepted(updatedBooking.id, riderId, etaMinutes).catch(error =>
-    console.error('ETA setup failed:', describeError(error)),
-  );
-  timer.mark('eta');
+  // without a late check, never blocks the accept). E2E-54: it is not part of
+  // the answer, so it no longer holds the response (it is guarded on the job
+  // still being accepted by this rider).
+  runAfterResponse('ETA setup', () => onRiderAccepted(updatedBooking.id, riderId, etaMinutes));
   timer.done();
 
   return updatedBooking;
@@ -2223,6 +2230,8 @@ const markArrivedAtPickup = async (bookingId: string, riderId: string) => {
     data: {
       status: 'arrived_pickup',
       arrivedAtPickup: new Date(),
+      // E2E-54: the event number is raised by this same write.
+      eventSeq: { increment: 1 },
     },
     include: {
       user: {
@@ -2245,13 +2254,13 @@ const markArrivedAtPickup = async (bookingId: string, riderId: string) => {
       },
     },
   });
-    await recordJobEvent(tx, {
+    await recordNumberedJobEvents(tx, [changed], [{
       bookingId,
       type: JOB_EVENT.arrivedPickup,
       fromStatus: booking.status,
       toStatus: 'arrived_pickup',
       actor: { type: 'rider', id: riderId },
-    });
+    }]);
     return changed;
   }).catch(staleToConflict);
 

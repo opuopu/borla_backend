@@ -8,8 +8,6 @@ import { paymentServices } from './payment.service';
 import { callbackRecentlyChecked, hubtelCallbackRefs } from './payment.callback';
 import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
-import { notificationService } from '../notifications/notification.service';
-import { jobNotice, noticeRecipients } from '../bookings/booking.notices';
 import { sendJobNotices } from '../bookings/booking.notify';
 import { runAfterResponse } from '../../utils/afterResponse';
 import AppError from '../../error/AppError';
@@ -124,29 +122,9 @@ const handleBookingCallback = catchAsync(
         console.log(
           `Booking ${updatedBooking.id} paid online (transaction ${updatedTransaction.id}, rider credited: ${result.credited}).`,
         );
-
-        // E2E-48: plain wording, one text per recipient.
-        const jobNumber = (updatedBooking as { jobNumber?: string | null }).jobNumber;
-        for (const r of noticeRecipients(updatedBooking.userId, updatedBooking.riderId)) {
-          const notice = jobNotice('payment_success', r.role, { jobNumber });
-          await notificationService.createNotificationForUsers([r.userId], {
-            type: 'booking_payment_callback_success',
-            ...notice,
-            data: {
-              bookingId: updatedBooking.id,
-              transactionId: updatedTransaction.id,
-              status: 'success',
-            },
-          });
-          emitToUser(r.userId, 'payment:callback', {
-            bookingId: updatedBooking.id,
-            transactionId: updatedTransaction.id,
-            // MA-8d2: the attempt this event belongs to.
-            clientReference,
-            status: 'success',
-            message: notice.message,
-          });
-        }
+        // E2E-58: the notices and the `payment:callback` event are sent by
+        // the status check that settled it (payment.notify.ts), the same for
+        // every path.
       }
     } else {
       // 4. Handle Failed Payments (e.g., Wrong PIN, Insufficient Funds)

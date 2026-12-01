@@ -1196,7 +1196,7 @@ const settleVerifiedTopUp = async (
 ) =>
   ledgerTransaction(async tx => {
     const txn = await tx.transaction.findUnique({ where: { id: transactionId } });
-    if (!txn || txn.type !== 'TOPUP') return false;
+    if (!txn || txn.type !== 'TOPUP') return null;
     const amountPesewas = withdrawalPesewasOf(txn);
     const { count } = await tx.transaction.updateMany({
       where: { id: txn.id, type: 'TOPUP', status: { in: ['pending', 'failed'] } },
@@ -1208,14 +1208,20 @@ const settleVerifiedTopUp = async (
         ...(refs.checkoutId ? { checkoutId: refs.checkoutId } : {}),
       },
     });
-    if (count !== 1) return false;
-    await moneyPostings.postTopUp(tx, {
+    if (count !== 1) return null;
+    const posted = await moneyPostings.postTopUp(tx, {
       riderId: txn.userId,
       transactionId: txn.id,
       amountPesewas,
       feePesewas: refs.chargesPesewas ?? 0,
     });
-    return true;
+    // E2E-63: figures for the rider's notice (null above = not credited now).
+    return {
+      riderId: txn.userId,
+      transactionId: txn.id,
+      amountPesewas,
+      commissionSettledPesewas: Math.min(posted.commissionSettledPesewas, amountPesewas),
+    };
   });
 
 export const walletServices = {

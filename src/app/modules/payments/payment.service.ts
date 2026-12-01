@@ -5,6 +5,7 @@ import {
   transactionWithRetry,
 } from '../jobEvents/jobEvent.service';
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
+import { announceBookingPaymentSettled, announceTopUpSettled } from './payment.notify';
 import { paymentSettlement } from './payment.settlement';
 import { notePaymentMethodSwitch } from '../bookings/booking.paymentMethod';
 import { bookingPriceBreakdown, hasPendingQuote, quoteTaxRatesOf } from '../pricing/pricing.service';
@@ -916,9 +917,14 @@ const syncTransactionStatus = async (
     };
     if (txn.type === 'TOPUP') {
       const credited = await walletServices.settleVerifiedTopUp(txn.id, refs);
-      return { success: credited, status: 'Paid', settlement: null };
+      // E2E-63: the rider is told once, by the call that credited it.
+      if (credited) announceTopUpSettled(credited, clientReference);
+      return { success: !!credited, status: 'Paid', settlement: null };
     }
     const settlement = await paymentSettlement.settleOnlineBookingPayment(clientReference, refs);
+    // E2E-58: told here, so every path that settles (callback, verify,
+    // reconcile cron) sends the same notices and rider event, once.
+    announceBookingPaymentSettled(settlement, clientReference);
     return { success: settlement.settled, status: 'Paid', settlement };
   } catch (error) {
     console.error('Error syncing transaction status:', describeError(error));

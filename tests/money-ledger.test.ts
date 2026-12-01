@@ -33,9 +33,16 @@ const fakeTx = () => {
       },
     },
     ledgerAccount: {
-      upsert: async ({ where, create }: any) => {
-        if (!accounts.has(where.id)) accounts.set(where.id, { ...create, balancePesewas: 0, entryCount: 0 });
-        return { id: where.id };
+      // E2E-54: one write per leg (created with the amount, or raised).
+      upsert: async ({ where, create, update }: any) => {
+        const a = accounts.get(where.id);
+        if (!a) {
+          accounts.set(where.id, { balancePesewas: 0, entryCount: 0, ...create });
+        } else {
+          a.balancePesewas += update?.balancePesewas?.increment ?? 0;
+          a.entryCount += update?.entryCount?.increment ?? 0;
+        }
+        return { id: where.id, balancePesewas: accounts.get(where.id)!.balancePesewas };
       },
       updateMany: async ({ where, data }: any) => {
         const a = accounts.get(where.id);

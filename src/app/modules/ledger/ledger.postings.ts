@@ -223,8 +223,10 @@ export const postTopUp = async (
     riderId: p.riderId,
     actor: { type: 'webhook' },
   });
-  if (r.created) await recoverRiderDebt(tx, p.riderId);
-  return r;
+  // E2E-63: how much of the wallet went straight to commission owed, so the
+  // rider can be told (reporting only; the postings are unchanged).
+  const debt = r.created ? await recoverRiderDebt(tx, p.riderId) : null;
+  return { ...r, commissionSettledPesewas: debt?.fromOperatingPesewas ?? 0 };
 };
 
 // ---- allocation per job --------------------------------------------------
@@ -523,10 +525,11 @@ export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
       take: 200,
     })
   ).filter(a => undisputedOutstandingOf(a) > 0);
-  if (!owed.length) return { recoveredPesewas: 0 };
+  if (!owed.length) return { recoveredPesewas: 0, fromOperatingPesewas: 0 };
   let withdrawable = await balanceOf(riderAccount(ACCOUNT.withdrawable, riderId), tx);
   let operating = await balanceOf(riderAccount(ACCOUNT.operatingAvailable, riderId), tx);
   let recovered = 0;
+  let fromOperating = 0;
   for (const a of owed) {
     let outstanding = a.commissionOutstandingPesewas;
     // Never below the disputed part (E2E-40).
@@ -566,11 +569,14 @@ export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
       outstanding -= take;
       recovered += take;
       if (source === 'earnings') withdrawable -= take;
-      else operating -= take;
+      else {
+        operating -= take;
+        fromOperating += take;
+      }
     }
     if (withdrawable <= 0 && operating <= 0) break;
   }
-  return { recoveredPesewas: recovered };
+  return { recoveredPesewas: recovered, fromOperatingPesewas: fromOperating };
 };
 
 // ---- disposal flag holds only the disputed amount (CD-62) ------------------

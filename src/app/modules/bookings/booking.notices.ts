@@ -17,7 +17,12 @@ export type NoticeEvent =
   | 'heading_to_station'
   | 'completed'
   | 'search_expired'
-  | 'cancelled_by_customer';
+  | 'cancelled_by_customer'
+  // E2E-61: revised quote (the socket event stays; this is the stored notice).
+  | 'quote_proposed'
+  | 'quote_accepted'
+  | 'quote_rejected'
+  | 'quote_withdrawn';
 export type Notice = { title: string; message: string };
 
 type NoticeContext = {
@@ -27,6 +32,8 @@ type NoticeContext = {
   amountPesewas?: number | null;
   /** How the job was paid, for the "payment collected" wording. */
   method?: 'cash' | 'online' | 'receivable' | null;
+  /** Bags counted in a revised quote. */
+  bagCount?: number | null;
 };
 
 const jobLabel = (jobNumber?: string | null) => (jobNumber ? `job ${jobNumber}` : 'the job');
@@ -43,6 +50,11 @@ const SINGLE_AUDIENCE: Partial<Record<NoticeEvent, NoticeRole>> = {
   payment_initiated: 'customer',
   search_expired: 'customer',
   cancelled_by_customer: 'rider',
+  // E2E-61: the party who acted is not told about its own action.
+  quote_proposed: 'customer',
+  quote_withdrawn: 'customer',
+  quote_accepted: 'rider',
+  quote_rejected: 'rider',
 };
 
 /** Pure: title and message of one job notice for one recipient. */
@@ -130,6 +142,38 @@ export const jobNotice = (event: NoticeEvent, role: NoticeRole, ctx: NoticeConte
       return role === 'rider'
         ? { title: 'Job Cancelled', message: `The customer cancelled ${job}. You do not need to go to the pickup.` }
         : { title: 'Booking Cancelled', message: `You cancelled ${job}.` };
+    case 'quote_proposed': {
+      const bags =
+        typeof ctx.bagCount === 'number' ? `${ctx.bagCount} bag${ctx.bagCount === 1 ? '' : 's'}` : 'the bags';
+      const price = amount ? ` The new price is ${amount}.` : '';
+      return role === 'customer'
+        ? {
+            title: 'Revised Price',
+            message: `Your rider counted ${bags} for ${job}.${price} Open the booking to accept or decline.`,
+          }
+        : { title: 'Revised Price Sent', message: `You sent a revised price for ${job}. Wait for the customer's answer.` };
+    }
+    case 'quote_accepted':
+      return role === 'rider'
+        ? {
+            title: 'Revised Price Accepted',
+            message: `The customer accepted the revised price${amount ? ` of ${amount}` : ''} for ${job}. You can collect the bags.`,
+          }
+        : { title: 'Revised Price Accepted', message: `You accepted the revised price${amount ? ` of ${amount}` : ''} for ${job}.` };
+    case 'quote_rejected':
+      return role === 'rider'
+        ? {
+            title: 'Revised Price Declined',
+            message: `The customer declined the revised price for ${job}. The original price stays.`,
+          }
+        : { title: 'Revised Price Declined', message: `You declined the revised price for ${job}. The original price stays.` };
+    case 'quote_withdrawn':
+      return role === 'customer'
+        ? {
+            title: 'Revised Price Withdrawn',
+            message: `Your rider withdrew the revised price for ${job}. The original price stays.`,
+          }
+        : { title: 'Revised Price Withdrawn', message: `You withdrew the revised price for ${job}.` };
   }
 };
 

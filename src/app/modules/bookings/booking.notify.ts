@@ -20,6 +20,7 @@ type SendOptions = {
   riderName?: string | null;
   amountPesewas?: number | null;
   method?: 'cash' | 'online' | 'receivable' | null;
+  bagCount?: number | null;
   /** Extra fields of the notification `data`. */
   data?: Record<string, unknown>;
   /** Also emit this socket event to each recipient, with its own message. */
@@ -37,6 +38,7 @@ export const sendJobNotices = async (event: NoticeEvent, job: NoticeJob, options
         jobNumber: job.jobNumber,
         amountPesewas: options.amountPesewas,
         method: options.method,
+        bagCount: options.bagCount,
       });
       if (options.socketEvent) {
         emitToUser(r.userId, options.socketEvent, {

@@ -30,6 +30,10 @@ const MODELS = [
   'auditLog',
   'providerTransfer',
   'approvalRequest',
+  // E2E-FIX-S7: disposal trip start and the settings cache.
+  'disposalTrip',
+  'station',
+  'systemSetting',
 ] as const;
 
 const DEFAULTS: Record<string, Row> = {

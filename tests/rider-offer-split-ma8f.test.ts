@@ -282,9 +282,10 @@ describe('money review fixes', () => {
       ...lines(8000), pricePesewas: 8000, commissionPesewas: 1600, taxPesewas: 0, owedPesewas: 1600,
       riderKeepsPesewas: 6400, commissionBps: 2000,
     });
-    // No commission or tax setting is read (only unrelated display settings).
-    const keysRead = db.systemSetting.findMany.mock.calls.flatMap((c: any) => c[0].where.key.in);
-    expect(keysRead.filter((k: string) => /^(commission|tax)\./.test(k))).toEqual([]);
+    // The figures above are the allocation's (20%), not the current setting
+    // (25% default), and no quote is read. E2E-FIX-S7: a settings miss now
+    // loads every key in one query, so the query no longer shows which keys
+    // a caller used.
     expect(db.jobQuote.findUnique).not.toHaveBeenCalled();
   });
 

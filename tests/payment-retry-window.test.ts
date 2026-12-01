@@ -8,7 +8,10 @@ jest.mock('@app/shared/prisma', () => ({
   },
 }));
 jest.mock('@app/utils/socket', () => ({ emitToUser: jest.fn() }));
-jest.mock('@app/modules/jobEvents/jobEvent.service', () => ({ recordJobEvent: jest.fn() }));
+jest.mock('@app/modules/jobEvents/jobEvent.service', () => ({
+  recordJobEvent: jest.fn(),
+  recordNumberedJobEvents: jest.fn(),
+}));
 jest.mock('@app/modules/pricing/pricing.service', () => ({
   hasPendingQuote: jest.fn().mockResolvedValue(false),
 }));
