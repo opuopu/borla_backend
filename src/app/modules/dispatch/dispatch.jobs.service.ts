@@ -5,7 +5,7 @@ import { Prisma, bookingStatus } from '../../../generated/prisma';
 import { JOB_NUMBER_PATTERN } from '../jobEvents/jobEvent.service';
 import { bookingIdsInZones } from '../kpi/kpi.zone';
 import { bookingPriceBreakdown } from '../pricing/pricing.service';
-import { momoCustomerFeeBasisPoints, momoCustomerFeePesewas } from '../payments/payment.fee';
+import { momoCustomerFeePesewas } from '../payments/payment.fee';
 
 // P1-DSP-1 (for AP-2 Live Jobs): staff read-only views of jobs. No writes.
 
@@ -253,15 +253,12 @@ export const getJob = async (ref: string) => {
     ? await prisma.jobQuote.findUnique({ where: { id: booking.quoteId } })
     : null;
   const { notifiedRiderIds, ...rest } = booking;
-  // P1-TAX-1: receipt lines (+ quote rates) and, for a MoMo job, the
-  // provisional MoMo fee estimate on the total (CD-50; never charged by us).
+  // P1-TAX-1: receipt lines (+ quote rates) and, for a MoMo job, the MoMo
+  // fee estimate on the total (CD-50; never charged by us). P1-MON-HUB5: from
+  // Hubtel's published consumer-pays table (channel unknown = MTN table).
   const breakdown = bookingPriceBreakdown(rest, quote);
-  const feeBps =
-    breakdown && rest.paymentMethod !== 'cash'
-      ? await momoCustomerFeeBasisPoints().catch(() => null)
-      : null;
   const momoFeePesewas =
-    breakdown && typeof feeBps === 'number' ? momoCustomerFeePesewas(breakdown.totalPesewas, feeBps) : null;
+    breakdown && rest.paymentMethod !== 'cash' ? momoCustomerFeePesewas(breakdown.totalPesewas) : null;
 
   return {
     ...toListItem(booking, quote?.totalPesewas ?? null),

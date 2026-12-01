@@ -385,12 +385,12 @@ export const SETTINGS = {
   },
   'payments.momoCustomerFeeBasisPoints': {
     description:
-      'PROVISIONAL until Hubtel confirms: estimated MoMo checkout fee the customer pays on top of the job price, shown before checkout (display only; Hubtel adds its own fee, the job price, commission and ledger are unchanged)',
+      'DEPRECATED (P1-MON-HUB5), no longer read: the checkout fee estimate now comes from the Hubtel published consumer-pays fee table (utils/hubtelFees.ts). Was: estimated MoMo checkout fee in basis points, display only',
     unit: 'basis_points',
     zoneOverridable: false,
     schema: z.number().int().min(0).max(1_000),
     default: 0,
-    source: 'CD-50 (provisional, MA-1y)',
+    source: 'CD-50 (MA-1y; deprecated by P1-MON-HUB5)',
   },
   'wallet.debtBlockThreshold': {
     description:
@@ -473,14 +473,23 @@ export const SETTINGS = {
     default: true,
     source: 'CD-117',
   },
+  'payout.balanceCheck.feeSource': {
+    description:
+      'Where the fee estimate of the balance pre-check comes from: hubtel_table = the Hubtel published Send Money fee table (utils/hubtelFees.ts, read 2026-12-01); basis_points = the older flat percent in payout.balanceCheck.feeBasisPoints. An estimate only: it delays a send, it never changes an amount or the ledger',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['hubtel_table', 'basis_points']),
+    default: 'hubtel_table',
+    source: 'CD-117 (P1-MON-HUB5)',
+  },
   'payout.balanceCheck.feeBasisPoints': {
     description:
-      'Fee estimate added to the amount in the balance pre-check, in basis points of the amount (100 = 1%). Provisional: Hubtel has not confirmed its Send Money fee',
+      'Used only when payout.balanceCheck.feeSource is basis_points: fee estimate added to the amount in the balance pre-check, in basis points of the amount (100 = 1%), rounded up',
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(0).max(1000),
     default: 100,
-    source: 'CD-117 (provisional)',
+    source: 'CD-117 (fallback since P1-MON-HUB5)',
   },
   'payout.lowBalanceAlertPesewas': {
     description:

@@ -533,7 +533,7 @@ const requestRiderWithdrawal = async (
   // delay anything.
   let covered = true;
   try {
-    covered = await disbursementCovers(amountPesewas, clientReference);
+    covered = await disbursementCovers(amountPesewas, clientReference, channel);
   } catch (error) {
     console.error('Balance pre-check failed (sending):', describeError(error));
   }
@@ -727,7 +727,7 @@ const assignBonusToRider = async (
   // top-up. An unreadable balance does not stop the bonus.
   let covered = true;
   try {
-    covered = await disbursementCovers(amountPesewas, clientReference);
+    covered = await disbursementCovers(amountPesewas, clientReference, rider.payoutChannel);
   } catch (error) {
     console.error('Balance pre-check failed (sending):', describeError(error));
   }

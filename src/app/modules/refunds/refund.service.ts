@@ -746,7 +746,7 @@ const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
   const clientReference = refundPayoutReference(r.id);
   // P1-MON-HUB2: balance pre-check before the claim. Not covered = the refund
   // stays queued (`pending_provider`) and is tried again on the next run.
-  if (gate && !(await gate.covers(r.amountPesewas, clientReference))) return false;
+  if (gate && !(await gate.covers(r.amountPesewas, clientReference, channel))) return false;
   const claimed = await prisma.refund.updateMany({
     where: { id: r.id, status: REFUND_STATUS.pendingProvider },
     data: {

@@ -1541,7 +1541,7 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
 
   it('balance pre-check: a Send Money refund the balance does not cover stays queued', async () => {
     refund().amountPesewas = 2000; // partial -> Send Money
-    Object.assign(h.S, { 'payout.balanceCheck.enabled': true, 'payout.balanceCheck.feeBasisPoints': 100 });
+    Object.assign(h.S, { 'payout.balanceCheck.enabled': true, 'payout.balanceCheck.feeSource': 'basis_points', 'payout.balanceCheck.feeBasisPoints': 100 });
     h.routeGet({ 'inter-transfers/prepaid': () => ({ data: { responseCode: '0000', data: { amount: 20.19 } } }) });
     expect(await processProviderQueue()).toEqual({ sent: 0 });
     expect(post).not.toHaveBeenCalled();
@@ -1562,7 +1562,7 @@ describe('HUB2 disbursement balance pre-check', () => {
 
   beforeEach(async () => {
     h.reset();
-    Object.assign(h.S, { 'payout.balanceCheck.enabled': true, 'payout.balanceCheck.feeBasisPoints': 100, 'payout.lowBalanceAlertPesewas': 0 });
+    Object.assign(h.S, { 'payout.balanceCheck.enabled': true, 'payout.balanceCheck.feeSource': 'basis_points', 'payout.balanceCheck.feeBasisPoints': 100, 'payout.lowBalanceAlertPesewas': 0 });
     jest.spyOn(settingsServices, 'resolveSetting').mockImplementation((async (key: string) => ({
       value: key === 'payout.minimumAmount' ? 100 : key === 'payout.maximumPerDay' ? 1_000_000 : null,
     })) as never);
@@ -1589,6 +1589,18 @@ describe('HUB2 disbursement balance pre-check', () => {
     expect(await gate.covers(5000, 'B')).toBe(true); // needs 5050 -> 0 left
     expect(await gate.covers(100, 'C')).toBe(false);
     expect(gate.shortfallPesewas()).toBe(101);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1-MON-HUB5: by default the gate adds the published Send Money fee for the channel', async () => {
+    delete h.S['payout.balanceCheck.feeSource']; // not set = the table
+    h.routeGet({ 'inter-transfers/prepaid/2020': balance('2037.50') });
+    const gate = openBalanceGate();
+    expect(await gate.covers(2000, 'A', 'mtn-gh')).toBe(true); // 20.00 + 0.50 -> 2017.00 left
+    expect(await gate.covers(200_000, 'B', 'vodafone-gh')).toBe(false); // 2000.00 + 17.50 (Telecel top band)
+    expect(await gate.covers(200_000, 'C', 'mtn-gh')).toBe(true); // 2000.00 + 10.00 -> 7.00 left
+    expect(await gate.covers(500, 'D')).toBe(true); // 5.00 + 0.10 -> 1.90 left
+    expect(gate.balancePesewas()).toBe(190);
     expect(get).toHaveBeenCalledTimes(1);
   });
 

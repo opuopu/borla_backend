@@ -1,4 +1,6 @@
-// MA-1y item 2 (CD-50, provisional): MoMo fee on top is a display estimate only.
+// MA-1y item 2 (CD-50): MoMo fee on top is a display estimate only.
+// P1-MON-HUB5: the estimate is Hubtel's published consumer-pays table (MTN
+// table when the channel is unknown); band edges are in hubtel-fees.test.ts.
 jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
@@ -8,19 +10,11 @@ jest.mock('@app/shared/prisma', () => ({
     transaction: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
   },
 }));
-jest.mock('../src/app/modules/payments/payment.fee', () => ({
-  ...jest.requireActual('../src/app/modules/payments/payment.fee'),
-  momoCustomerFeeBasisPoints: jest.fn(),
-}));
 
 import axios from 'axios';
 import prisma from '@app/shared/prisma';
 import { paymentServices } from '../src/app/modules/payments/payment.service';
-import {
-  checkoutFigures,
-  momoCustomerFeeBasisPoints,
-  momoCustomerFeePesewas,
-} from '../src/app/modules/payments/payment.fee';
+import { checkoutFigures, momoCustomerFeePesewas } from '../src/app/modules/payments/payment.fee';
 import { SETTINGS, governanceOf } from '../src/app/modules/settings/settings.constants';
 import { splitJobPrice } from '../src/app/utils/money';
 
@@ -29,7 +23,6 @@ const db = prisma as unknown as {
   transaction: { create: jest.Mock };
 };
 const post = axios.post as jest.Mock;
-const feeBps = momoCustomerFeeBasisPoints as jest.Mock;
 
 const USER = '64b7f0c2a1b2c3d4e5f60741';
 const booking = {
@@ -51,26 +44,20 @@ beforeEach(() => {
 });
 
 describe('momoCustomerFeePesewas', () => {
-  it('rounds half-up to the pesewa', () => {
-    expect(momoCustomerFeePesewas(4_000, 175)).toBe(70); // 70.00
-    expect(momoCustomerFeePesewas(50, 100)).toBe(1); // 0.5 -> 1
-    expect(momoCustomerFeePesewas(49, 100)).toBe(0); // 0.49 -> 0
-    expect(momoCustomerFeePesewas(150, 100)).toBe(2); // 1.5 -> 2
-  });
-  it('is zero at 0 bp and 10% at the 1000 bp maximum', () => {
-    expect(momoCustomerFeePesewas(4_000, 0)).toBe(0);
-    expect(momoCustomerFeePesewas(4_000, 1_000)).toBe(400);
-    expect(momoCustomerFeePesewas(123_457, 1_000)).toBe(12_346);
+  it('flat bands, then 1% rounded half-up to the pesewa', () => {
+    expect(momoCustomerFeePesewas(4_000)).toBe(50); // 10.01-50.00 -> 0.50
+    expect(momoCustomerFeePesewas(5_050)).toBe(51); // 50.50 -> 51
+    expect(momoCustomerFeePesewas(5_049)).toBe(50); // 50.49 -> 50
+    expect(momoCustomerFeePesewas(0)).toBe(0);
   });
   it('rejects non-integer inputs', () => {
-    expect(() => momoCustomerFeePesewas(40.5, 100)).toThrow();
-    expect(() => momoCustomerFeePesewas(4_000, 1.5)).toThrow();
+    expect(() => momoCustomerFeePesewas(40.5)).toThrow();
   });
-  it('total = price + fee, provisional, GHS', () => {
-    expect(checkoutFigures(4_000, 150)).toEqual({
-      pricePesewas: 4_000,
-      feePesewas: 60,
-      totalPesewas: 4_060,
+  it('total = price + fee, an estimate, GHS', () => {
+    expect(checkoutFigures(12_000)).toEqual({
+      pricePesewas: 12_000,
+      feePesewas: 120,
+      totalPesewas: 12_120,
       feeProvisional: true,
       currency: 'GHS',
     });
@@ -78,7 +65,7 @@ describe('momoCustomerFeePesewas', () => {
 });
 
 describe('setting', () => {
-  it('defaults to 0, accepts 0..1000 and is money-governed', () => {
+  it('the deprecated basis-points key keeps its schema and governance (no longer read)', () => {
     const def = SETTINGS['payments.momoCustomerFeeBasisPoints'];
     expect(def.default).toBe(0);
     expect(def.schema.safeParse(1_000).success).toBe(true);
@@ -91,15 +78,14 @@ describe('setting', () => {
 
 describe('POST /payments/initiate figures', () => {
   it('returns price, fee, total and the verify reference; Hubtel and the row get the job price only', async () => {
-    feeBps.mockResolvedValue(200);
     const res = await paymentServices.initiateBookingPayment(booking.id, USER);
     const ref = post.mock.calls[0][1].clientReference;
     expect(res).toEqual({
       checkoutUrl: 'https://pay.example/x',
       clientReference: ref,
       pricePesewas: 4_000,
-      feePesewas: 80,
-      totalPesewas: 4_080,
+      feePesewas: 50,
+      totalPesewas: 4_050,
       feeProvisional: true,
       currency: 'GHS',
       reused: false,
@@ -121,7 +107,6 @@ describe('POST /payments/initiate figures', () => {
   });
 
   it('P1-TAX-1: tax-on-top job charges subtotal + tax; the fee is on top and untaxed', async () => {
-    feeBps.mockResolvedValue(200);
     db.booking.findUnique.mockResolvedValue({
       ...booking, price: 48, pricePesewas: 4_800, subtotalPesewas: 4_000,
       vatPesewas: 600, nhilPesewas: 100, getFundPesewas: 100, taxPesewas: 800,
@@ -129,8 +114,8 @@ describe('POST /payments/initiate figures', () => {
     const res = await paymentServices.initiateBookingPayment(booking.id, USER);
     expect(res).toMatchObject({
       pricePesewas: 4_800,
-      feePesewas: 96,
-      totalPesewas: 4_896,
+      feePesewas: 50,
+      totalPesewas: 4_850,
       priceBreakdown: {
         subtotalPesewas: 4_000, vatPesewas: 600, nhilPesewas: 100, getFundPesewas: 100,
         taxPesewas: 800, totalPesewas: 4_800,
@@ -142,7 +127,6 @@ describe('POST /payments/initiate figures', () => {
   });
 
   it('a repeat initiate for the same booking returns the same figures', async () => {
-    feeBps.mockResolvedValue(175);
     const a = await paymentServices.initiateBookingPayment(booking.id, USER);
     const b = await paymentServices.initiateBookingPayment(booking.id, USER);
     const pick = (r: typeof a) => [r.pricePesewas, r.feePesewas, r.totalPesewas];

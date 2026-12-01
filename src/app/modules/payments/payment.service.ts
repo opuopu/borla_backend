@@ -12,7 +12,7 @@ import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
 import { hubtelDescription, hubtelReference, hubtelUrl } from '../../utils/hubtel';
-import { checkoutFigures, momoCustomerFeeBasisPoints } from './payment.fee';
+import { checkoutFigures } from './payment.fee';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -352,10 +352,12 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     );
   }
 
-  // MA-1y item 2 (CD-50, provisional): display estimate of the MoMo fee the
-  // customer pays on top. Read before any row is written; not sent to Hubtel.
+  // MA-1y item 2 (CD-50): display estimate of the MoMo fee the customer pays
+  // on top; not sent to Hubtel. P1-MON-HUB5: from Hubtel's published
+  // consumer-pays table. The channel is chosen on Hubtel's page, so it is
+  // not known here and the MTN table is used.
   const figures = {
-    ...checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints()),
+    ...checkoutFigures(pricePesewas),
     // P1-TAX-1 (CD-115): receipt lines before the fee (pricePesewas = their
     // total). Null when paying an outstanding receivable.
     priceBreakdown: payingReceivable

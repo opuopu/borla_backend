@@ -12,7 +12,7 @@ jest.mock('@app/shared/prisma', () => ({
 // MA-1y: the provisional MoMo fee setting (display only) is read before the row.
 jest.mock('../src/app/modules/payments/payment.fee', () => ({
   ...jest.requireActual('../src/app/modules/payments/payment.fee'),
-  momoCustomerFeeBasisPoints: jest.fn().mockResolvedValue(0),
+
 }));
 
 import axios from 'axios';

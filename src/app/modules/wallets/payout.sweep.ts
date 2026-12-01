@@ -107,7 +107,7 @@ export const sendDeferredWithdrawals = async () => {
       });
       continue;
     }
-    if (!(await gate.covers(amountPesewas, t.clientReference))) {
+    if (!(await gate.covers(amountPesewas, t.clientReference, channel))) {
       result.waiting++;
       continue;
     }

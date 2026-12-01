@@ -10,6 +10,7 @@
 import axios from 'axios';
 import config from '../../config';
 import { hubtelUrl, pick } from '../../utils/hubtel';
+import { hubtelFeeChannelOf, hubtelFeePesewas } from '../../utils/hubtelFees';
 import { ghsToPesewas } from '../../utils/money';
 import { describeError } from '../../utils/safeLog';
 import { getSetting } from '../settings/settings.service';
@@ -64,15 +65,33 @@ export const isCount = (v: unknown): v is number => typeof v === 'number' && Num
 const isFlag = (v: unknown): v is boolean => typeof v === 'boolean';
 
 /**
- * PROVISIONAL: Hubtel's Send Money fee is not published (blockers.md), so the
- * check adds an estimate in basis points of the amount, rounded up.
+ * Fallback estimate (`payout.balanceCheck.feeSource` = basis_points): basis
+ * points of the amount, rounded up.
  */
 export const estimatedPayoutFeePesewas = (amountPesewas: number, basisPoints: number) =>
   Math.ceil((amountPesewas * basisPoints) / 10_000);
 
+export type PayoutFeeSource = 'hubtel_table' | 'basis_points';
+const isFeeSource = (v: unknown): v is PayoutFeeSource => v === 'hubtel_table' || v === 'basis_points';
+
+/**
+ * P1-MON-HUB5: Send Money fee estimate from Hubtel's published table. When
+ * the channel is not known or not recognised the dearer of the two published tables is used
+ * (they differ only in the top band, Telecel), so the check never
+ * under-reserves. The fee is added on top of the amount, as the sandbox
+ * charged it (AmountDebited = Amount + Charges).
+ */
+export const payoutFeeEstimatePesewas = (amountPesewas: number, channel?: string | null) =>
+  hubtelFeeChannelOf(channel)
+    ? hubtelFeePesewas('send', channel, amountPesewas)
+    : Math.max(hubtelFeePesewas('send', 'mtn', amountPesewas), hubtelFeePesewas('send', 'telecel', amountPesewas));
+
 export type BalanceGate = {
-  /** True = send now. False = keep it queued (the Founders were alerted). */
-  covers: (amountPesewas: number, reference: string) => Promise<boolean>;
+  /**
+   * True = send now. False = keep it queued (the Founders were alerted).
+   * `channel` (e.g. `mtn-gh`) picks the fee table of the estimate.
+   */
+  covers: (amountPesewas: number, reference: string, channel?: string | null) => Promise<boolean>;
   /** Amount that did not fit in this run (0 when everything fitted or the balance is unknown). */
   shortfallPesewas: () => number;
   /** Balance left after the covered sends; null = not read, switched off or unreadable. */
@@ -88,6 +107,7 @@ export const openBalanceGate = (): BalanceGate => {
   let loaded = false;
   let balance: number | null = null;
   let feeBps = 0;
+  let feeSource: PayoutFeeSource = 'hubtel_table';
   let threshold = 0;
   let short = 0;
   const load = async () => {
@@ -95,6 +115,7 @@ export const openBalanceGate = (): BalanceGate => {
     // A missing setting never switches the check on.
     if ((await hubtelSetting('payout.balanceCheck.enabled', isFlag, false)) !== true) return;
     if (!disbursementConfigured()) return;
+    feeSource = await hubtelSetting('payout.balanceCheck.feeSource', isFeeSource, 'hubtel_table');
     feeBps = await hubtelSetting('payout.balanceCheck.feeBasisPoints', isCount, 100);
     threshold = await hubtelSetting('payout.lowBalanceAlertPesewas', isCount, 0);
     try {
@@ -106,10 +127,14 @@ export const openBalanceGate = (): BalanceGate => {
     }
   };
   return {
-    covers: async (amountPesewas, reference) => {
+    covers: async (amountPesewas, reference, channel) => {
       if (!loaded) await load();
       if (balance === null) return true;
-      const need = amountPesewas + estimatedPayoutFeePesewas(amountPesewas, feeBps);
+      const fee =
+        feeSource === 'basis_points'
+          ? estimatedPayoutFeePesewas(amountPesewas, feeBps)
+          : payoutFeeEstimatePesewas(amountPesewas, channel);
+      const need = amountPesewas + fee;
       if (balance < need) {
         short += need;
         await alertPayoutException(
@@ -141,8 +166,8 @@ export const openBalanceGate = (): BalanceGate => {
 };
 
 /** One question, one reading (withdrawal and bonus requests). */
-export const disbursementCovers = (amountPesewas: number, reference: string) =>
-  openBalanceGate().covers(amountPesewas, reference);
+export const disbursementCovers = (amountPesewas: number, reference: string, channel?: string | null) =>
+  openBalanceGate().covers(amountPesewas, reference, channel);
 
 /**
  * Read-only view for Finance and the Founder. A balance that cannot be read
