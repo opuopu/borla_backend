@@ -20,6 +20,7 @@ import { disconnectUser } from '../../utils/socket';
 import { getRiderVehicleLimits } from '../dispatch/dispatch.service';
 import { softDeleteIfClear } from './user.deletion';
 import { deviceService } from '../devices/device.service';
+import { SAFE_USER_OMIT, SAFE_VERIFICATION_OMIT } from '../../utils/safeUser';
 
 // Fields whose change ends the user's live sockets (K23).
 const SESSION_FIELDS = [
@@ -29,6 +30,11 @@ const SESSION_FIELDS = [
   'riderVerified',
   'accountType',
 ] as const;
+
+// E2E-42 (provisional): an account made by staff through `POST /users` is
+// verified at creation. Staff set the password and hand it over, so there is
+// no OTP step the new user could complete.
+const STAFF_VERIFIED = { otp: 0, status: true, attempts: 0 } as const;
 
 const create = async (payload: User) => {
   try {
@@ -74,7 +80,18 @@ const create = async (payload: User) => {
       if (!isExist.verification?.status) {
         return await prisma.user.update({
           where: { id: isExist.id },
-          data: payload,
+          data: {
+            ...payload,
+            expireAt: null,
+            verification: {
+              upsert: {
+                create: STAFF_VERIFIED,
+                update: { ...STAFF_VERIFIED, expiredAt: null },
+              },
+            },
+          },
+          omit: SAFE_USER_OMIT,
+          include: { verification: { select: { status: true } } },
         });
       }
 
@@ -83,7 +100,15 @@ const create = async (payload: User) => {
         'User already exists and is verified',
       );
     }
-    const result = await prisma.user.create({ data: payload });
+    const result = await prisma.user.create({
+      data: {
+        ...payload,
+        expireAt: null,
+        verification: { create: STAFF_VERIFIED },
+      },
+      omit: SAFE_USER_OMIT,
+      include: { verification: { select: { status: true } } },
+    });
 
     return result;
   } catch (error: any) {
@@ -294,9 +319,9 @@ const update = async (id: string, payload: Partial<User>) => {
     where: { id },
     data: payload,
     // Never return the password hash or the live OTP (security review).
-    omit: { password: true },
+    omit: SAFE_USER_OMIT,
     include: {
-      verification: { omit: { otp: true } },
+      verification: { omit: SAFE_VERIFICATION_OMIT },
       deviceHistory: true,
     },
   });
@@ -348,6 +373,7 @@ const deleteUser = async (id: string) => {
       id,
     },
     data: { isDeleted: true },
+    omit: SAFE_USER_OMIT,
   });
   disconnectUser(id, 'deleted');
 

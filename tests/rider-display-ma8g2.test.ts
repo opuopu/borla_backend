@@ -9,7 +9,7 @@ jest.mock('@app/shared/prisma', () => {
     rating: { aggregate: jest.fn(), count: jest.fn() },
     wallet: { findMany: jest.fn() },
     ledgerAccount: { findMany: jest.fn() },
-    paymentAllocation: { groupBy: jest.fn(), findUnique: jest.fn() },
+    paymentAllocation: { groupBy: jest.fn(), findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
     systemSetting: { findMany: jest.fn() },
     jobEvent: { findMany: jest.fn() },
     transaction: { findMany: jest.fn() },
@@ -71,6 +71,7 @@ beforeEach(() => {
   db.wallet.findMany.mockResolvedValue([]);
   db.ledgerAccount.findMany.mockResolvedValue([]);
   db.paymentAllocation.groupBy.mockResolvedValue([]);
+  db.paymentAllocation.findMany.mockResolvedValue([]);
   db.paymentAllocation.findUnique.mockResolvedValue(null);
   db.rating.aggregate.mockResolvedValue({ _avg: { rating: 4 }, _count: { rating: 1 } });
   db.rating.count.mockResolvedValue(0);

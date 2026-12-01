@@ -94,7 +94,15 @@ describe('createOffersForJob', () => {
     expect(db.jobOffer.create).toHaveBeenCalledTimes(1);
     const data = db.jobOffer.create.mock.calls[0][0].data;
     expect(data).toMatchObject({ riderId: id(2), rank: 1, wave: 1, status: 'pending', timeoutSeconds: 30 });
-    expect(data.expiresAt.getTime() - NOW.getTime()).toBe(30_000);
+    // E2E-36: the window is counted from the clock at the save and again at
+    // the send, never from the (older) start of the step.
+    expect(data.expiresAt.getTime() - data.offeredAt.getTime()).toBe(30_000);
+    expect(data.offeredAt.getTime()).toBeGreaterThan(NOW.getTime());
+    const restamp = db.jobOffer.updateMany.mock.calls[0][0];
+    expect(restamp.where).toMatchObject({ id: { in: ['offer-02'] }, status: 'pending' });
+    expect(restamp.data.expiresAt.getTime() - restamp.data.offeredAt.getTime()).toBe(30_000);
+    expect(restamp.data.offeredAt.getTime()).toBeGreaterThanOrEqual(data.offeredAt.getTime());
+    expect((out as any).offers[0].expiresAt).toEqual(restamp.data.expiresAt);
     expect(data.eligibility).toMatchObject({ considered: 3, eligible: 3 });
     expect(db.jobEvent.create.mock.calls[0][0].data).toMatchObject({ type: 'job.offer_created' });
     expect(scheduleOfferTimeout).toHaveBeenCalledWith('offer-02', expect.any(Number));

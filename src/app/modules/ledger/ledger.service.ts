@@ -290,6 +290,10 @@ export const listEntries = async (opts: {
   limit: number;
 }) => {
   let accountIds: string[] | undefined;
+  // E2E-43: never fall back to the whole ledger on half an owner filter.
+  if (opts.ownerId && !opts.ownerType) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'ownerType is required with ownerId');
+  }
   if (opts.accountId) accountIds = [opts.accountId];
   else if (opts.ownerType && opts.ownerId) {
     const accs = await prisma.ledgerAccount.findMany({

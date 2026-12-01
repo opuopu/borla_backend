@@ -487,25 +487,53 @@ const settleCashFromReservation = async (tx: Tx, bookingId: string, riderId: str
 // ---- debt recovery (CD-54) ------------------------------------------------
 
 /**
+ * The part of a job's outstanding commission that is not under dispute
+ * (E2E-40, CD-62). A flag suspends only the disputed amount: the rest is still
+ * owed, recovered and counted for the CD-55 block. A disputed row without a
+ * figure (`disputedCommissionPesewas` null) is wholly under dispute.
+ */
+export const undisputedOutstandingOf = (a: {
+  disputed: boolean;
+  commissionOutstandingPesewas: number;
+  disputedCommissionPesewas?: number | null;
+}) => {
+  const outstanding = Math.max(0, a.commissionOutstandingPesewas);
+  if (!a.disputed) return outstanding;
+  if (typeof a.disputedCommissionPesewas !== 'number') return 0;
+  return Math.max(0, outstanding - Math.max(0, a.disputedCommissionPesewas));
+};
+
+const DEBT_ROW = {
+  riderId: true,
+  disputed: true,
+  commissionOutstandingPesewas: true,
+  disputedCommissionPesewas: true,
+} as const;
+
+/**
  * Recovers undisputed commission owed by the rider, oldest job first, from
  * withdrawable earnings first and then the operating wallet. One itemised
- * journal per job and source. Disputed jobs are skipped.
+ * journal per job and source. The disputed part of a job is left alone.
  */
 export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
-  const owed = await tx.paymentAllocation.findMany({
-    where: { riderId, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-    orderBy: { allocatedAt: 'asc' },
-    take: 200,
-  });
+  const owed = (
+    await tx.paymentAllocation.findMany({
+      where: { riderId, commissionOutstandingPesewas: { gt: 0 } },
+      orderBy: { allocatedAt: 'asc' },
+      take: 200,
+    })
+  ).filter(a => undisputedOutstandingOf(a) > 0);
   if (!owed.length) return { recoveredPesewas: 0 };
   let withdrawable = await balanceOf(riderAccount(ACCOUNT.withdrawable, riderId), tx);
   let operating = await balanceOf(riderAccount(ACCOUNT.operatingAvailable, riderId), tx);
   let recovered = 0;
   for (const a of owed) {
     let outstanding = a.commissionOutstandingPesewas;
+    // Never below the disputed part (E2E-40).
+    const floor = outstanding - undisputedOutstandingOf(a);
     for (const source of ['earnings', 'operating'] as const) {
       const pool = source === 'earnings' ? withdrawable : operating;
-      const take = Math.min(pool, outstanding);
+      const take = Math.min(pool, outstanding - floor);
       if (take <= 0) continue;
       const def = source === 'earnings' ? ACCOUNT.withdrawable : ACCOUNT.operatingAvailable;
       await postJournal(tx, {
@@ -522,7 +550,16 @@ export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
         actor: SYSTEM,
       });
       const moved = await tx.paymentAllocation.updateMany({
-        where: { id: a.id, commissionOutstandingPesewas: outstanding },
+        // Also on the dispute state that was read: a flag raised meanwhile
+        // must not lose its disputed part to this recovery (retry instead).
+        where: {
+          id: a.id,
+          commissionOutstandingPesewas: outstanding,
+          disputed: a.disputed,
+          ...(a.disputed && typeof a.disputedCommissionPesewas === 'number'
+            ? { disputedCommissionPesewas: a.disputedCommissionPesewas }
+            : {}),
+        },
         data: { commissionOutstandingPesewas: outstanding - take },
       });
       if (moved.count !== 1) throw Object.assign(new Error('allocation changed'), { code: 'P2034' });
@@ -557,11 +594,32 @@ export const holdDisputedAmount = async (
       : fullShare;
   const withdrawable = await balanceOf(riderAccount(ACCOUNT.withdrawable, a.riderId), tx);
   const hold = Math.min(share, withdrawable);
+  // E2E-40: the commission this job still owes is suspended only up to the
+  // disputed amount (what is left of the figure after the rider share; on a
+  // cash job the whole figure). The rest stays owed. No figure: all of it.
+  const figure =
+    typeof disputedAmountPesewas === 'number' && disputedAmountPesewas >= 0
+      ? Math.floor(disputedAmountPesewas)
+      : null;
+  const disputedCommissionPesewas =
+    figure === null
+      ? null
+      : Math.min(Math.max(0, figure - share), Math.max(0, a.commissionOutstandingPesewas));
   const { count } = await tx.paymentAllocation.updateMany({
-    where: { id: a.id, disputed: false },
-    data: { disputed: true, heldPesewas: hold },
+    where: {
+      id: a.id,
+      disputed: false,
+      commissionOutstandingPesewas: a.commissionOutstandingPesewas,
+    },
+    data: { disputed: true, heldPesewas: hold, disputedCommissionPesewas },
   });
-  if (count !== 1) return { heldPesewas: a.heldPesewas };
+  if (count !== 1) {
+    // Already flagged by a concurrent call: done. Otherwise the outstanding
+    // amount moved under us: retry on a fresh read, never skip the hold.
+    const again = await tx.paymentAllocation.findUnique({ where: { id: a.id } });
+    if (again?.disputed) return { heldPesewas: again.heldPesewas };
+    throw Object.assign(new Error('allocation changed'), { code: 'P2034' });
+  }
   const n = await tx.ledgerJournal.count({ where: { bookingId, kind: LEDGER_KIND.earningsHold } });
   await postJournal(tx, {
     id: `hold:${bookingId}:${n + 1}`,
@@ -585,7 +643,7 @@ export const releaseDisputedAmount = async (tx: Tx, bookingId: string, reason: s
   if (!a || !a.riderId || !a.disputed) return { releasedPesewas: 0 };
   const { count } = await tx.paymentAllocation.updateMany({
     where: { id: a.id, disputed: true, heldPesewas: a.heldPesewas },
-    data: { disputed: false, heldPesewas: 0 },
+    data: { disputed: false, heldPesewas: 0, disputedCommissionPesewas: null },
   });
   if (count !== 1) return { releasedPesewas: 0 };
   const n = await tx.ledgerJournal.count({ where: { bookingId, kind: LEDGER_KIND.earningsHoldRelease } });
@@ -797,11 +855,12 @@ export const postRiderCommissionWriteOff = async (
 
 /** Undisputed commission the rider still owes (CD-55). */
 export const undisputedDebtPesewas = async (riderId: string, db: Tx | typeof prisma = prisma) => {
-  const agg = await db.paymentAllocation.aggregate({
-    where: { riderId, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-    _sum: { commissionOutstandingPesewas: true },
+  // Summed per row: a disputed job still owes its undisputed part (E2E-40).
+  const rows = await db.paymentAllocation.findMany({
+    where: { riderId, commissionOutstandingPesewas: { gt: 0 } },
+    select: DEBT_ROW,
   });
-  return agg._sum.commissionOutstandingPesewas ?? 0;
+  return rows.reduce((sum, a) => sum + undisputedOutstandingOf(a), 0);
 };
 
 export type MoneyBlock = 'LOW_WALLET' | 'CASH_EXPOSURE' | 'DEBT_LIMIT';
@@ -868,14 +927,17 @@ export const loadRiderMoney = async (riderIds: string[]) => {
   const ids = riderIds.map(id => `rider:${id}:${ACCOUNT.operatingAvailable.code}:${DEFAULT_CURRENCY}`);
   const [accounts, debts] = await Promise.all([
     prisma.ledgerAccount.findMany({ where: { id: { in: ids } }, select: { ownerId: true, balancePesewas: true } }),
-    prisma.paymentAllocation.groupBy({
-      by: ['riderId'],
-      where: { riderId: { in: riderIds }, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-      _sum: { commissionOutstandingPesewas: true },
+    prisma.paymentAllocation.findMany({
+      where: { riderId: { in: riderIds }, commissionOutstandingPesewas: { gt: 0 } },
+      select: DEBT_ROW,
     }),
   ]);
   const available = new Map(accounts.map(a => [a.ownerId, a.balancePesewas]));
-  const debt = new Map(debts.map(d => [d.riderId as string, d._sum.commissionOutstandingPesewas ?? 0]));
+  const debt = new Map<string, number>();
+  for (const d of debts) {
+    if (!d.riderId) continue;
+    debt.set(d.riderId, (debt.get(d.riderId) ?? 0) + undisputedOutstandingOf(d));
+  }
   return riderIds.map(id => ({
     riderId: id,
     availablePesewas: available.get(id) ?? 0,
@@ -917,6 +979,7 @@ export const moneyPostings = {
   postCustomerWriteOff,
   postRiderCommissionWriteOff,
   undisputedDebtPesewas,
+  undisputedOutstandingOf,
   riderMoneyBlock,
   assertRiderMoneyInTx,
   loadRiderMoney,

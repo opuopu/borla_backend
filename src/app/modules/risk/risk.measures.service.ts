@@ -420,7 +420,7 @@ const liftMeasure = async (id: string, note: string, actor: Actor, access: Acces
       actor,
       access,
     );
-    return { measure: m, approval: request };
+    return { measure: m, approval: request, approvalId: request.id as string, pendingApproval: true };
   }
   if (!access.permissions.has('risk.restriction:do')) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot lift a restriction');
@@ -437,7 +437,12 @@ const liftMeasure = async (id: string, note: string, actor: Actor, access: Acces
   if (!ended) throw new AppError(httpStatus.CONFLICT, 'The measure changed at the same time; reload');
   await tell(m.subjectId, 'risk_measure', 'Your account restriction was lifted',
     'You can use the app as normal again.', { measureId: m.id, kind: m.kind });
-  return { measure: await prisma.riskMeasure.findUniqueOrThrow({ where: { id } }), approval: null };
+  return {
+    measure: await prisma.riskMeasure.findUniqueOrThrow({ where: { id } }),
+    approval: null,
+    approvalId: null,
+    pendingApproval: false,
+  };
 };
 
 // ---- the person: status and appeal ---------------------------------------------------

@@ -1493,6 +1493,11 @@ model PaymentAllocation {
   receivableOutstandingPesewas Int      @default(0)
   disputed                     Boolean  @default(false)
   heldPesewas                  Int      @default(0)
+  // E2E-40 (CD-62): the part of commissionOutstandingPesewas under dispute
+  // while `disputed` is true. Null = the whole outstanding amount (flag without
+  // a figure, and rows flagged before this field). Optional and not indexed,
+  // so no db push is needed.
+  disputedCommissionPesewas    Int?
   allocatedAt                  DateTime @default(now())
   updatedAt                    DateTime @updatedAt
 

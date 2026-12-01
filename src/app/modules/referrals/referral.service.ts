@@ -1,5 +1,10 @@
 import prisma from 'app/shared/prisma';
 import { IReferralHistoryQuery } from './referral.interface';
+import { maskEmail } from '../../utils/safeLog';
+
+// E2E-44: another person's email is never shown in full.
+const masked = (email: string | null | undefined) =>
+  email ? (maskEmail(email) as string) : null;
 
 const getMyReferralHistory = async (
   userId: string,
@@ -62,13 +67,13 @@ const getMyReferralHistory = async (
         ? {
             id: user.referredBy.id,
             name: user.referredBy.name,
-            email: user.referredBy.email,
+            email: masked(user.referredBy.email),
             role: user.referredBy.role,
             referralCode: user.referredBy.referralProfile?.code || null,
           }
         : null,
       totalReferrals: total,
-      referrals,
+      referrals: referrals.map(r => ({ ...r, email: masked(r.email) })),
     },
     meta: {
       page,
