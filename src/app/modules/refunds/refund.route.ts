@@ -168,6 +168,26 @@ router.post(
     if (request.entityId !== refund.id) {
       throw new AppError(httpStatus.CONFLICT, 'Idempotency key already used for another refund');
     }
+    // P1-MON-HUB4b: the key of a finished request (refused, rejected or
+    // cancelled) cannot stand for a new one.
+    if (request.status !== 'PENDING' && request.status !== 'APPROVED') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'This idempotency key belongs to a close request that is finished; send a new key to file a new request',
+        '',
+        'REFUND_CLOSE_REQUEST_FINISHED',
+      );
+    }
+    // Two makers at the same moment: the older request stands.
+    if (!(await refundServices.isFirstOpenClose(refund.id, request.id))) {
+      await approvalServices.cancelRequest(
+        request.id,
+        'Another close request is already open for this refund',
+        actor as never,
+        getAccess(res),
+      );
+      throw new AppError(httpStatus.CONFLICT, 'A close request is already open for this refund', '', 'REFUND_CLOSE_REQUEST_OPEN');
+    }
     sendResponse(res, {
       statusCode: httpStatus.CREATED,
       success: true,

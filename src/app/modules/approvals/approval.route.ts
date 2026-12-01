@@ -76,6 +76,14 @@ router.post(
         'Use POST /settings/:key/propose for setting changes',
       );
     }
+    // P1-MON-HUB4b: a refund close is prepared from the refund only (wait,
+    // eligibility, one open request per refund).
+    if (req.body.type === 'refund.close_confirmed') {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Use POST /refunds/:id/close-confirmed to close a refund',
+      );
+    }
     const header = req.headers['idempotency-key'];
     const key =
       (Array.isArray(header) ? header[0] : header) ?? req.body.idempotencyKey ?? randomUUID();
