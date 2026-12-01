@@ -93,6 +93,8 @@ import {
 } from '../dispatch/dispatch.releaseReason';
 import { getSetting } from '../settings/settings.service';
 import { moneyPostings } from '../ledger/ledger.postings';
+import { pickupCoverage } from '../dispatch/dispatch.coverage';
+import { bookingPaymentActual } from '../payments/payment.actual';
 import { confirmJobPayment } from './booking.payment';
 import {
   getScheduleRules,
@@ -448,12 +450,17 @@ const createBooking = async (
   // P1-DSP-3: set when this job is a re-request of an expired one.
   previous?: { id: string; jobNumber: string | null },
 ) => {
-  const validityMs = await matchingValidityMs();
-  // Verify user exists and is not a rider
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { role: true, isDeleted: true, riskStatus: true },
-  });
+  // E2E-18: the reads before the write run together (each is a database
+  // round trip; one after another they took seconds on a distant database).
+  const startedAt = Date.now();
+  const [validityMs, user] = await Promise.all([
+    matchingValidityMs(),
+    // Verify user exists and is not a rider
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isDeleted: true, riskStatus: true },
+    }),
+  ]);
 
   if (!user) {
     throw new AppError(httpStatus.NOT_FOUND, 'User not found');
@@ -499,12 +506,30 @@ const createBooking = async (
     };
   }
 
+  // E2E-18: started together, awaited below in the order the checks ran
+  // before, so the first error a caller sees is unchanged.
+  const bags = payload.bagCount ?? payload.binQuantity;
+  const later = <T>(p: Promise<T>) => {
+    p.catch(() => undefined); // awaited below; never an unhandled rejection
+    return p;
+  };
+  const rulesP = later(getScheduleRules());
+  const quoteP = bags == null ? null : later(quoteForBags(bags));
+  // P1-MON-3 (CD-52): an unpaid job (MoMo failed after pickup) blocks new bookings.
+  const canBookP = later(moneyPostings.assertCustomerCanBook(userId));
+  const ratesP = later(resolveMoneyRates());
+  // E2E-3: coverage is a warning only; a failed zone read never blocks a booking.
+  const coverageP = pickupCoverage(
+    payload.pickupLatitude,
+    payload.pickupLongitude,
+  ).catch(() => null);
+
   // MA-5e2: scheduled pickups must be a bookable slot; a scheduled job is
   // held (no rider search) until its dispatch start (booking.schedule.ts).
   const schedule = planScheduling(
     payload,
     new Date(),
-    await getScheduleRules(),
+    await rulesP,
     validityMs,
     { rerequest: !!previous },
   );
@@ -512,15 +537,14 @@ const createBooking = async (
   // P1-PRC-1: price = standard bags x bag price (no distance, no weight
   // formula). Legacy app: each binQuantity unit is one standard bag; a
   // declared weight above bags x 13 kg only flags a revised quote at the door.
-  const bags = payload.bagCount ?? payload.binQuantity;
-  if (bags == null) {
+  if (bags == null || !quoteP) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Number of bags is required');
   }
-  const quote = await quoteForBags(bags);
+  const quote = await quoteP;
   const STANDARD_BAG_BIN_SIZE = 'Standard bag';
-  // P1-MON-3 (CD-52): an unpaid job (MoMo failed after pickup) blocks new bookings.
-  await moneyPostings.assertCustomerCanBook(userId);
-  const rates = await resolveMoneyRates();
+  await canBookP;
+  const rates = await ratesP;
+  const readsMs = Date.now() - startedAt;
   const jobNumber = await nextJobNumber();
   const booking = await transactionWithRetry(async tx => {
    const created = await tx.booking.create({
@@ -612,25 +636,29 @@ const createBooking = async (
          : {}),
      },
    });
-   return created;
+   return { ...created, quoteId: initialQuote.id };
   });
 
-  if (schedule.dispatchNow) await processRiderSearch(booking.id);
+  // E2E-18: the first rider search no longer delays the answer (it took most
+  // of the wait). It runs right after; if it fails, the search cron picks the
+  // job up within a minute (`nextRiderSearchAt` is now).
+  if (schedule.dispatchNow) {
+    void processRiderSearch(booking.id).catch(error =>
+      console.error(
+        `First rider search failed for ${booking.id}:`,
+        describeError(error),
+      ),
+    );
+  }
 
-  return prisma.booking.findUnique({
-    where: { id: booking.id },
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phoneNumber: true,
-          profilePicture: true,
-        },
-      },
-    },
-  });
+  const totalMs = Date.now() - startedAt;
+  if (totalMs > 3000) {
+    console.warn('[booking:create] slow', { readsMs, totalMs });
+  }
+
+  // E2E-3: `coverage.pickupCovered` false = no service zone contains the
+  // pickup; the app shows `coverage.warning`.
+  return { ...booking, coverage: await coverageP };
 };
 
 // Hard delete is allowed only for the owner's own pending, unassigned,
@@ -1406,6 +1434,12 @@ const getBookingById = async (bookingId: string, userId: string) => {
         }
       : {};
 
+  // E2E-9: what Hubtel reported for the paid MoMo collection (customer only).
+  const paymentActual =
+    booking.userId === userId && booking.isPaid
+      ? await bookingPaymentActual(booking.id).catch(() => null)
+      : null;
+
   // P1-TAX-1: receipt lines (customer and rider), with the quote's rates for
   // labels; legacy jobs: no rates, price shown as the subtotal.
   const priceBreakdown = bookingPriceBreakdown(
@@ -1421,13 +1455,20 @@ const getBookingById = async (bookingId: string, userId: string) => {
     return {
       ...detail,
       ...customerExtra,
+      ...(booking.userId === userId ? { paymentActual } : {}),
       priceBreakdown,
       ratedByMe,
       rider: toPublicRider(booking.rider, booking.status, riderStats),
     };
   }
 
-  return { ...detail, ...customerExtra, priceBreakdown, ratedByMe };
+  return {
+    ...detail,
+    ...customerExtra,
+    ...(booking.userId === userId ? { paymentActual } : {}),
+    priceBreakdown,
+    ratedByMe,
+  };
 };
 
 // Accept booking (Rider)
@@ -1757,7 +1798,62 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
 // P1-DSP-3 (CD-12): an expired job (EXPIRED_UNASSIGNED) is final; requesting
 // again creates a NEW job (new Job ID, linked by previousJobId) and closes the
 // old one. A paid expired job is refunded automatically first.
+// E2E-4 (provisional): "Search again" after the customer stopped the search.
+// Same job, same price, same payment state: the search goes back to active
+// inside its original matching window (`riderSearchExpiresAt` is kept, so a
+// window that already ended expires on the next search step as usual).
+const resumeStoppedSearch = async (bookingId: string, userId: string) => {
+  const now = new Date();
+  const resumed = await updateBookingWithEvent(
+    {
+      id: bookingId,
+      userId,
+      status: 'pending',
+      AND: [unset('riderId')],
+      riderSearchStatus: 'stopped',
+    },
+    {
+      riderSearchStatus: 'active',
+      nextRiderSearchAt: now,
+      riderSearchLockUntil: null,
+    },
+    {
+      bookingId,
+      type: JOB_EVENT.searchResumed,
+      fromStatus: 'pending',
+      toStatus: 'pending',
+      actor: { type: 'customer', id: userId },
+    },
+  );
+  if (resumed !== 1) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The booking search state changed. Please refresh and try again.',
+    );
+  }
+  void processRiderSearch(bookingId).catch(error =>
+    console.error(
+      `Resumed rider search failed for ${bookingId}:`,
+      describeError(error),
+    ),
+  );
+  return prisma.booking.findUniqueOrThrow({ where: { id: bookingId } });
+};
+
 const retryRiderSearch = async (bookingId: string, userId: string) => {
+  const current = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { userId: true, status: true, riderId: true, riderSearchStatus: true },
+  });
+  if (
+    current &&
+    current.userId === userId &&
+    current.status === 'pending' &&
+    !current.riderId &&
+    current.riderSearchStatus === 'stopped'
+  ) {
+    return resumeStoppedSearch(bookingId, userId);
+  }
   const claim = await claimReRequest(bookingId, userId);
   let created;
   try {

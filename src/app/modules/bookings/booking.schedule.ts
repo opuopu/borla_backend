@@ -40,16 +40,26 @@ export type ScheduleErrorCode =
 const MINUTE = 60 * 1000;
 const DAY = 24 * 60 * MINUTE;
 
-export const getScheduleRules = async (): Promise<ScheduleRules> => ({
-  minLeadMinutes: Number(await getSetting('booking.schedule.minLeadMinutes')),
-  maxDaysAhead: Number(await getSetting('booking.schedule.maxDaysAhead')),
-  slotMinutes: Number(await getSetting('booking.schedule.slotMinutes')),
-  windowStart: String(await getSetting('booking.schedule.windowStart')),
-  windowEnd: String(await getSetting('booking.schedule.windowEnd')),
-  dispatchLeadMinutes: Number(
-    await getSetting('booking.schedule.dispatchLeadMinutes'),
-  ),
-});
+// E2E-18: the six reads run together (they ran one after another).
+export const getScheduleRules = async (): Promise<ScheduleRules> => {
+  const [minLead, maxDays, slot, windowStart, windowEnd, dispatchLead] =
+    await Promise.all([
+      getSetting('booking.schedule.minLeadMinutes'),
+      getSetting('booking.schedule.maxDaysAhead'),
+      getSetting('booking.schedule.slotMinutes'),
+      getSetting('booking.schedule.windowStart'),
+      getSetting('booking.schedule.windowEnd'),
+      getSetting('booking.schedule.dispatchLeadMinutes'),
+    ]);
+  return {
+    minLeadMinutes: Number(minLead),
+    maxDaysAhead: Number(maxDays),
+    slotMinutes: Number(slot),
+    windowStart: String(windowStart),
+    windowEnd: String(windowEnd),
+    dispatchLeadMinutes: Number(dispatchLead),
+  };
+};
 
 const minutesOf = (hhmm: string) => {
   const [h, m] = hhmm.split(':').map(Number);

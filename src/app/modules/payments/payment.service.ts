@@ -14,6 +14,7 @@ import { walletServices } from '../wallets/wallet.service';
 import { hubtelDescription, hubtelReference, hubtelUrl } from '../../utils/hubtel';
 import { checkoutFigures } from './payment.fee';
 import { collectionActuals } from './payment.collectionFee';
+import { checkoutReturnUrls } from './payment.pages';
 import { alertPayoutException } from './hubtel.sendMoney';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
@@ -358,8 +359,11 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
   // on top; not sent to Hubtel. P1-MON-HUB5: from Hubtel's published
   // consumer-pays table. The channel is chosen on Hubtel's page, so it is
   // not known here and the MTN table is used.
+  const returnUrls = checkoutReturnUrls('booking');
   const figures = {
     ...checkoutFigures(pricePesewas),
+    // E2E-7: the app closes its WebView when it reaches one of these.
+    returnUrls,
     // P1-TAX-1 (CD-115): receipt lines before the fee (pricePesewas = their
     // total). Null when paying an outstanding receivable.
     priceBreakdown: payingReceivable
@@ -389,10 +393,8 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     totalAmount: pesewasToGhs(pricePesewas),
     description: hubtelDescription(`Borla Borla waste pickup ${booking.jobNumber ?? ''}`),
     callbackUrl: `${config.server_url}/api/v1/payments/booking-callback`,
-    // returnUrl: `${config.CLIENT_URL}/booking/success`,
-    returnUrl: `${config.server_url}/booking/success`,
-    // cancellationUrl: `${config.CLIENT_URL}/booking/failed`,
-    cancellationUrl: `${config.server_url}/booking/failed`,
+    returnUrl: returnUrls.success,
+    cancellationUrl: returnUrls.failed,
     merchantAccountNumber: config.HUBTEL_POS_ID,
     // Unguessable and never equal to the cash reference `BK-<bookingId>`
     // (26 letters and digits, within Hubtel's limit of 32). MA-8d2: derived
@@ -831,10 +833,11 @@ const syncTransactionStatus = async (
     // charged and Borla nets `amountAfterCharges` (the shortfall is Borla's
     // fee expense). Consumer pays (CD-48) = the customer paid the fee on top
     // and Borla nets exactly what we charged (no fee expense).
+    const reportedCharges = ghsField(hubtelData, 'charges', 'Charges');
     const actuals = collectionActuals({
       expectedPesewas: expected,
       amountPesewas: reported,
-      chargesPesewas: ghsField(hubtelData, 'charges', 'Charges'),
+      chargesPesewas: reportedCharges,
       afterChargesPesewas: ghsField(hubtelData, 'amountAfterCharges', 'AmountAfterCharges'),
     });
     // Fail closed: no confirmed amount, or a different one, is never credited;
@@ -870,6 +873,24 @@ const syncTransactionStatus = async (
         })
         .catch(error => console.error('Payment method was not stored:', describeError(error)));
     }
+    // E2E-9: the fee Hubtel reports the customer paid on top (0 when Hubtel
+    // kept its fee out of what Borla received). Display only: it is never
+    // posted, never part of the job price, and a failed write changes nothing.
+    // A fee on top is stored only when the reported amount shows it (amount =
+    // price + fee); otherwise the receipt shows no fee rather than a guess.
+    const customerFee = actuals.customerPaidFeePesewas;
+    const feeShown = customerFee === 0 || reported === expected + customerFee;
+    await prisma.transaction
+      .updateMany({
+        where: { id: txn.id },
+        data: {
+          ...(feeShown ? { customerFeePesewas: customerFee } : {}),
+          ...(reportedCharges !== null && reportedCharges >= 0
+            ? { providerChargesPesewas: reportedCharges }
+            : {}),
+        },
+      })
+      .catch(error => console.error('Customer fee was not stored:', describeError(error)));
     // The fee Borla bore (0 when the customer paid it on top). It is booked
     // as a provider fee expense; the amount credited stays the amount charged.
     const chargesPesewas = actuals.feePesewas;

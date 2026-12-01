@@ -1,3 +1,4 @@
+import { canonicalPhone, phoneLookupValues } from '../../utils/phone';
 import AppError from '../../error/AppError';
 import httpStatus from 'http-status';
 import HashPassword from '../../shared/hashPassword';
@@ -31,6 +32,10 @@ const SESSION_FIELDS = [
 
 const create = async (payload: User) => {
   try {
+    // E2E-13: one stored form for the phone; the check also matches older spellings.
+    if (payload.phoneNumber) {
+      payload.phoneNumber = canonicalPhone(payload.phoneNumber) || null;
+    }
     if (!payload.email && !payload.phoneNumber) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
@@ -42,7 +47,7 @@ const create = async (payload: User) => {
         OR: [
           ...(payload.email ? [{ email: payload.email }] : []),
           ...(payload.phoneNumber
-            ? [{ phoneNumber: payload.phoneNumber }]
+            ? [{ phoneNumber: { in: phoneLookupValues(payload.phoneNumber) } }]
             : []),
         ],
       },

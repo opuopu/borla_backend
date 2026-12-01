@@ -83,6 +83,11 @@ describe('POST /payments/initiate figures', () => {
     expect(res).toEqual({
       checkoutUrl: 'https://pay.example/x',
       clientReference: ref,
+      // E2E-7: the URLs given to Hubtel, so the app closes its WebView on them.
+      returnUrls: {
+        success: expect.stringMatching(/\/booking\/success$/),
+        failed: expect.stringMatching(/\/booking\/failed$/),
+      },
       pricePesewas: 4_000,
       feePesewas: 50,
       totalPesewas: 4_050,

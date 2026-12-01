@@ -18,6 +18,7 @@ import handlePrismaKnownError from '@app/error/PrismaKnownError';
 import { captureServerError } from '@app/utils/crashReporting';
 import { getRequestId } from '@app/utils/requestContext';
 import { describeError } from '@app/utils/safeLog';
+import { plainErrorPage } from '@app/modules/payments/payment.pages';
 import {
   isWeakPasswordError,
   WEAK_PASSWORD_CODE,
@@ -167,9 +168,22 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   }
   if (err instanceof AppError && err.reasons) response.reasons = err.reasons;
 
-  // Only include stack trace and error object in development
-  if (config.NODE_ENV === 'development') {
-    response.stack = err?.stack;
+  // E2E-7: a stack trace is never sent to a client, in any environment (a
+  // development server is reachable from phones and tunnels). In development
+  // it goes to the server log instead.
+  if (config.NODE_ENV === 'development' && statusCode >= 500 && err?.stack) {
+    console.error(err.stack);
+  }
+
+  // E2E-7: a browser page (payment return pages, anything outside the API)
+  // gets a plain page without error details.
+  if (
+    !req.originalUrl?.startsWith('/api/') &&
+    req.method === 'GET' &&
+    req.accepts(['html', 'json']) === 'html'
+  ) {
+    res.status(statusCode).type('html').send(plainErrorPage(requestId));
+    return;
   }
 
   try {

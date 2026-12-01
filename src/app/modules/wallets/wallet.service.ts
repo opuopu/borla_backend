@@ -1,3 +1,4 @@
+import { checkoutReturnUrls } from '../payments/payment.pages';
 import prisma from 'app/shared/prisma';
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
 import AppError from 'app/error/AppError';
@@ -60,6 +61,8 @@ export type TopUpResult = {
   status: string;
   amountPesewas: number;
   duplicate: boolean;
+  // E2E-7: where Hubtel sends the customer after the checkout (fresh checkout only).
+  returnUrls?: { success: string; failed: string };
 };
 
 // A repeat must be the same request: a different amount, or a key whose
@@ -169,12 +172,14 @@ const initiateRiderTopUp = async (
   const auth = Buffer.from(
     `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
   ).toString('base64');
+  // E2E-7: the app closes its WebView when it reaches one of these.
+  const returnUrls = checkoutReturnUrls('wallet');
   const payload = {
     totalAmount: pesewasToGhs(amountPesewas),
     description: hubtelDescription(`Borla Borla wallet top up ${user.name ?? ''}`),
     callbackUrl: `${config.server_url}/api/v1/wallets/receive-callback`,
-    returnUrl: `${config.server_url}/wallet/success`,
-    cancellationUrl: `${config.server_url}/wallet/failed`,
+    returnUrl: returnUrls.success,
+    cancellationUrl: returnUrls.failed,
     merchantAccountNumber: config.HUBTEL_POS_ID,
     clientReference: clientReference,
   };
@@ -202,6 +207,7 @@ const initiateRiderTopUp = async (
       status: 'pending',
       amountPesewas,
       duplicate: false,
+      returnUrls,
     };
   } catch (error: any) {
     console.error('Hubtel Top-up Error:', describeError(error));

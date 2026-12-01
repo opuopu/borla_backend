@@ -27,6 +27,7 @@ import {
   verifyToken,
 } from './user.utils';
 import jwt, { JwtPayload } from 'jsonwebtoken';
+import { canonicalPhone, phoneLookupValues, samePhone } from '../../utils/phone';
 import {
   newFamilyId,
   PREV_JTI_GRACE_MS,
@@ -148,7 +149,8 @@ export const sendHubtelSMS = async (phoneNumber: string, message: string) => {
 
 const signup = async (payload: ISignup) => {
   payload.email = payload.email?.trim().toLowerCase() || undefined;
-  payload.phoneNumber = payload.phoneNumber?.trim() || undefined;
+  // E2E-13: the phone is stored in one canonical form (+233...).
+  payload.phoneNumber = canonicalPhone(payload.phoneNumber) || undefined;
   if (!payload.email && !payload.phoneNumber)
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -168,7 +170,10 @@ const signup = async (payload: ISignup) => {
     where: {
       OR: [
         ...(payload.email ? [{ email: payload.email }] : []),
-        ...(payload.phoneNumber ? [{ phoneNumber: payload.phoneNumber }] : []),
+        // Also matches an older spelling of the same number (0..., 233...).
+        ...(payload.phoneNumber
+          ? [{ phoneNumber: { in: phoneLookupValues(payload.phoneNumber) } }]
+          : []),
       ],
     },
     include: {
@@ -201,7 +206,7 @@ const signup = async (payload: ISignup) => {
     }
     if (
       payload.phoneNumber &&
-      existingUser.phoneNumber === payload.phoneNumber
+      samePhone(existingUser.phoneNumber, payload.phoneNumber)
     ) {
       throw new AppError(
         httpStatus.CONFLICT,
@@ -462,6 +467,16 @@ export const toPublicUser = <T extends object>(
   };
 };
 
+/** E2E-13: the account a typed phone number signs in to (see `login`). */
+export const pickPhoneAccount = <T extends { phoneNumber: string | null }>(
+  rows: T[],
+  typed: string,
+): T | null =>
+  rows.find(r => r.phoneNumber === typed) ??
+  rows.find(r => r.phoneNumber === canonicalPhone(typed)) ??
+  rows[0] ??
+  null;
+
 const login = async (payload: ILogin, req: Request) => {
   // Trim input
   if (payload.phoneNumber) {
@@ -482,19 +497,19 @@ const login = async (payload: ILogin, req: Request) => {
     whereCondition.email = payload.email;
   }
   if (payload.phoneNumber) {
-    whereCondition.phoneNumber = payload.phoneNumber;
+    // E2E-13: any spelling of the number signs in to the same account.
+    whereCondition.phoneNumber = { in: phoneLookupValues(payload.phoneNumber) };
   }
 
-  const user = await prisma.user.findFirst({
-    where: whereCondition,
-    include: {
-      verification: {
-        select: {
-          status: true,
-        },
-      },
-    },
-  });
+  const include = { verification: { select: { status: true } } } as const;
+  // Rows written before E2E-13 may hold the same number in two spellings on
+  // two accounts: the spelling typed wins, then the canonical one.
+  const user = payload.phoneNumber
+    ? pickPhoneAccount(
+        await prisma.user.findMany({ where: whereCondition, take: 10, include }),
+        payload.phoneNumber,
+      )
+    : await prisma.user.findFirst({ where: whereCondition, include });
   if (!user) {
     throw new AppError(httpStatus.NOT_FOUND, 'User not found');
   }

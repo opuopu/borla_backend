@@ -2,51 +2,45 @@ import { hubtelEnv } from '../../utils/hubtel';
 import { Request, Response } from 'express';
 import catchAsync from 'app/utils/catchAsync';
 import prisma from 'app/shared/prisma';
-import config from 'app/config';
+import {
+  appReturnLink,
+  returnPageCopy,
+  ReturnOutcome,
+  ReturnPageKind,
+  safeCheckoutId,
+} from './payment.pages';
 
-const renderBookingSuccessPage = catchAsync(
-  async (req: Request, res: Response) => {
-    const checkoutId = String(req.query.checkoutid || '');
+// E2E-7: the pages Hubtel sends the customer to after the hosted checkout.
+// The app's WebView normally closes on these URLs before they load; the page
+// is what a browser shows otherwise. It states only what our own record says:
+// nothing from the URL is trusted or echoed except a plain checkout id, and
+// no amount or personal data is shown (the URL is not authenticated).
+const storedStatusOf = async (checkoutId: string, kind: ReturnPageKind) => {
+  if (!checkoutId) return null;
+  const txn = await prisma.transaction.findFirst({
+    where: { checkoutId, type: kind === 'wallet' ? 'TOPUP' : 'RIDE_PAYMENT' },
+    select: { status: true },
+  });
+  return txn?.status ?? null;
+};
 
-    const transaction = checkoutId
-      ? await prisma.transaction.findFirst({
-          where: {
-            checkoutId,
-          },
-          include: {
-            booking: {
-              select: {
-                id: true,
-                status: true,
-                paymentMethod: true,
-              },
-            },
-          },
-        })
-      : null;
-
-    res.status(200).render('bookingSuccess', {
-      checkoutId,
-      clientUrl: config.client_Url || '/',
-      transaction,
+const renderReturnPage = (kind: ReturnPageKind, outcome: ReturnOutcome) =>
+  catchAsync(async (req: Request, res: Response) => {
+    const checkoutId = safeCheckoutId(req.query.checkoutid ?? req.query.checkoutId);
+    // A failed lookup must not break the page: it then says "confirming".
+    const storedStatus = await storedStatusOf(checkoutId, kind).catch(() => null);
+    res.set('Cache-Control', 'no-store');
+    res.status(200).render('paymentReturn', {
+      ...returnPageCopy(kind, outcome, storedStatus),
+      reference: checkoutId,
+      appLink: appReturnLink(),
     });
-  },
-);
+  });
 
-const renderBookingFailedPage = catchAsync(
-  async (req: Request, res: Response) => {
-    const checkoutId = String(req.query.checkoutid || '');
-    const message = String(
-      req.query.message || 'Payment was cancelled or failed.',
-    );
-
-    res.status(200).render('bookingFailed', {
-      checkoutId,
-      clientUrl: config.client_Url || '/',
-      message,
-    });
-  },
-);
+const renderBookingSuccessPage = renderReturnPage('booking', 'returned');
+const renderBookingFailedPage = renderReturnPage('booking', 'cancelled');
+const renderWalletSuccessPage = renderReturnPage('wallet', 'returned');
+const renderWalletFailedPage = renderReturnPage('wallet', 'cancelled');
 
 /**
  * P1-MON-HUB: Hubtel sandbox certification (Workbench "exactly-once" check).
@@ -74,4 +68,6 @@ export const paymentPagesControllers = {
   hubtelCertificationOrder,
   renderBookingSuccessPage,
   renderBookingFailedPage,
+  renderWalletSuccessPage,
+  renderWalletFailedPage,
 };

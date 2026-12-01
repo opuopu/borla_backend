@@ -2,6 +2,7 @@ import fs from 'fs';
 import { getScheduleOptions as getScheduleOptionsData } from './booking.schedule';
 import catchAsync from '../../utils/catchAsync';
 import { Request, Response } from 'express';
+import { pickupCoverage } from '../dispatch/dispatch.coverage';
 import {
   acceptedBookingsQuerySchema,
   historyPageQuerySchema,
@@ -315,15 +316,23 @@ const getBookingById = catchAsync(async (req: Request, res: Response) => {
 
 const getEstimatedBookingPrice = catchAsync(async (req: Request, res: Response) => {
   // Same fallback as create: bagCount, else binQuantity (legacy), else 1.
-  const result = await pricingServices.estimate(
-    req.body.bagCount ?? req.body.binQuantity ?? 1,
-    req.body.weight,
-  );
+  const { pickupLatitude, pickupLongitude } = req.body;
+  const [result, coverage] = await Promise.all([
+    pricingServices.estimate(
+      req.body.bagCount ?? req.body.binQuantity ?? 1,
+      req.body.weight,
+    ),
+    // E2E-3: with the pickup point, the quote also says whether a service
+    // zone covers it (a warning, never a refusal). Null = not asked or unknown.
+    typeof pickupLatitude === 'number' && typeof pickupLongitude === 'number'
+      ? pickupCoverage(pickupLatitude, pickupLongitude).catch(() => null)
+      : null,
+  ]);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
     message: 'Estimated booking price calculated successfully',
-    data: result,
+    data: { ...result, coverage },
   });
 });
 

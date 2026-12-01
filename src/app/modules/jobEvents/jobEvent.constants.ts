@@ -7,6 +7,8 @@ export const JOB_EVENT = {
   searchExpired: 'job.search_expired',
   searchRestarted: 'job.search_restarted',
   searchStopped: 'job.search_stopped',
+  // E2E-4: the customer started a stopped search again (same job).
+  searchResumed: 'job.search_resumed',
   // MA-5e2: a scheduled job's rider search starts before its slot.
   scheduledDispatchStarted: 'job.scheduled_dispatch_started',
   offerDeclined: 'job.offer_declined',

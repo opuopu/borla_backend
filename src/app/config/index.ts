@@ -23,6 +23,9 @@ export default {
   redis_url: process.env.REDIS_URL,
   server_url: process.env.SERVER_URL,
   client_Url: process.env.CLIENT_URL,
+  // E2E-7 (optional): URL scheme of the mobile app for the "Return to the app"
+  // link on the payment return pages. Default `borlaborla`.
+  app_deep_link_scheme: process.env.APP_DEEP_LINK_SCHEME,
   // P0-SEC-4 hardening (all optional; defaults in middleware/security.ts)
   cors_origins: process.env.CORS_ORIGINS,
   json_body_limit: process.env.JSON_BODY_LIMIT,

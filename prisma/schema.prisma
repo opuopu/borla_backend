@@ -552,6 +552,13 @@ model Transaction {
   // P1-MON-HUB2: `paymentMethod` of the collection, from the status check only
   // (mobilemoney / card); decides whether the Refund API can refund it.
   providerPaymentMethod String?
+  // E2E-9: fee the customer paid on top of the job price, as reported by the
+  // status check (0 = Hubtel kept its fee out of Borla's share). Display only,
+  // never posted. Empty = not recorded (older payments).
+  customerFeePesewas    Int?
+  // E2E-9: `charges` exactly as the status check reported them (whoever bore
+  // them). Display and reconciliation aid only, never posted from here.
+  providerChargesPesewas Int?
   type                TransactionType
   status              String          @default("pending") // pending, success, failed
   clientReference     String          @unique
