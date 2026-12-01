@@ -34,6 +34,9 @@ let shuttingDown = false;
 
 function listen() {
   const candidate = app.listen(currentPort, config?.ip as string);
+  // Longer than common proxy/client idle timeouts so kept-alive sockets are not closed first.
+  candidate.keepAliveTimeout = 65000;
+  candidate.headersTimeout = 66000;
 
   // Socket, cron and seed start only once a port is bound, so a port retry
   // does not attach Socket.IO to a server that never listened.
