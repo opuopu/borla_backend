@@ -13,6 +13,8 @@ import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
 import { hubtelDescription, hubtelReference, hubtelUrl } from '../../utils/hubtel';
 import { checkoutFigures } from './payment.fee';
+import { collectionActuals } from './payment.collectionFee';
+import { alertPayoutException } from './hubtel.sendMoney';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -711,13 +713,16 @@ export const fetchCollectionStatus = async (clientReference: string) => {
   return (response.data?.data ?? null) as Record<string, unknown> | null;
 };
 
-/** Amount Hubtel reports (GHS), in pesewas; null when the field is absent. */
-const reportedPesewas = (data: Record<string, unknown> | undefined) => {
-  const raw = data?.amount ?? data?.Amount;
-  if (raw === undefined || raw === null || raw === '') return null;
+// A GHS field of the status `data`, in pesewas; null = absent or unreadable.
+const ghsField = (data: Record<string, unknown> | undefined, ...keys: string[]) => {
+  const raw = keys.map(k => data?.[k]).find(v => v !== undefined && v !== null && v !== '');
+  if (raw === undefined) return null;
   const n = Number(raw);
   return Number.isFinite(n) ? legacyFloatToPesewas(n) : null;
 };
+
+/** Amount Hubtel reports (GHS), in pesewas; null when the field is absent. */
+const reportedPesewas = (data: Record<string, unknown> | undefined) => ghsField(data, 'amount', 'Amount');
 
 /**
  * P0-MONEY-4 (K2): Transaction Status Check for a collection (booking payment
@@ -822,10 +827,20 @@ const syncTransactionStatus = async (
     }
     const expected = txn.amountPesewas ?? legacyFloatToPesewas(txn.amount);
     const reported = reportedPesewas(hubtelData);
+    // P1-MON-HUB6: who bore Hubtel's fee. Business pays = `amount` is what we
+    // charged and Borla nets `amountAfterCharges` (the shortfall is Borla's
+    // fee expense). Consumer pays (CD-48) = the customer paid the fee on top
+    // and Borla nets exactly what we charged (no fee expense).
+    const actuals = collectionActuals({
+      expectedPesewas: expected,
+      amountPesewas: reported,
+      chargesPesewas: ghsField(hubtelData, 'charges', 'Charges'),
+      afterChargesPesewas: ghsField(hubtelData, 'amountAfterCharges', 'AmountAfterCharges'),
+    });
     // Fail closed: no confirmed amount, or a different one, is never credited;
     // the row is flagged for Finance.
-    if (reported === null || reported !== expected) {
-      const reason = reported === null ? 'AMOUNT_NOT_CONFIRMED' : 'AMOUNT_MISMATCH';
+    if (!actuals.ok) {
+      const reason = actuals.reason;
       console.error(`ALERT COLLECTION_${reason}`, { transactionId: txn.id, expected, reported });
       // P2-RSK-1: also a risk alert in the payment_anomaly queue (never throws).
       void riskHooks.onCollectionMismatch({
@@ -855,11 +870,19 @@ const syncTransactionStatus = async (
         })
         .catch(error => console.error('Payment method was not stored:', describeError(error)));
     }
-    // `amount` is what the customer paid; Hubtel's fee is `charges` (we net
-    // `amountAfterCharges`). The fee is booked as a provider fee expense.
-    const chargesRaw = Number(hubtelData?.charges ?? hubtelData?.Charges);
-    const chargesPesewas =
-      Number.isFinite(chargesRaw) && chargesRaw > 0 ? Math.min(legacyFloatToPesewas(chargesRaw), expected) : 0;
+    // The fee Borla bore (0 when the customer paid it on top). It is booked
+    // as a provider fee expense; the amount credited stays the amount charged.
+    const chargesPesewas = actuals.feePesewas;
+    if (actuals.feeUnclear) {
+      // The record's `amountAfterCharges` and `charges` do not agree: the
+      // reported charges are posted and Finance checks the statement.
+      await alertPayoutException('COLLECTION_FEE_UNCLEAR', `collection-fee:${txn.id}`, {
+        title: 'Hubtel collection fee is unclear',
+        message:
+          'Hubtel reports a paid collection whose amount after charges does not match its charges. The payment was credited in full and the reported charges were posted as the fee. Check the Hubtel statement.',
+        data: { transactionId: txn.id, clientReference, expectedPesewas: expected, postedFeePesewas: chargesPesewas },
+      });
+    }
     const refs = {
       hubtelId: (hubtelData?.transactionId as string) ?? null,
       salesInvoiceId: (hubtelData?.externalTransactionId as string) ?? null,

@@ -102,12 +102,11 @@ const feeOfBands = (bands: readonly HubtelFeeBand[], amountPesewas: number): num
 /**
  * Estimated Hubtel fee in pesewas for `amountPesewas` (the principal).
  *
- * - `send`: Send Money. The fee is returned as an amount ON TOP of the
- *   principal (percent band = principal x p), which is how the sandbox
- *   charged it (AmountDebited = Amount + Charges) and how this code base posts
- *   a payout. Hubtel's fee page describes the fee as taken out of the
- *   principal (send amount = principal / (1 + p)); that would give a slightly
- *   lower percent fee, so this figure is the safe side for a balance check.
+ * - `send`: Send Money, fee ON TOP of the principal (percent band =
+ *   principal x p). This is the `payout.feeMode` = on_top reading (the sandbox:
+ *   AmountDebited = Amount + Charges). Hubtel's fee page, the source of truth
+ *   (owner, 2026-12-01), takes the fee OUT of the principal: for that reading
+ *   use `sendGrossUpPesewas` / `sendNetOfPrincipalPesewas` below.
  * - `receive_consumer`: the customer pays the fee on top of the principal.
  * - `receive_business`: the business pays a percent of the principal.
  *
@@ -128,4 +127,81 @@ export const hubtelFeePesewas = (kind: HubtelFeeKind, channel: unknown, amountPe
   }
   const bps = HUBTEL_RECEIVE_BUSINESS_BPS[ch] ?? (HUBTEL_RECEIVE_BUSINESS_BPS[HUBTEL_FEE_FALLBACK_CHANNEL] as number);
   return divRoundHalfUp(amountPesewas * bps, 10_000);
+};
+
+// ---- P1-MON-HUB6: Send Money fee taken out of the principal (fee page) ----
+//
+// Setting `payout.feeMode`: from_principal = the fee page (default, owner
+// 2026-12-01); on_top = the fee is added to the amount (sandbox behaviour).
+export type PayoutFeeMode = 'from_principal' | 'on_top';
+export const PAYOUT_FEE_MODE_DEFAULT: PayoutFeeMode = 'from_principal';
+export const isPayoutFeeMode = (v: unknown): v is PayoutFeeMode => v === 'from_principal' || v === 'on_top';
+//
+// Fee page: flat band = "Hubtel subtracts the Fee Amount from Principal Amount
+// before sending funds"; percent band = send amount = principal / (1 + p).
+// The principal is the `Amount` of the request and it picks the band.
+
+const sendBandsOf = (channel: unknown) =>
+  (hubtelFeeChannelOf(channel) ?? HUBTEL_FEE_FALLBACK_CHANNEL) === 'telecel'
+    ? HUBTEL_SEND_BANDS_TELECEL
+    : HUBTEL_SEND_BANDS;
+
+// What reaches the recipient from `principal` in one band. The percent result
+// is rounded DOWN: Hubtel's rounding is not published, so the recipient's
+// worst case is assumed.
+// Integer floor division (no float quotient).
+const floorDiv = (n: number, d: number) => (n - (n % d)) / d;
+
+const netOfBand = (band: HubtelFeeBand, principalPesewas: number) =>
+  'flatPesewas' in band
+    ? Math.max(0, principalPesewas - band.flatPesewas)
+    : floorDiv(principalPesewas * 10_000, 10_000 + band.basisPoints);
+
+/**
+ * Estimated amount the recipient gets when `principalPesewas` is sent and
+ * Hubtel takes its fee out of it. Above the last band the top band is used.
+ */
+export const sendNetOfPrincipalPesewas = (channel: unknown, principalPesewas: number): number => {
+  assertPesewas(principalPesewas, 'principal');
+  if (principalPesewas <= 0) return 0;
+  const bands = sendBandsOf(channel);
+  const band = bands.find(b => principalPesewas <= b.upToPesewas) ?? bands[bands.length - 1];
+  return netOfBand(band, principalPesewas);
+};
+
+/**
+ * The smallest principal to send so that the recipient gets at least
+ * `netPesewas` after Hubtel takes its fee out of the principal.
+ *
+ * The band is the band of the PRINCIPAL, and adding the fee can move the
+ * principal over a band edge (net 50.00 needs 50.50, which is in the 1% band;
+ * net 495.05 cannot be reached in the 1% band at all and needs 500.05 with
+ * the flat 5.00). So each band is tried from the lowest: the principal that
+ * nets the amount in that band is accepted only if it lies inside that band.
+ * The result is therefore stable (its own band gives the net) and minimal.
+ * A percent principal is rounded up, so the recipient is never short.
+ */
+export const sendGrossUpPesewas = (
+  channel: unknown,
+  netPesewas: number,
+): { grossPesewas: number; feePesewas: number } => {
+  assertPesewas(netPesewas, 'amount');
+  if (netPesewas <= 0) return { grossPesewas: 0, feePesewas: 0 };
+  const bands = sendBandsOf(channel);
+  let lower = 1;
+  for (let i = 0; i < bands.length; i++) {
+    const band = bands[i];
+    let gross =
+      'flatPesewas' in band
+        ? netPesewas + band.flatPesewas
+        : floorDiv(netPesewas * (10_000 + band.basisPoints) + 9_999, 10_000);
+    if (gross < lower) gross = lower;
+    while (netOfBand(band, gross) < netPesewas) gross++;
+    if (i === bands.length - 1 || gross <= band.upToPesewas) {
+      return { grossPesewas: gross, feePesewas: gross - netPesewas };
+    }
+    lower = band.upToPesewas + 1;
+  }
+  /* istanbul ignore next: the loop always returns in the last band */
+  throw new Error('no Send Money fee band');
 };

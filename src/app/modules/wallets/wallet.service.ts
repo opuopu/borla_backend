@@ -14,6 +14,12 @@ import {
   sendMoney,
 } from '../payments/hubtel.sendMoney';
 import { disbursementCovers } from '../payments/hubtel.balance';
+import {
+  alertPayoutActualsMismatch,
+  payoutActuals,
+  payoutSendPesewas,
+  sentPesewasOf,
+} from '../payments/hubtel.payoutFee';
 import { checkPayoutWallet } from './payout.verification';
 import { noteRecoveredPayout, recordUnrecoveredPayout } from './payout.incident';
 import {
@@ -467,6 +473,24 @@ const requestRiderWithdrawal = async (
     console.error('Payout wallet check failed (not blocking):', describeError(error));
   }
 
+  // P1-MON-HUB6: the `Amount` of the Send Money request. With
+  // payout.feeMode = from_principal it is the payout plus the fee estimate, so
+  // the rider still receives `amountPesewas`. Stored on the row before the
+  // send; the hold and every amount the rider sees stay `amountPesewas`.
+  // A fee mode that cannot be read sends nothing (nothing is held yet).
+  let sendPesewas: number;
+  try {
+    sendPesewas = await payoutSendPesewas(amountPesewas, channel);
+  } catch (error) {
+    console.error('Payout fee mode could not be read:', describeError(error));
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'Payouts are not available right now. Nothing was taken from your balance; please try again later.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+
   // 1. Hold: record the pending withdrawal and move the amount from
   //    withdrawable earnings to payout-in-transit in one DB transaction,
   //    before anything is sent (the ledger guard refuses an overdraw). The
@@ -505,6 +529,7 @@ const requestRiderWithdrawal = async (
           status: 'pending',
           // The send follows this hold at once (cleared below if it is queued).
           payoutSentAt: new Date(),
+          ...(sendPesewas > amountPesewas ? { payoutSentPesewas: sendPesewas } : {}),
           description: `Rider withdrawal via ${channel}`,
         },
       });
@@ -569,7 +594,7 @@ const requestRiderWithdrawal = async (
       recipientName: user.name,
       msisdn: hubtelMsisdn(user.phoneNumber),
       channel,
-      amountPesewas,
+      amountPesewas: sendPesewas,
       callbackUrl: `${config.server_url}/api/v1/wallets/send-callback`,
       description: hubtelDescription(`Borla Borla rider payout ${user.name ?? ''}`),
       clientReference,
@@ -740,6 +765,22 @@ const assignBonusToRider = async (
     );
   }
 
+  // P1-MON-HUB6: as for withdrawals, the request `Amount` carries the fee
+  // estimate when Hubtel takes the fee out of it; the bonus stays `amountPesewas`.
+  // A fee mode that cannot be read sends nothing (no row exists yet).
+  let sendPesewas: number;
+  try {
+    sendPesewas = await payoutSendPesewas(amountPesewas, rider.payoutChannel);
+  } catch (error) {
+    console.error('Payout fee mode could not be read:', describeError(error));
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'The bonus could not be sent right now. Nothing was paid; try again with the same Idempotency-Key.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+
   let transactionId: string;
   try {
     const row = await prisma.transaction.create({
@@ -747,6 +788,7 @@ const assignBonusToRider = async (
         userId: riderId,
         amount: pesewasToGhs(amountPesewas), // legacy float mirror
         amountPesewas,
+        ...(sendPesewas > amountPesewas ? { payoutSentPesewas: sendPesewas } : {}),
         type: 'BONUS',
         status: 'pending',
         clientReference,
@@ -790,7 +832,7 @@ const assignBonusToRider = async (
       msisdn,
       customerEmail: rider.email,
       channel: rider.payoutChannel,
-      amountPesewas,
+      amountPesewas: sendPesewas,
       callbackUrl: `${config.server_url}/api/v1/wallets/bonus-callback`,
       description: hubtelDescription(`Bonus ${reason}`),
       clientReference,
@@ -886,26 +928,48 @@ const syncWithdrawalOrBonusStatus = async (
     const hubtelData = checked.status
       ? { TransactionId: checked.transactionId, transactionStatus: checked.status }
       : undefined;
-    const feePesewas = checked.feePesewas;
+    let feePesewas = checked.feePesewas;
 
     if (hubtelData?.transactionStatus === 'success') {
-      // Hubtel's amount must be the amount of our row: on a mismatch nothing
-      // settles and Finance is alerted (the row keeps its state).
+      // Hubtel's amount must be the `Amount` we sent for our row (P1-MON-HUB6:
+      // the payout, or the payout plus the fee estimate when the fee comes
+      // out of the principal): on a mismatch nothing settles and Finance is
+      // alerted (the row keeps its state).
       const own = await prisma.transaction.findUnique({
         where: { reference: clientReference },
       });
-      if (
-        own &&
-        (own.type === 'WITHDRAWAL' || own.type === 'BONUS') &&
-        !payoutAmountMatches(checked, withdrawalPesewasOf(own))
-      ) {
+      const ownPayout = own && (own.type === 'WITHDRAWAL' || own.type === 'BONUS') ? own : null;
+      const netPesewas = ownPayout ? withdrawalPesewasOf(ownPayout) : 0;
+      const sentPesewas = ownPayout ? sentPesewasOf(netPesewas, ownPayout.payoutSentPesewas) : 0;
+      // P1-MON-HUB6: the fee posted is what Hubtel took above the payout
+      // (actuals), whatever the estimate was.
+      const actuals = ownPayout
+        ? payoutActuals({
+            netPesewas,
+            sentPesewas,
+            chargesPesewas: checked.feePesewas,
+            debitedPesewas: checked.debitedPesewas,
+          })
+        : null;
+      if (actuals) feePesewas = actuals.feePesewas;
+      const alertActuals = async () => {
+        if (!ownPayout || !actuals) return;
+        await alertPayoutActualsMismatch(
+          ownPayout.type === 'BONUS' ? 'bonus' : 'withdrawal',
+          clientReference,
+          { netPesewas, sentPesewas, chargesPesewas: checked.feePesewas },
+          actuals,
+        );
+      };
+      if (ownPayout && !payoutAmountMatches(checked, sentPesewas)) {
         await alertPayoutException('PAYOUT_AMOUNT_MISMATCH', `amount:${clientReference}`, {
           title: 'Hubtel payout amount does not match',
           message:
             'Hubtel reports a paid payout whose amount is not the amount of our record. Nothing was settled; check the Hubtel statement.',
           data: {
             clientReference,
-            expectedPesewas: withdrawalPesewasOf(own),
+            expectedPesewas: sentPesewas,
+            payoutPesewas: netPesewas,
             providerPesewas: checked.amountPesewas ?? null,
           },
         });
@@ -946,6 +1010,7 @@ const syncWithdrawalOrBonusStatus = async (
         });
         if (lateBonus.count === 1) {
           console.error('ALERT BONUS_SUCCESS_AFTER_FAILED', { clientReference });
+          await alertActuals();
           return { success: true, status: 'success', data: hubtelData };
         }
         // Paid after we already reversed it (late settlement): take the
@@ -979,6 +1044,7 @@ const syncWithdrawalOrBonusStatus = async (
             console.error('ALERT WITHDRAWAL_SUCCESS_AFTER_REVERSAL', {
               clientReference,
             });
+            await alertActuals();
             // A Finance case may be open from an earlier refused attempt:
             // tell Finance the amount is back, so it is not recovered twice.
             const recovered = lateRow as LateRow | null;
@@ -1028,6 +1094,7 @@ const syncWithdrawalOrBonusStatus = async (
           data: hubtelData,
         };
       }
+      await alertActuals();
       return { success: true, status: 'success', data: hubtelData };
     }
 
@@ -1112,7 +1179,14 @@ const syncWithdrawalOrBonusStatus = async (
  */
 const settleVerifiedTopUp = async (
   transactionId: string,
-  refs: { hubtelId?: string | null; salesInvoiceId?: string | null; checkoutId?: string | null },
+  // P1-MON-HUB6: `chargesPesewas` = a fee Hubtel kept out of what Borla
+  // received (0 when the rider paid it on top). The rider is credited in full.
+  refs: {
+    hubtelId?: string | null;
+    salesInvoiceId?: string | null;
+    checkoutId?: string | null;
+    chargesPesewas?: number;
+  },
 ) =>
   ledgerTransaction(async tx => {
     const txn = await tx.transaction.findUnique({ where: { id: transactionId } });
@@ -1129,7 +1203,12 @@ const settleVerifiedTopUp = async (
       },
     });
     if (count !== 1) return false;
-    await moneyPostings.postTopUp(tx, { riderId: txn.userId, transactionId: txn.id, amountPesewas });
+    await moneyPostings.postTopUp(tx, {
+      riderId: txn.userId,
+      transactionId: txn.id,
+      amountPesewas,
+      feePesewas: refs.chargesPesewas ?? 0,
+    });
     return true;
   });
 

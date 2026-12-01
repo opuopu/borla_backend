@@ -2,6 +2,12 @@
 // reference format, URL per environment, Send Money answer mapping, and the
 // refund-by-Send-Money path sending at most once per refund.
 jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
+// P1-MON-HUB6: this file pins payout.feeMode = on_top (the request Amount is
+// the payout itself). The from_principal mode is in hubtel-fee-mode.test.ts.
+jest.mock('../src/app/modules/payments/hubtel.payoutFee', () => ({
+  ...jest.requireActual('../src/app/modules/payments/hubtel.payoutFee'),
+  payoutSendPesewas: async (netPesewas: number) => netPesewas,
+}));
 jest.mock('@app/shared/prisma', () => {
   const { createFakePrisma } = require('./helpers/fakePrisma');
   return { __esModule: true, default: createFakePrisma() };
@@ -1089,6 +1095,7 @@ const hub2 = () => {
   const reset = () => {
     for (const k of Object.keys(T())) T()[k].length = 0;
     for (const k of Object.keys(S)) delete S[k];
+    S['payout.feeMode'] = 'on_top'; // P1-MON-HUB6: the balance gate reads the mode itself
     post.mockReset();
     get.mockReset();
     setting.mockReset();

@@ -10,7 +10,14 @@
 import axios from 'axios';
 import config from '../../config';
 import { hubtelUrl, pick } from '../../utils/hubtel';
-import { hubtelFeeChannelOf, hubtelFeePesewas } from '../../utils/hubtelFees';
+import {
+  hubtelFeeChannelOf,
+  hubtelFeePesewas,
+  isPayoutFeeMode,
+  PAYOUT_FEE_MODE_DEFAULT,
+  PayoutFeeMode,
+  sendGrossUpPesewas,
+} from '../../utils/hubtelFees';
 import { ghsToPesewas } from '../../utils/money';
 import { describeError } from '../../utils/safeLog';
 import { getSetting } from '../settings/settings.service';
@@ -86,10 +93,35 @@ export const payoutFeeEstimatePesewas = (amountPesewas: number, channel?: string
     ? hubtelFeePesewas('send', channel, amountPesewas)
     : Math.max(hubtelFeePesewas('send', 'mtn', amountPesewas), hubtelFeePesewas('send', 'telecel', amountPesewas));
 
+/**
+ * P1-MON-HUB6: what one payout of `amountPesewas` (the NET payout) is expected
+ * to take from the Disbursement balance. from_principal: the grossed-up
+ * `Amount` of the request (the fee is inside it), and never less than the
+ * on-top estimate. on_top: the amount plus the fee estimate.
+ */
+export const payoutBalanceNeedPesewas = (
+  mode: PayoutFeeMode,
+  amountPesewas: number,
+  onTopFeePesewas: number,
+  channel?: string | null,
+) => {
+  const onTop = amountPesewas + onTopFeePesewas;
+  if (mode !== 'from_principal') return onTop;
+  // Channel not known: the dearer table, as for the estimate.
+  const gross = hubtelFeeChannelOf(channel)
+    ? sendGrossUpPesewas(channel, amountPesewas).grossPesewas
+    : Math.max(
+        sendGrossUpPesewas('mtn', amountPesewas).grossPesewas,
+        sendGrossUpPesewas('telecel', amountPesewas).grossPesewas,
+      );
+  return Math.max(gross, onTop);
+};
+
 export type BalanceGate = {
   /**
    * True = send now. False = keep it queued (the Founders were alerted).
-   * `channel` (e.g. `mtn-gh`) picks the fee table of the estimate.
+   * `amountPesewas` is the NET payout; `channel` (e.g. `mtn-gh`) picks the
+   * fee table of the estimate.
    */
   covers: (amountPesewas: number, reference: string, channel?: string | null) => Promise<boolean>;
   /** Amount that did not fit in this run (0 when everything fitted or the balance is unknown). */
@@ -108,6 +140,7 @@ export const openBalanceGate = (): BalanceGate => {
   let balance: number | null = null;
   let feeBps = 0;
   let feeSource: PayoutFeeSource = 'hubtel_table';
+  let feeMode: PayoutFeeMode = PAYOUT_FEE_MODE_DEFAULT;
   let threshold = 0;
   let short = 0;
   const load = async () => {
@@ -117,6 +150,7 @@ export const openBalanceGate = (): BalanceGate => {
     if (!disbursementConfigured()) return;
     feeSource = await hubtelSetting('payout.balanceCheck.feeSource', isFeeSource, 'hubtel_table');
     feeBps = await hubtelSetting('payout.balanceCheck.feeBasisPoints', isCount, 100);
+    feeMode = await hubtelSetting('payout.feeMode', isPayoutFeeMode, PAYOUT_FEE_MODE_DEFAULT);
     threshold = await hubtelSetting('payout.lowBalanceAlertPesewas', isCount, 0);
     try {
       balance = await fetchDisbursementBalance();
@@ -134,7 +168,7 @@ export const openBalanceGate = (): BalanceGate => {
         feeSource === 'basis_points'
           ? estimatedPayoutFeePesewas(amountPesewas, feeBps)
           : payoutFeeEstimatePesewas(amountPesewas, channel);
-      const need = amountPesewas + fee;
+      const need = payoutBalanceNeedPesewas(feeMode, amountPesewas, fee, channel);
       if (balance < need) {
         short += need;
         await alertPayoutException(

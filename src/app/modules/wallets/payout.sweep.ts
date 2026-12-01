@@ -25,6 +25,7 @@ import { audit } from '../audit/audit.service';
 import config from '../../config';
 import { hubtelDescription, hubtelMsisdn } from '../../utils/hubtel';
 import { openBalanceGate } from '../payments/hubtel.balance';
+import { payoutSendPesewas } from '../payments/hubtel.payoutFee';
 import { alertDisbursementBalanceLow, alertPayoutException, fetchSendMoneyStatus, sendMoney } from '../payments/hubtel.sendMoney';
 import { confirmProviderTransfers, maybeAutoTopUp } from '../payments/hubtel.transfer';
 import { isPayoutChannel } from './wallet.constants';
@@ -58,11 +59,15 @@ const FINAL = new Set(['success', 'failed']);
  * P1-MON-HUB3 (review): the claim that sends also stamps `payoutSentAt` in the
  * same write, so a release that lost the claim always sees a fresh send time.
  */
-const claimDeferred = async (id: string, sending = false) =>
+// P1-MON-HUB6: a sending claim also stores the `Amount` of the request
+// (`sentPesewas`; null = the payout itself), before anything is sent.
+const claimDeferred = async (id: string, sending = false, sentPesewas: number | null = null) =>
   (
     await prisma.transaction.updateMany({
       where: { id, status: 'pending', type: 'WITHDRAWAL', sendDeferredAt: { not: null } },
-      data: sending ? { sendDeferredAt: null, payoutSentAt: new Date() } : { sendDeferredAt: null },
+      data: sending
+        ? { sendDeferredAt: null, payoutSentAt: new Date(), payoutSentPesewas: sentPesewas }
+        : { sendDeferredAt: null },
     })
   ).count === 1;
 
@@ -115,14 +120,25 @@ export const sendDeferredWithdrawals = async () => {
     // claim and the send leaves a pending row that was never sent. The stuck
     // alert shows it and `payout.release` gives the hold back after Hubtel
     // answers "no such transaction".
-    if (!(await claimDeferred(t.id, true))) continue;
+    // P1-MON-HUB6: the request `Amount` for the fee mode in force NOW (the
+    // row was queued unsent, so nothing was fixed yet). The hold stays the payout.
+    // A mode that cannot be read sends nothing: the row stays queued.
+    let sendPesewas: number;
+    try {
+      sendPesewas = await payoutSendPesewas(amountPesewas, channel);
+    } catch (error) {
+      console.error('Payout fee mode could not be read; the withdrawal stays queued:', describeError(error));
+      result.waiting++;
+      continue;
+    }
+    if (!(await claimDeferred(t.id, true, sendPesewas > amountPesewas ? sendPesewas : null))) continue;
     let sent: Awaited<ReturnType<typeof sendMoney>>;
     try {
       sent = await sendMoney({
         recipientName: rider?.name,
         msisdn,
         channel,
-        amountPesewas,
+        amountPesewas: sendPesewas,
         callbackUrl: `${config.server_url}/api/v1/wallets/send-callback`,
         description: hubtelDescription(`Borla Borla rider payout ${rider?.name ?? ''}`),
         clientReference: t.clientReference,

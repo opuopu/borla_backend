@@ -155,7 +155,10 @@ export const postMomoReceived = async (
     transactionId: string;
     amountPesewas: number;
     actor?: Actor;
-    /** Hubtel fee deducted from what Borla receives (provider fee expense). */
+    /**
+     * Hubtel fee kept out of what Borla receives (provider fee expense). Zero
+     * when the customer paid the fee on top (P1-MON-HUB6, `collectionActuals`).
+     */
     feePesewas?: number;
   },
 ) => {
@@ -202,13 +205,18 @@ export const postMomoReceived = async (
 /** Rider top-up confirmed: operating wallet, then arrears first (CD-54, Q34). */
 export const postTopUp = async (
   tx: Tx,
-  p: { riderId: string; transactionId: string; amountPesewas: number },
+  // P1-MON-HUB6: `feePesewas` = a fee Hubtel kept out of what Borla received
+  // for this top-up (Borla's expense; the rider is credited in full). Zero
+  // legs are dropped by postJournal.
+  p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },
 ) => {
+  const fee = Math.max(0, Math.min(p.feePesewas ?? 0, p.amountPesewas));
   const r = await postJournal(tx, {
     id: `topup:${p.transactionId}`,
     kind: LEDGER_KIND.topUp,
     legs: [
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: p.amountPesewas - fee },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: fee },
       { account: riderAccount(ACCOUNT.operatingAvailable, p.riderId), side: 'CREDIT', amountPesewas: p.amountPesewas },
     ],
     transactionId: p.transactionId,
@@ -612,8 +620,11 @@ export const holdWithdrawal = (tx: Tx, p: { riderId: string; transactionId: stri
     actor: { type: 'rider', id: p.riderId },
   });
 
-// Hubtel takes the send-money fee from the disbursement balance on top of
-// the amount (AmountDebited = Amount + Charges); the rider gets the full amount.
+// The rider gets the full amount; Borla bears Hubtel's Send Money fee
+// (CD-118). `feePesewas` is what Hubtel took from the Disbursement balance
+// above the payout (actuals, `payoutActuals`): the charges when the fee is on
+// top of the amount, or the grossed-up part of the request when Hubtel takes
+// the fee out of the amount sent (P1-MON-HUB6, payout.feeMode).
 export const completeWithdrawal = (
   tx: Tx,
   p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },

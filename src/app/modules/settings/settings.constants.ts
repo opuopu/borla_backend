@@ -492,6 +492,17 @@ export const SETTINGS = {
     default: 'hubtel_table',
     source: 'CD-117 (P1-MON-HUB5)',
   },
+  // P1-MON-HUB6 (CD-118, owner 2026-12-01): Hubtel's fee page is the source of
+  // truth for the Send Money fee. Borla bears it either way.
+  'payout.feeMode': {
+    description:
+      'How Hubtel takes the Send Money fee of a withdrawal, bonus or Send Money refund. from_principal = Hubtel takes the fee out of the amount sent (Hubtel fee page, https://explore.hubtel.com/legal/service-fees/): the request amount is raised by the fee estimate so the rider or customer still receives the full payout. on_top = Hubtel adds the fee to the amount (sandbox behaviour): the request amount is the payout itself. The hold, the refund amount and the ledger payout stay the payout; the fee posted is the one Hubtel reports',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['from_principal', 'on_top']),
+    default: 'from_principal',
+    source: 'CD-118 (P1-MON-HUB6, owner 2026-12-01)',
+  },
   'payout.balanceCheck.feeBasisPoints': {
     description:
       'Used only when payout.balanceCheck.feeSource is basis_points: fee estimate added to the amount in the balance pre-check, in basis points of the amount (100 = 1%), rounded up',

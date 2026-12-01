@@ -124,6 +124,12 @@ export type SendMoneyStatus = {
    * is undefined or equals the amount of their own row (`payoutAmountMatches`).
    */
   amountPesewas?: number | null;
+  /**
+   * P1-MON-HUB6: Hubtel's `AmountDebited` (what left the Disbursement
+   * balance), when the record carries a readable one. Used only to post the
+   * real fee; never to decide whether a payout settles.
+   */
+  debitedPesewas?: number;
   responseCode?: string;
 };
 
@@ -214,6 +220,7 @@ export const fetchSendMoneyStatus = async (clientReference: string): Promise<Sen
   const fees = providerGhs(pick(data, 'Fees', 'Charges'));
   if (fees === null) console.error('ALERT HUBTEL_STATUS_FEE_UNREADABLE', { clientReference });
   const amount = providerGhs(pick(data, 'Amount'));
+  const debited = providerGhs(pick(data, 'AmountDebited'));
   const txId = pick(data, 'TransactionId');
   // The fee (`Fees`) is a separate field: `Amount` alone is compared with the
   // amount of our row.
@@ -227,6 +234,7 @@ export const fetchSendMoneyStatus = async (clientReference: string): Promise<Sen
     transactionId: typeof txId === 'string' && txId ? txId : undefined,
     feePesewas: typeof fees === 'number' && fees > 0 ? fees : 0,
     ...(amount === undefined ? {} : { amountPesewas: amount }),
+    ...(typeof debited === 'number' && debited > 0 ? { debitedPesewas: debited } : {}),
     responseCode: base.responseCode,
   };
 };

@@ -545,6 +545,10 @@ model Transaction {
   // queued, set again by the claim that sends it. `payout.release` measures
   // its waiting time from here and refuses a row without it.
   payoutSentAt          DateTime?
+  // P1-MON-HUB6: the `Amount` put in the Send Money request when it is above
+  // the payout (payout.feeMode = from_principal: payout + fee estimate). Empty
+  // = the payout itself was sent. `amountPesewas` stays the payout.
+  payoutSentPesewas     Int?
   // P1-MON-HUB2: `paymentMethod` of the collection, from the status check only
   // (mobilemoney / card); decides whether the Refund API can refund it.
   providerPaymentMethod String?
@@ -1535,6 +1539,10 @@ model Refund {
   // the late-success re-check) and the last provider status check (rotation).
   providerSentAt    DateTime?
   lastCheckedAt     DateTime?
+  // P1-MON-HUB6: the `Amount` put in the Send Money request when it is above
+  // the refund (payout.feeMode = from_principal: refund + fee estimate). Empty
+  // = the refund amount itself was sent. `amountPesewas` stays the refund.
+  providerSentPesewas Int?
   // P1-MON-HUB: reference of a hand payment (mark-paid). A Send Money (RFD)
   // providerReference is kept, so a late Hubtel payment is still found.
   manualReference   String?

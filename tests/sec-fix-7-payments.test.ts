@@ -5,6 +5,12 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
 jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
+// P1-MON-HUB6: this file pins payout.feeMode = on_top (the request Amount is
+// the payout itself). The from_principal mode is in hubtel-fee-mode.test.ts.
+jest.mock('../src/app/modules/payments/hubtel.payoutFee', () => ({
+  ...jest.requireActual('../src/app/modules/payments/hubtel.payoutFee'),
+  payoutSendPesewas: async (netPesewas: number) => netPesewas,
+}));
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {

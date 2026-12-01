@@ -43,6 +43,12 @@ import {
 } from '../payments/hubtel.sendMoney';
 import { BalanceGate, hubtelSetting, isCount, openBalanceGate } from '../payments/hubtel.balance';
 import { isHubtelOrderId, refundApiConfigured, requestHubtelRefund } from '../payments/hubtel.refundApi';
+import {
+  alertPayoutActualsMismatch,
+  payoutActuals,
+  payoutSendPesewas,
+  sentPesewasOf,
+} from '../payments/hubtel.payoutFee';
 import { isPayoutChannel } from '../wallets/wallet.constants';
 import { getSetting } from '../settings/settings.service';
 import { ledgerTransaction, reverseJournal, Tx } from '../ledger/ledger.service';
@@ -487,10 +493,13 @@ const assertNotPaidByProvider = async (id: string): Promise<SeenRefund> => {
     );
   }
   if (checked.status === 'success') {
-    if (payoutAmountMatches(checked, r.amountPesewas)) {
-      await completeProviderRefund(r, { feePesewas: checked.feePesewas, allowFailed: true });
+    if (payoutAmountMatches(checked, refundSentPesewas(r))) {
+      const actuals = refundPayoutActuals(r, checked);
+      if (await completeProviderRefund(r, { feePesewas: actuals.feePesewas, allowFailed: true })) {
+        await alertRefundActuals(r, checked, actuals);
+      }
     } else {
-      await alertRefundAmountMismatch(r, checked.amountPesewas);
+      await alertRefundAmountMismatch(r, checked.amountPesewas, refundSentPesewas(r));
     }
     throw new AppError(
       httpStatus.CONFLICT,
@@ -630,13 +639,46 @@ const failedRecheckDays = async () => {
   }
 };
 
-const alertRefundAmountMismatch = (r: { id: string; amountPesewas: number }, providerPesewas?: number | null) =>
+const alertRefundAmountMismatch = (
+  r: { id: string; amountPesewas: number },
+  providerPesewas?: number | null,
+  // P1-MON-HUB6: the `Amount` of the Send Money request when it is not the refund amount.
+  sentPesewas?: number,
+) =>
   alertPayoutException('REFUND_PAYOUT_AMOUNT_MISMATCH', `refund-amount:${r.id}`, {
     title: 'Hubtel refund amount does not match',
     message:
       'Hubtel reports a refund (or refund payout) whose amount is not the refund amount. The refund was not completed; check the Hubtel statement.',
-    data: { refundId: r.id, expectedPesewas: r.amountPesewas, providerPesewas: providerPesewas ?? null },
+    data: {
+      refundId: r.id,
+      expectedPesewas: sentPesewas ?? r.amountPesewas,
+      refundPesewas: r.amountPesewas,
+      providerPesewas: providerPesewas ?? null,
+    },
   });
+
+// ---- P1-MON-HUB6: Send Money refund, fee taken out of the principal ----
+type SentRefund = { id: string; amountPesewas: number; providerSentPesewas?: number | null };
+
+/** The `Amount` of the Send Money request of this refund (the refund itself, or grossed up). */
+const refundSentPesewas = (r: SentRefund) => sentPesewasOf(r.amountPesewas, r.providerSentPesewas);
+
+/** What Hubtel took and delivered for a paid Send Money refund (actuals). */
+const refundPayoutActuals = (r: SentRefund, checked: { feePesewas: number; debitedPesewas?: number }) =>
+  payoutActuals({
+    netPesewas: r.amountPesewas,
+    sentPesewas: refundSentPesewas(r),
+    chargesPesewas: checked.feePesewas,
+    debitedPesewas: checked.debitedPesewas,
+  });
+
+const alertRefundActuals = (r: SentRefund, checked: { feePesewas: number }, actuals: ReturnType<typeof payoutActuals>) =>
+  alertPayoutActualsMismatch(
+    'refund',
+    refundPayoutReference(r.id),
+    { netPesewas: r.amountPesewas, sentPesewas: refundSentPesewas(r), chargesPesewas: checked.feePesewas },
+    actuals,
+  );
 
 type RefundRow = {
   id: string;
@@ -754,7 +796,21 @@ const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
   const clientReference = refundPayoutReference(r.id);
   // P1-MON-HUB2: balance pre-check before the claim. Not covered = the refund
   // stays queued (`pending_provider`) and is tried again on the next run.
+  // (The gate takes the refund amount and grosses it up itself.)
   if (gate && !(await gate.covers(r.amountPesewas, clientReference, channel))) return false;
+  // P1-MON-HUB6 (CD-118): the customer must receive the full refund. When
+  // Hubtel takes its fee out of the amount sent (payout.feeMode =
+  // from_principal) the request `Amount` is the refund plus the fee estimate.
+  // It is stored with the claim, before the send; the refund amount, the
+  // refund payable and the ledger refund stay `r.amountPesewas`.
+  // A mode that cannot be read sends nothing: the refund stays queued.
+  let sendPesewas: number;
+  try {
+    sendPesewas = await payoutSendPesewas(r.amountPesewas, channel);
+  } catch (error) {
+    console.error('Payout fee mode could not be read; the refund stays queued:', describeError(error));
+    return false;
+  }
   const claimed = await prisma.refund.updateMany({
     where: { id: r.id, status: REFUND_STATUS.pendingProvider },
     data: {
@@ -762,6 +818,7 @@ const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
       providerReference: clientReference,
       providerSentAt: new Date(),
       providerRoute: 'sendMoney',
+      providerSentPesewas: sendPesewas > r.amountPesewas ? sendPesewas : null,
     },
   });
   if (claimed.count !== 1) return false;
@@ -772,7 +829,7 @@ const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
       recipientName: customer?.name,
       msisdn,
       channel,
-      amountPesewas: r.amountPesewas,
+      amountPesewas: sendPesewas,
       callbackUrl: `${config.server_url}/api/v1/payments/refund-callback`,
       description: hubtelDescription(`Borla Borla refund ${r.jobNumber ?? ''}`),
       clientReference,
@@ -789,6 +846,7 @@ const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
         status: REFUND_STATUS.pendingProvider,
         providerReference: null,
         providerSentAt: null,
+        providerSentPesewas: null,
         failureReason: 'Not sent: the payout request could not be built',
       },
     });
@@ -1248,11 +1306,13 @@ export const confirmProviderRefunds = async (
       try {
         const checked = await fetchSendMoneyStatus(r.providerReference);
         if (checked.status === 'success') {
-          if (!payoutAmountMatches(checked, r.amountPesewas)) {
+          const actuals = refundPayoutActuals(r, checked);
+          if (!payoutAmountMatches(checked, refundSentPesewas(r))) {
             // Not our amount: nothing completes, Finance checks the statement.
-            await alertRefundAmountMismatch(r, checked.amountPesewas);
-          } else if (await completeProviderRefund(r, { feePesewas: checked.feePesewas, allowFailed: wasFailed })) {
+            await alertRefundAmountMismatch(r, checked.amountPesewas, refundSentPesewas(r));
+          } else if (await completeProviderRefund(r, { feePesewas: actuals.feePesewas, allowFailed: wasFailed })) {
             completed++;
+            await alertRefundActuals(r, checked, actuals);
             if (wasFailed) console.error('ALERT REFUND_PAYOUT_SUCCESS_AFTER_FAILED', { refundId: r.id });
           }
         } else if (wasFailed) {
