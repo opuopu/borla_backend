@@ -124,7 +124,7 @@ describe('payloads', () => {
     ]);
     db.booking.aggregateRaw.mockResolvedValue([
       {
-        _id: { $oid: BOOKING }, userId: { $oid: CUSTOMER },
+        _id: { $oid: BOOKING }, userId: { $oid: CUSTOMER }, jobNumber: 'BB-261202-0001',
         pickupLocation: { type: 'Point', coordinates: [-0.19, 5.61] },
         price: 80, pricePesewas: 8000, bagCount: 2, status: 'pending',
       },
@@ -134,7 +134,7 @@ describe('payloads', () => {
     } as never);
     expect(res.bookings[0]).toMatchObject({
       pricePesewas: 8000, commissionPesewas: 2000, riderKeepsPesewas: 6000, commissionBps: 2500,
-      offerId: 'o1',
+      offerId: 'o1', jobId: BOOKING, jobNumber: 'BB-261202-0001', // E2E-62
     });
   });
 

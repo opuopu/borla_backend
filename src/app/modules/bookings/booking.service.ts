@@ -873,6 +873,7 @@ const getAvailableBookingsForRider = async (
   bookingsPipeline.push({
     $project: {
       _id: 1,
+      jobNumber: 1,
       userId: 1,
       riderId: 1,
       wasteCategory: 1,
@@ -952,6 +953,10 @@ const getAvailableBookingsForRider = async (
   const bookings = Array.isArray(bookingsInZone)
     ? bookingsInZone.map((booking: any, i: number) => ({
         id: booking._id.$oid,
+        // E2E-62: same keys as the `offer.created` payload, so a listed offer
+        // names its job like a pushed one.
+        jobId: booking._id.$oid,
+        jobNumber: booking.jobNumber ?? null,
         userId: booking.userId.$oid,
         riderId: booking.riderId?.$oid || null,
         wasteCategory: booking.wasteCategory,

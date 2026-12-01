@@ -38,6 +38,7 @@ import {
 } from '../ledger/ledger.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { isPayoutChannel, PAYOUT_CHANNELS, TOP_UP_MINIMUM_PESEWAS } from './wallet.constants';
+import { announceWithdrawalFailed } from './withdrawal.notify';
 
 // Stable reference from the client's Idempotency-Key (per user, hashed), so a
 // retried top-up maps to the first intent instead of a second Hubtel checkout.
@@ -330,8 +331,11 @@ export const reverseWithdrawal = async (
     actor?: { type: 'staff'; id: string };
     inTx?: (tx: Parameters<Parameters<typeof ledgerTransaction>[0]>[0], txn: { id: string }) => Promise<unknown>;
   } = {},
-) =>
-  ledgerTransaction(async tx => {
+) => {
+  let failed: { riderId: string; transactionId: string; amountPesewas: number } | undefined;
+  const reversed = await ledgerTransaction(async tx => {
+    // Reset on every attempt: only the attempt that commits may announce.
+    failed = undefined;
     const txn = await tx.transaction.findUnique({ where: { reference } });
     if (!txn || txn.type !== 'WITHDRAWAL') return false;
     const { count } = await tx.transaction.updateMany({
@@ -346,8 +350,14 @@ export const reverseWithdrawal = async (
       ...(opts.actor ? { actor: opts.actor } : {}),
     });
     if (opts.inTx) await opts.inTx(tx, txn);
+    failed = { riderId: txn.userId, transactionId: txn.id, amountPesewas: withdrawalPesewasOf(txn) };
     return true;
   });
+  // E2E-67: after the commit, and only for the call that failed the row, so
+  // the rider is told once (socket + stored notification, deferred).
+  if (reversed && failed) announceWithdrawalFailed({ ...failed, internalReason: reason });
+  return reversed;
+};
 
 // Pending + successful withdrawals since `dayStart` (counts toward the daily
 // maximum, payout.maximumPerDay).
