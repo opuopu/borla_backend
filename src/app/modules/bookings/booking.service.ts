@@ -96,6 +96,9 @@ import { moneyPostings } from '../ledger/ledger.postings';
 import { pickupCoverage } from '../dispatch/dispatch.coverage';
 import { bookingPaymentActual } from '../payments/payment.actual';
 import { jobNotice, noticeRecipients } from './booking.notices';
+import { sendJobNotices } from './booking.notify';
+import { splitStationAddress, stationViewOrNull } from '../stations/station.view';
+import { runAfterResponse, stepTimer } from '../../utils/afterResponse';
 import { confirmJobPayment } from './booking.payment';
 import {
   getScheduleRules,
@@ -241,18 +244,21 @@ const processRiderSearch = async (bookingId: string) => {
           message:
             'No rider accepted your booking within the search time. You can request another rider search.',
         });
-        await notificationService.createNotificationForUser({
-          userId: booking.userId,
-          type: 'booking_rider_search_expired',
-          title: 'No Rider Accepted Your Booking',
-          message:
-            'No rider accepted your booking within the search time. You can request another rider search.',
-          data: {
-            bookingId: booking.id,
-            searchCycle: booking.riderSearchCycle,
-            canRequestAgain: true,
+        await sendJobNotices(
+          'search_expired',
+          {
+            id: booking.id,
+            userId: booking.userId,
+            jobNumber: (booking as { jobNumber?: string | null }).jobNumber,
           },
-        });
+          {
+            type: 'booking_rider_search_expired',
+            data: { searchCycle: booking.riderSearchCycle, canRequestAgain: true },
+          },
+        ).catch(error =>
+          // A failed notice must not skip the refund hook below.
+          console.error('Search-expired notice failed:', describeError(error)),
+        );
         // P1-DSP-3: EXPIRED_UNASSIGNED marker, Operations alert, refund hook.
         await afterJobExpiredUnassigned(booking.id).catch(error =>
           console.error('Expiry follow-up failed:', describeError(error)),
@@ -1264,7 +1270,8 @@ const getAcceptedBookings = async (
             ? 'User'
             : user.role,
     },
-    dropoffAddress: booking.dropoffAddress ?? station?.address ?? null,
+    dropoffAddress:
+      booking.dropoffAddress ?? (station ? splitStationAddress(station.address).address : null),
     distanceUnit: 'km',
     currency: 'GHS',
     paymentLabel: booking.paymentMethod === 'cash' ? 'Cash' : 'Hubtel',
@@ -1478,17 +1485,41 @@ const getBookingById = async (bookingId: string, userId: string) => {
 
 // Accept booking (Rider)
 const acceptBooking = async (bookingId: string, riderId: string) => {
-  // Verify rider
-  const rider = await prisma.user.findUnique({
-    where: { id: riderId },
-    select: {
-      role: true,
-      riderVerified: true,
-      isDeleted: true,
-      location: true,
-      wasteCapacity: true,
-    },
-  });
+  // E2E-54: one timing line per accept; the two reads run together.
+  const timer = stepTimer('accept');
+  const [rider, booking] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: riderId },
+      select: {
+        role: true,
+        riderVerified: true,
+        isDeleted: true,
+        location: true,
+        wasteCapacity: true,
+      },
+    }),
+    prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        id: true,
+        status: true,
+        riderId: true,
+        pickupLocation: true,
+        price: true,
+        pricePesewas: true,
+        subtotalPesewas: true,
+        taxPesewas: true,
+        paymentMethod: true,
+        quoteId: true,
+        wasteSize: true,
+        bagCount: true,
+        binQuantity: true,
+        riderSearchStatus: true,
+        riderSearchExpiresAt: true,
+      },
+    }),
+  ]);
+  timer.mark('read');
 
   if (!rider) {
     throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
@@ -1508,28 +1539,6 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
       'Your rider account is not verified yet',
     );
   }
-
-  // Get booking with pickup location
-  const booking = await prisma.booking.findUnique({
-    where: { id: bookingId },
-    select: {
-      id: true,
-      status: true,
-      riderId: true,
-      pickupLocation: true,
-      price: true,
-      pricePesewas: true,
-      subtotalPesewas: true,
-      taxPesewas: true,
-      paymentMethod: true,
-      quoteId: true,
-      wasteSize: true,
-      bagCount: true,
-      binQuantity: true,
-      riderSearchStatus: true,
-      riderSearchExpiresAt: true,
-    },
-  });
 
   if (!booking) {
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
@@ -1583,6 +1592,7 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
   // P1-DSP-1: zone, state (online, not paused, no other busy job, not
   // transfer-bound), wallet minimum when enabled, capacity.
   const { capacityBags } = await assertRiderCanTakeJob(riderId, booking);
+  timer.mark('eligibility');
 
   // Calculate distance and time
   let estimatedDistance: number | null = null;
@@ -1644,6 +1654,7 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
     console.error('Accept location not read:', describeError(error));
   }
 
+  timer.mark('location');
   // Update booking (and its job_event in the same transaction)
   let cancelledOffers: { id: string; riderId: string }[] = [];
   const updatedBooking = await transactionWithRetry(async tx => {
@@ -1742,40 +1753,7 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
       throw error;
     });
 
-  // E2E-48: each party gets its own wording.
-  const acceptCtx = {
-    riderName: updatedBooking.rider?.name,
-    jobNumber: updatedBooking.jobNumber,
-  };
-  for (const r of noticeRecipients(updatedBooking.userId, riderId)) {
-    await notificationService.createNotificationForUsers([r.userId], {
-      type: 'booking_accepted',
-      ...jobNotice('accepted', r.role, acceptCtx),
-      data: {
-        bookingId: updatedBooking.id,
-        riderId,
-        userId: updatedBooking.userId,
-        status: updatedBooking.status,
-      },
-    });
-  }
-
-  // MA-6c0 (C40): whether a new rider took over after a release, and why
-  // the last rider left; the previous rider's identity is never sent.
-  const reassignment = reassignmentOf(
-    await getReassignmentInfo([updatedBooking.id]).catch(() => new Map()),
-    updatedBooking.id,
-  );
-  emitToUser(updatedBooking.userId, 'booking:accepted', {
-    bookingId: updatedBooking.id,
-    jobNumber: updatedBooking.jobNumber ?? null,
-    riderId,
-    userId: updatedBooking.userId,
-    status: updatedBooking.status,
-    reassigned: reassignment.reassigned,
-    previousReleaseReason: reassignment.lastReason,
-    message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
-  });
+  timer.mark('transaction');
 
   // Riders whose parallel offers ended because this rider took the job.
   cancelledOffers.forEach(o =>
@@ -1786,19 +1764,46 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
     }),
   );
 
+  // E2E-54: what the rider's answer does not need (the customer's events and
+  // the stored notices) no longer holds the response.
+  runAfterResponse('Accept notices', async () => {
+    // MA-6c0 (C40): whether a new rider took over after a release, and why
+    // the last rider left; the previous rider's identity is never sent.
+    const reassignment = reassignmentOf(
+      await getReassignmentInfo([updatedBooking.id]).catch(() => new Map()),
+      updatedBooking.id,
+    );
+    emitToUser(updatedBooking.userId, 'booking:accepted', {
+      bookingId: updatedBooking.id,
+      jobNumber: updatedBooking.jobNumber ?? null,
+      riderId,
+      userId: updatedBooking.userId,
+      status: updatedBooking.status,
+      reassigned: reassignment.reassigned,
+      previousReleaseReason: reassignment.lastReason,
+      message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
+    });
+    emitToUser(updatedBooking.userId, 'booking:tracking:started', {
+      bookingId: updatedBooking.id,
+      riderId,
+      userId: updatedBooking.userId,
+      status: updatedBooking.status,
+      message: 'Live tracking has started for your booking.',
+    });
+    // E2E-48: each party gets its own wording.
+    await sendJobNotices('accepted', updatedBooking, {
+      type: 'booking_accepted',
+      riderName: updatedBooking.rider?.name,
+    });
+  });
+
   // P1-DSP-3: ETA for the late-rider timers (a failure only leaves the job
   // without a late check, never blocks the accept).
   await onRiderAccepted(updatedBooking.id, riderId, etaMinutes).catch(error =>
     console.error('ETA setup failed:', describeError(error)),
   );
-
-  emitToUser(updatedBooking.userId, 'booking:tracking:started', {
-    bookingId: updatedBooking.id,
-    riderId,
-    userId: updatedBooking.userId,
-    status: updatedBooking.status,
-    message: 'Live tracking has started for your booking.',
-  });
+  timer.mark('eta');
+  timer.done();
 
   return updatedBooking;
 };
@@ -2141,6 +2146,26 @@ const declineBooking = async (
       'The booking changed while cancelling; please refresh and try again',
     );
   }
+  // E2E-53: the assigned rider is told at once (socket + notification + push)
+  // so he stops driving to a cancelled pickup.
+  if (booking.riderId) {
+    const cancelData = {
+      reason: reason?.trim().slice(0, 500) || null,
+      cancelledBy: 'customer',
+    };
+    runAfterResponse('Cancel notice to the rider', () =>
+      sendJobNotices(
+        'cancelled_by_customer',
+        { ...booking, status: 'cancelled' },
+        {
+          type: 'booking_cancelled',
+          data: cancelData,
+          socketEvent: 'booking:cancelled',
+          socketData: { ...cancelData, status: 'cancelled' },
+        },
+      ),
+    );
+  }
   await cancellationServices.afterCustomerCancel(booking, assessment);
   // P1-MON-4: a legitimate cancel gives the rider's reservation back.
   await transactionWithRetry(tx =>
@@ -2230,31 +2255,19 @@ const markArrivedAtPickup = async (bookingId: string, riderId: string) => {
     return changed;
   }).catch(staleToConflict);
 
-  await notificationService.createNotificationForUsers(
-    [updatedBooking.userId, riderId],
-    {
-      type: 'rider_arrived_pickup',
-      title: 'Rider Arrived at Pickup',
-      message: `${updatedBooking.rider?.name || 'Your rider'} has arrived at the pickup point.`,
-      data: {
-        bookingId: updatedBooking.id,
-        riderId,
-        userId: updatedBooking.userId,
-        status: updatedBooking.status,
-      },
-    },
-  );
-
   emitToUser(updatedBooking.userId, 'booking:arrived_pickup', {
     bookingId: updatedBooking.id,
     riderId,
     userId: updatedBooking.userId,
     status: updatedBooking.status,
     canPay: false,
-    message: `${updatedBooking.rider?.name || 'Your rider'} has arrived at the pickup point.`,
+    message: jobNotice('arrived_pickup', 'customer').message,
   });
-
-  // TODO: Send notification to customer that rider has arrived
+  // E2E-48: only the customer is told ("Your rider has arrived"); E2E-54:
+  // stored after the response.
+  runAfterResponse('Arrival notice', () =>
+    sendJobNotices('arrived_pickup', updatedBooking, { type: 'rider_arrived_pickup' }),
+  );
 
   return updatedBooking;
 };
@@ -2341,16 +2354,20 @@ const confirmHandover = async (
     return { userId: r.userId, notice, data };
   });
   notices.forEach(n => emitToUser(n.userId, event, n.data));
-  for (const n of notices) {
-    await notificationService.createNotificationForUsers([n.userId], {
-      type:
-        action === 'ready'
-          ? 'booking_garbage_ready'
-          : 'booking_garbage_collected',
-      ...n.notice,
-      data: n.data,
-    });
-  }
+  runAfterResponse('Handover notices', () =>
+    Promise.all(
+      notices.map(n =>
+        notificationService.createNotificationForUsers([n.userId], {
+          type:
+            action === 'ready'
+              ? 'booking_garbage_ready'
+              : 'booking_garbage_collected',
+          ...n.notice,
+          data: { ...n.data, jobNumber: updatedBooking.jobNumber ?? null, bookingStatus: status },
+        }),
+      ),
+    ),
+  );
   return updatedBooking;
 };
 const giveGarbage = (bookingId: string, userId: string) =>
@@ -2400,29 +2417,33 @@ const markPaymentCollectedAtPickup = async (
   // - MoMo failed and the retry window (payment.momoRetryMinutes) is over:
   //   the job continues with a customer receivable and the rider is paid
   //   normally (CD-52).
+  const timer = stepTimer('confirm-payment');
   const updatedBooking = await confirmJobPayment(booking, {
     type: 'rider',
     id: riderId,
   });
+  timer.mark('confirm+ledger');
+  timer.done();
   const paidOnline = updatedBooking.paymentMethod === 'hubtel' && updatedBooking.isPaid;
 
   console.log(
     `Booking ${bookingId} marked as payment collected by rider ${riderId} (${updatedBooking.paymentReceivable ? 'receivable' : paidOnline ? 'online' : 'cash'})`,
   );
 
-  await notificationService.createNotificationForUsers(
-    [updatedBooking.userId, riderId],
-    {
+  // E2E-48: per-recipient wording with the job number; E2E-54: stored after
+  // the response (the ledger allocation above is already committed).
+  runAfterResponse('Payment-collected notices', () =>
+    sendJobNotices('payment_collected', updatedBooking, {
       type: 'booking_payment_collected',
-      title: 'Payment Collected',
-      message: 'Payment has been collected for this booking.',
-      data: {
-        bookingId: updatedBooking.id,
-        riderId,
-        userId: updatedBooking.userId,
-        status: updatedBooking.status,
-      },
-    },
+      // Cash only when the customer declared cash (an older online row may
+      // carry another paymentMethod value).
+      method: updatedBooking.paymentReceivable
+        ? 'receivable'
+        : updatedBooking.isPaidByCustomer && !paidOnline
+          ? 'cash'
+          : 'online',
+      amountPesewas: updatedBooking.pricePesewas,
+    }),
   );
 
   emitToUser(updatedBooking.userId, 'booking:payment_collected', {
@@ -2486,20 +2507,11 @@ const markHeadingToStation = async (
     return changed;
   }).catch(staleToConflict);
 
-  await notificationService.createNotificationForUsers(
-    [updatedBooking.userId, riderId],
-    {
+  runAfterResponse('Heading-to-station notices', () =>
+    sendJobNotices('heading_to_station', updatedBooking, {
       type: 'booking_heading_to_station',
-      title: 'Heading to Station',
-      message: `${bookingId} is now heading to the station.`,
-      data: {
-        bookingId: updatedBooking.id,
-        riderId,
-        userId: updatedBooking.userId,
-        stationId,
-        status: updatedBooking.status,
-      },
-    },
+      data: { stationId },
+    }),
   );
 
   emitToUser(updatedBooking.userId, 'booking:heading_to_station', {
@@ -2585,20 +2597,12 @@ const markCompleted = async (
     return completedBooking;
   });
 
-  await notificationService.createNotificationForUsers(
-    [updatedBooking.userId, riderId],
-    {
+  // E2E-48: the job number (never the database id), one wording per party.
+  runAfterResponse('Completion notices', () =>
+    sendJobNotices('completed', updatedBooking, {
       type: 'booking_completed',
-      title: 'Booking Completed',
-      message: `Booking ${bookingId} has been marked as completed.`,
-      data: {
-        bookingId: updatedBooking.id,
-        riderId,
-        userId: updatedBooking.userId,
-        status: updatedBooking.status,
-        completedAt: updatedBooking.completedAt,
-      },
-    },
+      data: { completedAt: updatedBooking.completedAt },
+    }),
   );
 
   emitToUser(updatedBooking.userId, 'booking:completed', {
@@ -2611,7 +2615,7 @@ const markCompleted = async (
   });
 
   if (updatedBooking) {
-    return updatedBooking;
+    return { ...updatedBooking, station: stationViewOrNull(updatedBooking.station) };
   } else {
     throw new AppError(httpStatus.BAD_REQUEST, 'Failed to mark completed');
   }

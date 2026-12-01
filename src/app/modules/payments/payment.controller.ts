@@ -10,6 +10,8 @@ import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
 import { jobNotice, noticeRecipients } from '../bookings/booking.notices';
+import { sendJobNotices } from '../bookings/booking.notify';
+import { runAfterResponse } from '../../utils/afterResponse';
 import AppError from '../../error/AppError';
 import { ADMIN_ROLES } from '../users/user.constants';
 import { accessServices, hasAnyPermission } from '../access/access.service';
@@ -37,6 +39,7 @@ const initiatePayment = catchAsync(async (req: Request, res: Response) => {
       id: true,
       userId: true,
       riderId: true,
+      jobNumber: true,
     },
   });
 
@@ -70,19 +73,13 @@ const initiatePayment = catchAsync(async (req: Request, res: Response) => {
     console.log(`Emitted payment:initiated event to Rider ${booking.riderId}`);
   }
 
-  await notificationService.createNotificationForUsers(
-    [booking.userId, booking.riderId].filter(Boolean) as string[],
-    {
+  // E2E-48: only the customer gets this notice (the rider has the
+  // `payment:initiated` socket event above). Stored after the response.
+  runAfterResponse('Payment-initiated notice', () =>
+    sendJobNotices('payment_initiated', booking, {
       type: 'booking_payment_initiated',
-      title: 'Payment Initiated',
-      message: 'Online payment has been initiated for this booking.',
-      data: {
-        bookingId: booking.id,
-        userId: booking.userId,
-        riderId: booking.riderId,
-        status: 'pending',
-      },
-    },
+      data: { status: 'pending' },
+    }),
   );
 
   sendResponse(res, {
@@ -184,6 +181,7 @@ const handleBookingCallback = catchAsync(
                 userId: true,
                 riderId: true,
                 isPaid: true,
+                jobNumber: true,
               },
             },
           },
@@ -191,36 +189,20 @@ const handleBookingCallback = catchAsync(
 
         // MA-8d2: only this attempt is marked failed. Once the booking is
         // paid (another attempt succeeded) a stale failure is not announced.
-        const targetUsers = failedTransaction.booking?.isPaid ? [] : [
-          failedTransaction.booking?.userId,
-          failedTransaction.booking?.riderId,
-        ].filter(Boolean) as string[];
-
-        if (targetUsers.length) {
-          await notificationService.createNotificationForUsers(targetUsers, {
+        // E2E-48: our own wording per recipient (the provider's text is not
+        // shown to either party).
+        const failedBooking = failedTransaction.booking;
+        if (failedBooking && !failedBooking.isPaid) {
+          await sendJobNotices('payment_failed', failedBooking, {
             type: 'booking_payment_callback_failed',
-            title: 'Payment Failed',
-            message:
-              Message ||
-              'Booking payment callback reported a failed payment attempt.',
-            data: {
-              bookingId: failedTransaction.booking?.id || null,
-              transactionId: failedTransaction.id,
-              status: 'failed',
-            },
-          });
-
-          targetUsers.forEach(targetUserId => {
-            emitToUser(targetUserId, 'payment:callback', {
-              bookingId: failedTransaction.booking?.id || null,
+            data: { transactionId: failedTransaction.id, status: 'failed' },
+            socketEvent: 'payment:callback',
+            socketData: {
               transactionId: failedTransaction.id,
               // MA-8d2: the attempt this event belongs to.
               clientReference: failedTransaction.clientReference,
               status: 'failed',
-              message:
-                Message ||
-                'Booking payment callback reported a failed payment attempt.',
-            });
+            },
           });
         }
       }
@@ -356,19 +338,14 @@ const initiateBookingPaymentCash = catchAsync(
       );
     }
 
-    await notificationService.createNotificationForUsers(
-      [result.userId, result.riderId].filter(Boolean) as string[],
-      {
+    // E2E-48: "You chose to pay GHS X in cash" for the customer, "The
+    // customer pays GHS X in cash" for the rider. Stored after the response.
+    runAfterResponse('Cash-declared notices', () =>
+      sendJobNotices('cash_declared', result, {
         type: 'booking_payment_cash_completed',
-        title: 'Cash Payment Completed',
-        message: 'Customer completed payment by cash for this booking.',
-        data: {
-          bookingId: result.id,
-          userId: result.userId,
-          riderId: result.riderId,
-          status: 'success',
-        },
-      },
+        amountPesewas: result.pricePesewas,
+        data: { status: 'success' },
+      }),
     );
 
     sendResponse(res, {
