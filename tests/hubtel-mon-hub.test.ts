@@ -659,7 +659,7 @@ describe('refund by Send Money (refund.provider = sendMoney)', () => {
     await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
     expect(refund().status).toBe('processing');
     // HTTP 404 with Hubtel's body: Hubtel has no such transaction.
-    get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+    get.mockRejectedValue({ response: { status: 404, data: { ResponseCode: '4040', Message: 'Not found' } } });
     expect(await refundServices.markPaid(REFUND, 'BANK-1', actor)).toMatchObject({
       status: 'succeeded', providerReference: REF, manualReference: 'BANK-1', handPaidRecheck: true,
     });
@@ -703,8 +703,13 @@ describe('Send Money status record: fee and amount (no float maths)', () => {
   });
 
   it('only HTTP 404 is "no such transaction"; an error body is unknown; 5xx and timeouts throw', async () => {
-    get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+    get.mockRejectedValue({ response: { status: 404, data: { ResponseCode: '4040', Message: 'Not found' } } });
     expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'not_found' });
+    // A JSON 404 without a ResponseCode (gateway or framework error body) proves nothing.
+    get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    get.mockRejectedValue({ response: { status: 404, data: { ResponseCode: '', Message: 'Not found' } } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
     // A 404 without Hubtel's JSON body (wrong merchant id, proxy page) proves nothing.
     get.mockRejectedValue({ response: { status: 404, data: '<html>Not Found</html>' } });
     expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
@@ -765,7 +770,7 @@ describe('payout review fixes: late success, stuck withdrawals, release, idempot
       data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus, ...extra } },
     });
   // Explicit "no such transaction": HTTP 404.
-  const noRecord = () => get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+  const noRecord = () => get.mockRejectedValue({ response: { status: 404, data: { ResponseCode: '4040', Message: 'Not found' } } });
   const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
   const request = (over: Record<string, unknown> = {}) =>
     ({
@@ -793,7 +798,7 @@ describe('payout review fixes: late success, stuck withdrawals, release, idempot
     });
     T().transaction.push({
       id: 'wd1', reference: REF, clientReference: REF, type: 'WITHDRAWAL', status: 'pending',
-      userId: RIDER, amount: 50, amountPesewas: 5000, createdAt: minutesAgo(60),
+      userId: RIDER, amount: 50, amountPesewas: 5000, createdAt: minutesAgo(60), payoutSentAt: minutesAgo(60),
     });
     await holdWithdrawal(db, { riderId: RIDER, transactionId: 'wd1', amountPesewas: 5000 });
   });
@@ -995,6 +1000,32 @@ describe('payout review fixes: late success, stuck withdrawals, release, idempot
     expect(row().status).toBe('pending');
     expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
     expect(journals()).toEqual(['wd:wd1:hold']);
+  });
+
+  it('HUB3 review: release counts from the send, not from the request; no send time releases nothing', async () => {
+    // Asked an hour ago, queued, sent by the queue 2 minutes ago: Hubtel may
+    // not list it yet, so its "no such transaction" must not give the hold back.
+    noRecord();
+    row().payoutSentAt = minutesAgo(2);
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'PAYOUT_NOT_STUCK_YET',
+    });
+    // No send time on the row (older row, or a queue claim without a send).
+    row().payoutSentAt = null;
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'PAYOUT_SEND_TIME_UNKNOWN',
+    });
+    expect(get).not.toHaveBeenCalled(); // refused before Hubtel is asked
+    expect(row().status).toBe('pending');
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
+    expect(journals()).toEqual(['wd:wd1:hold']);
+    expect(T().auditLog.filter(a => a.action === 'wallet.payout.released')).toHaveLength(0);
+
+    // Sent long enough ago: the explicit not-found releases it.
+    row().payoutSentAt = minutesAgo(45);
+    expect(await executePayoutRelease({ request: request(), actor: checker })).toMatchObject({ released: true });
   });
 
   it('release needs an explicit not-found: an error body, an empty record or a 5xx releases nothing', async () => {
@@ -1388,12 +1419,51 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
   it('HUB3: a transactionId that is not stored is read from the collection status check before the call', async () => {
     const TXID = 'f'.repeat(32);
     delete payTxn().hubtelId;
-    h.routeGet({ 'api-txnstatus': () => ({ data: { data: { status: 'Paid', transactionId: TXID } } }) });
+    h.routeGet({
+      'api-txnstatus': () => ({ data: { data: { status: 'Paid', clientReference: 'BKpay1', amount: 48, transactionId: TXID } } }),
+    });
     post.mockResolvedValue({ status: 200, data: { responseCode: '0001' } });
     expect(await processProviderQueue()).toEqual({ sent: 1 });
     expect(String(post.mock.calls[0][0])).toBe(`https://refund-api.hubtel.com/refund/1010/order/${TXID}`);
     expect(payTxn().hubtelId).toBe(TXID);
     expect(refund()).toMatchObject({ status: 'processing', providerRoute: 'refundApi', refundApiOrderId: TXID });
+  });
+
+  it('HUB3 review: a loaded transactionId is used only from a Paid answer with our reference and our amount', async () => {
+    const TXID = 'f'.repeat(32);
+    const answer = (over: Record<string, unknown>) =>
+      h.routeGet({
+        'api-txnstatus': () => ({
+          data: { data: { status: 'Paid', clientReference: 'BKpay1', amount: 48, transactionId: TXID, ...over } },
+        }),
+      });
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    delete payTxn().hubtelId;
+    for (const over of [
+      { status: 'Unpaid' },
+      { status: 'Refunded' },
+      { clientReference: 'BKother' },
+      { clientReference: undefined },
+      { amount: 47.99 },
+      { amount: undefined },
+      { amount: '48.001' },
+    ]) {
+      answer(over);
+      await processProviderQueue();
+      expect(payTxn().hubtelId).toBeUndefined();
+      expect(h.urls(post, 'refund-api')).toBe(0);
+      expect(refund().refundApiOrderId).toBeUndefined();
+      // Back to the queue for the next answer (the Send Money route took it).
+      Object.assign(refund(), { status: 'pending_provider', providerReference: null, providerRoute: null });
+    }
+    expect(post.mock.calls.some(c => String(c[0]).includes(TXID) || String(c[0]).includes(CHECKOUT))).toBe(false);
+
+    // A stored hubtelId that is not a usable order id is never replaced.
+    payTxn().hubtelId = 'old id';
+    answer({});
+    await processProviderQueue();
+    expect(payTxn().hubtelId).toBe('old id');
+    expect(h.urls(post, 'refund-api')).toBe(0);
   });
 
   it('HUB3: no transactionId -> the checkoutId is never sent; an unreachable status check leaves the refund queued', async () => {
@@ -1437,6 +1507,9 @@ describe('HUB2 refund queue: Refund API with Send Money fallback', () => {
     h.routeGet({ 'api-txnstatus': payment('Paid', 48) });
     expect(await processProviderQueue()).toEqual({ sent: 1 });
     expect(refund()).toMatchObject({ status: 'processing', providerRoute: 'refundApi', refundApiOrderId: ORDER });
+    // Review fix: Finance sees why it waits; it is not failed (no hand-pay on Paid).
+    expect(refund().failureReason).toMatch(/nothing is left to refund/);
+    expect(refund().failureReason).toMatch(/4000/);
 
     // Never asked again, never paid by Send Money.
     await processProviderQueue();

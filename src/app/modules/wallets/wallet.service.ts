@@ -503,6 +503,8 @@ const requestRiderWithdrawal = async (
           clientReference,
           reference: clientReference,
           status: 'pending',
+          // The send follows this hold at once (cleared below if it is queued).
+          payoutSentAt: new Date(),
           description: `Rider withdrawal via ${channel}`,
         },
       });
@@ -542,7 +544,12 @@ const requestRiderWithdrawal = async (
     // stuck alert shows it and `payout.release` gives the hold back.
     await prisma.transaction.updateMany({
       where: { reference: clientReference, status: 'pending' },
-      data: { sendDeferredAt: new Date(), deferredChannel: channel, deferredMsisdn: hubtelMsisdn(user.phoneNumber) },
+      data: {
+        sendDeferredAt: new Date(),
+        payoutSentAt: null, // queued: not sent yet
+        deferredChannel: channel,
+        deferredMsisdn: hubtelMsisdn(user.phoneNumber),
+      },
     });
     return {
       clientReference,

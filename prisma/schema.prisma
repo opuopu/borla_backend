@@ -540,6 +540,11 @@ model Transaction {
   // P1-MON-HUB2 (review): the number the queued withdrawal was asked for; the
   // queue sends only to this number, and only while it is still the rider's.
   deferredMsisdn        String?
+  // P1-MON-HUB3 (review): when the withdrawal was handed to Hubtel. Set when
+  // the hold is made (the send follows at once), cleared while the row is
+  // queued, set again by the claim that sends it. `payout.release` measures
+  // its waiting time from here and refuses a row without it.
+  payoutSentAt          DateTime?
   // P1-MON-HUB2: `paymentMethod` of the collection, from the status check only
   // (mobilemoney / card); decides whether the Refund API can refund it.
   providerPaymentMethod String?

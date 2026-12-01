@@ -157,7 +157,7 @@ export const PAYOUT_STATUS_NOT_FOUND_CODES: readonly string[] = [];
  * Send Money status check for one of OUR references. An answer whose
  * `ResponseCode` is not success/0000, or that names another reference, comes
  * back with an empty status (`record: 'unknown'`) so nothing settles on it.
- * HTTP 404 with Hubtel's JSON body, and HTTP 400 with the exact "did not match
+ * HTTP 404 with Hubtel's JSON body (it must carry a `ResponseCode`), and HTTP 400 with the exact "did not match
  * any records" body (sandbox, 2026-12-01), are the explicit "no such
  * transaction" (`record: 'not_found'`); a 404 without Hubtel's body is
  * `unknown`.
@@ -179,9 +179,11 @@ export const fetchSendMoneyStatus = async (clientReference: string): Promise<Sen
     if (res?.status === 404) {
       // A 404 also comes from a wrong merchant id, a changed route or a proxy.
       // It is "no such transaction" only when the body is Hubtel's own JSON
-      // envelope (a ResponseCode or Message field); a bare 404 proves nothing.
+      // envelope with a ResponseCode; a bare 404, or a JSON 404 without one
+      // (a gateway or framework error body), proves nothing.
       const body = res.data && typeof res.data === 'object' ? res.data : undefined;
-      const envelope = body !== undefined && (pick(body, 'ResponseCode') !== undefined || pick(body, 'Message') !== undefined);
+      const code = body === undefined ? undefined : pick(body, 'ResponseCode');
+      const envelope = code !== undefined && code !== null && String(code).trim() !== '';
       console.log(`Send Money status: HTTP 404 (${envelope ? 'no such transaction' : 'no Hubtel body, unknown'})`);
       return { status: '', record: envelope ? 'not_found' : 'unknown', feePesewas: 0 };
     }

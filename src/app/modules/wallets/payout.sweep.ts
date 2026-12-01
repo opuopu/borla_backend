@@ -54,12 +54,15 @@ const FINAL = new Set(['success', 'failed']);
  * Whoever clears `sendDeferredAt` (the sender below, or the Finance release)
  * owns the row; the other one finds nothing to claim. So a queued withdrawal
  * is sent at most once and is never sent after its hold was released.
+ *
+ * P1-MON-HUB3 (review): the claim that sends also stamps `payoutSentAt` in the
+ * same write, so a release that lost the claim always sees a fresh send time.
  */
-const claimDeferred = async (id: string) =>
+const claimDeferred = async (id: string, sending = false) =>
   (
     await prisma.transaction.updateMany({
       where: { id, status: 'pending', type: 'WITHDRAWAL', sendDeferredAt: { not: null } },
-      data: { sendDeferredAt: null },
+      data: sending ? { sendDeferredAt: null, payoutSentAt: new Date() } : { sendDeferredAt: null },
     })
   ).count === 1;
 
@@ -112,7 +115,7 @@ export const sendDeferredWithdrawals = async () => {
     // claim and the send leaves a pending row that was never sent. The stuck
     // alert shows it and `payout.release` gives the hold back after Hubtel
     // answers "no such transaction".
-    if (!(await claimDeferred(t.id))) continue;
+    if (!(await claimDeferred(t.id, true))) continue;
     let sent: Awaited<ReturnType<typeof sendMoney>>;
     try {
       sent = await sendMoney({
@@ -289,6 +292,34 @@ export const executePayoutRelease: ApprovalExecutor = async ({ request, actor })
       },
     );
     return { released: back, status: back ? 'failed' : txn.status, neverSent: true };
+  }
+
+  // P1-MON-HUB3 (review): the waiting time counts from the SEND, read again
+  // now (the queue may have claimed and sent this row after the read above).
+  // A send that is in flight, or that Hubtel has not listed yet, also answers
+  // "no such transaction": it must never give the hold back. No send time on
+  // the row (queued and claimed elsewhere, or a row older than this field)
+  // releases nothing.
+  const fresh = await prisma.transaction.findUnique({
+    where: { reference: clientReference },
+    select: { status: true, payoutSentAt: true },
+  });
+  if (!fresh || fresh.status !== 'pending') return { released: false, status: fresh?.status ?? txn.status };
+  if (!fresh.payoutSentAt) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This withdrawal has no recorded send time; nothing was released. Check the Hubtel statement.',
+      '',
+      'PAYOUT_SEND_TIME_UNKNOWN',
+    );
+  }
+  if (Date.now() - new Date(fresh.payoutSentAt).getTime() < minutes * 60_000) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `A withdrawal can be released only ${minutes} minutes after it was sent without a final status`,
+      '',
+      'PAYOUT_NOT_STUCK_YET',
+    );
   }
 
   // Fresh status check, on the same reference, at execution time.

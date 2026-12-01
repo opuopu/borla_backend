@@ -851,13 +851,34 @@ export const chooseRefundRoute = (
  * collection status check (a trusted response) and stored on the payment row.
  * Returns the row with the id, or null when Hubtel names none. Throws when
  * Hubtel cannot be reached. The checkoutId is never used in its place.
+ *
+ * Review fix: the id is taken only from an answer that is this payment: status
+ * `Paid`, our clientReference, and the amount of our row (integer pesewas).
+ * It is written only while the row has no `hubtelId`; a stored `hubtelId` that
+ * is not a usable order id is never replaced (null: not the Refund API).
  */
 const loadPaymentTransactionId = async (txn: PaymentRow): Promise<PaymentRow | null> => {
+  if (txn.hubtelId) return null;
   const { fetchCollectionStatus } = await import('../payments/payment.service');
   const data = await fetchCollectionStatus(txn.clientReference);
-  const id = data?.transactionId ?? data?.TransactionId;
+  if (!data || String(data.status ?? '') !== 'Paid') return null;
+  if ((data.clientReference ?? data.ClientReference) !== txn.clientReference) return null;
+  let paidPesewas: number | null = null;
+  try {
+    const raw = data.amount ?? data.Amount;
+    if (typeof raw === 'number' || typeof raw === 'string') paidPesewas = ghsToPesewas(raw);
+  } catch {
+    paidPesewas = null;
+  }
+  if (!Number.isInteger(txn.amountPesewas) || paidPesewas !== txn.amountPesewas) return null;
+  const id = data.transactionId ?? data.TransactionId;
   if (!isHubtelOrderId(id)) return null;
-  if (!txn.hubtelId) await prisma.transaction.updateMany({ where: { id: txn.id }, data: { hubtelId: id } });
+  // Only while still unset: a parallel writer's id is never overwritten.
+  const stored = await prisma.transaction.updateMany({
+    where: { id: txn.id, OR: [{ hubtelId: null }, { hubtelId: { isSet: false } }] },
+    data: { hubtelId: id },
+  });
+  if (stored.count !== 1) return null;
   return { ...txn, hubtelId: id };
 };
 
@@ -929,6 +950,19 @@ const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: str
     case 'nothing_left':
       console.error('Refund API: nothing left to refund on the order; waiting for the payment status check', {
         refundId: r.id,
+      });
+      // The reason is stored on the row so Finance sees why it waits. The
+      // state does not change: still `processing`, never asked again, never
+      // paid by Send Money or by hand from this answer.
+      await prisma.refund.updateMany({
+        where: { id: r.id, status: REFUND_STATUS.processing, providerReference: orderId },
+        data: {
+          failureReason:
+            `Refund API ${code}: Hubtel says nothing is left to refund on this payment (it may already be refunded). Waiting for the payment status to read Refunded; check the Hubtel statement`.slice(
+              0,
+              300,
+            ),
+        },
       });
       return true;
     case 'not_eligible':
