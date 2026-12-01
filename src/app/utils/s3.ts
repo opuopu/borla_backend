@@ -9,6 +9,7 @@ import AppError from '../error/AppError';
 import config from '../config';
 import { s3Client } from '../constants/aws';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { describeError } from './safeLog';
 
 //upload a single file
 export const uploadToS3 = async (
@@ -26,18 +27,18 @@ export const uploadToS3 = async (
   });
 
   try {
-    const key = await s3Client.send(command);
-    console.log('🚀 ~ uploadToS3 ~ key:', key);
-    if (!key) {
-      throw new AppError(httpStatus.BAD_REQUEST, 'File Upload failed');
-    }
+    // E2E-37: a storage failure is a provider error (502), never the client's.
+    await s3Client.send(command);
 
     const url = `https://${config.aws.bucket}.s3.${config.aws.region}.amazonaws.com/${fileName}`;
 
     return url;
   } catch (error) {
-    console.error('🚀 ~ uploadToS3 ~ error:', error);
-    throw new AppError(httpStatus.BAD_REQUEST, 'File Upload failed');
+    console.error('S3 upload failed:', describeError(error));
+    throw new AppError(
+      httpStatus.BAD_GATEWAY,
+      'File storage is unavailable. Try again later.',
+    );
   }
 };
 

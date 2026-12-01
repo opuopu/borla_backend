@@ -20,8 +20,9 @@ const getMyActiveTrip = catchAsync(async (req: Request, res: Response) => {
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'Active trip retrieved successfully',
+    message: result ? 'Active trip retrieved successfully' : 'No active trip',
     data: result,
+    nullable: true,
   });
 });
 

@@ -16,7 +16,6 @@ const getAboutUs = catchAsync(async (_req: Request, res: Response) => {
 });
 
 const updateAboutUs = catchAsync(async (req: Request, res: Response) => {
-  console.log('Updating about us content with content:', req.body);
   const result = await contentPagesService.updatePageContent(
     'aboutUs',
     req.body.content,

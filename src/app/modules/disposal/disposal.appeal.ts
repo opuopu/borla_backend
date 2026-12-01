@@ -26,6 +26,7 @@ import {
 } from './disposal.constants';
 import { appealDecisionDue, emitTripUpdate, hasAppealForCurrentFlag } from './disposal.rider';
 import { TUpload, uploadEvidenceFile } from './disposal.upload';
+import { unset } from '../../utils/unset';
 
 // MA-6d0 (CD-25, CD-59, disposal-proof.md section 7): the rider's side of a
 // disposal review. Extra photos while flagged, and an appeal that becomes a
@@ -33,6 +34,7 @@ import { TUpload, uploadEvidenceFile } from './disposal.upload';
 // compliance_serious, P2-SUP-5). Nothing here posts money or clears a flag.
 
 const FLAGGED_STATUSES = [TRIP_STATUS.flagged, TRIP_STATUS.rejected];
+const STALE_CLAIM_MS = 2 * 60_000;
 
 const conflict = (message: string, code: string) =>
   new AppError(httpStatus.CONFLICT, message, '', code);
@@ -143,7 +145,13 @@ export const submitAppeal = async (
   if (!FLAGGED_STATUSES.includes(trip.status as never)) {
     throw conflict('Only a flagged or rejected disposal can be appealed', APPEAL_ERROR.notFlagged);
   }
-  if (hasAppealForCurrentFlag(trip)) {
+  // E2E-38: a claim that never got its case (a failed attempt whose give-back
+  // did not run) is stale after 2 minutes and may be taken again.
+  const staleClaim =
+    !!trip.appealedAt &&
+    !trip.appealCaseId &&
+    Date.now() - trip.appealedAt.getTime() > STALE_CLAIM_MS;
+  if (hasAppealForCurrentFlag(trip) && !staleClaim) {
     throw conflict('You already have an appeal for this disposal', APPEAL_ERROR.alreadyOpen);
   }
   if (input.bookingId && !trip.bookingIds.includes(input.bookingId)) {
@@ -159,24 +167,39 @@ export const submitAppeal = async (
     throw conflict(`The ${windowDays}-day appeal window has passed; contact support`, APPEAL_ERROR.windowClosed);
   }
 
+  // E2E-38: store the photos first, so a failed upload never uses up the one
+  // appeal of this flag.
+  const urls: string[] = [];
+  for (const photo of photos) urls.push(await uploadEvidenceFile(tripId, 'appeal', photo));
+
   // Claim the one appeal of this flag with a conditional update.
   const dueAt = await appealDecisionDue(now);
   const { count } = await prisma.disposalTrip.updateMany({
     where: {
       id: tripId,
       status: { in: [...FLAGGED_STATUSES] },
-      OR: [{ appealedAt: null }, { appealedAt: { isSet: false } }, ...(trip.flaggedAt ? [{ appealedAt: { lt: trip.flaggedAt } }] : [])],
+      OR: [
+        { appealedAt: null },
+        { appealedAt: { isSet: false } },
+        ...(trip.flaggedAt ? [{ appealedAt: { lt: trip.flaggedAt } }] : []),
+        ...(staleClaim ? [{ appealedAt: trip.appealedAt, AND: [unset('appealCaseId')] }] : []),
+      ],
     },
-    data: { appealedAt: now, appealDueAt: dueAt },
+    // A new claim starts clean: the outcome and case of an earlier flag's
+    // appeal must not count for this one (independent decider, CD-25).
+    data: {
+      appealedAt: now,
+      appealDueAt: dueAt,
+      appealOutcome: null,
+      appealDecidedAt: null,
+      appealCaseId: null,
+    },
   });
   if (count !== 1) {
     throw conflict('You already have an appeal for this disposal', APPEAL_ERROR.alreadyOpen);
   }
 
   try {
-    const urls: string[] = [];
-    for (const photo of photos) urls.push(await uploadEvidenceFile(tripId, 'appeal', photo));
-
     const jobIds = input.bookingId ? [input.bookingId] : trip.bookingIds;
     const linked = await prisma.booking.findMany({
       where: { id: { in: jobIds } },
@@ -217,7 +240,11 @@ export const submitAppeal = async (
       input.statement,
       { source: 'disposal_appeal', tripId, severity: serious ? 'serious' : 'minor', photos: urls },
     );
-    await prisma.disposalTrip.update({ where: { id: tripId }, data: { appealCaseId: supportCase.id } });
+    // Link the case only while this claim still stands.
+    await prisma.disposalTrip.updateMany({
+      where: { id: tripId, appealedAt: now },
+      data: { appealCaseId: supportCase.id },
+    });
     if (urls.length) {
       await prisma.disposalTripEvidence.createMany({
         data: urls.map(url => ({ tripId, riderId, kind: 'appeal', url, caseId: supportCase.id })),
@@ -263,8 +290,19 @@ export const submitAppeal = async (
     // Give the rider their one appeal back; nothing else was committed.
     await prisma.disposalTrip
       .updateMany({
-        where: { id: tripId, appealedAt: now, appealCaseId: trip.appealCaseId ?? null },
-        data: { appealedAt: trip.appealedAt ?? null, appealDueAt: trip.appealDueAt ?? null },
+        // A never-written appealCaseId is "missing", not null (E2E-38).
+        where: {
+          id: tripId,
+          appealedAt: now,
+          AND: [unset('appealCaseId')],
+        },
+        data: {
+          appealedAt: trip.appealedAt ?? null,
+          appealDueAt: trip.appealDueAt ?? null,
+          appealOutcome: trip.appealOutcome ?? null,
+          appealDecidedAt: trip.appealDecidedAt ?? null,
+          appealCaseId: trip.appealCaseId ?? null,
+        },
       })
       .catch(() => undefined);
     throw e;
@@ -280,10 +318,17 @@ export const submitAppeal = async (
  * decision, is not enforced on this path: documented gap.)
  */
 export const assertIndependentDecider = (
-  trip: { appealedAt?: Date | null; appealOutcome?: string | null; flaggedAt?: Date | null; flaggedById?: string | null },
+  trip: {
+    appealCaseId?: string | null;
+    appealedAt?: Date | null;
+    appealOutcome?: string | null;
+    flaggedAt?: Date | null;
+    flaggedById?: string | null;
+  },
   staffId: string,
 ) => {
-  if (!hasAppealForCurrentFlag(trip) || trip.appealOutcome) return;
+  // E2E-38: a claim that never got its case is not an appeal.
+  if (!trip.appealCaseId || !hasAppealForCurrentFlag(trip) || trip.appealOutcome) return;
   if (trip.flaggedById && trip.flaggedById === staffId) {
     throw conflict(
       'This flag is under appeal; a different person must decide it',

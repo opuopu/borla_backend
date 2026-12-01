@@ -417,6 +417,17 @@ export const submitEvidence = async (
   });
   if (!outcome) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
 
+  // E2E-39: a trip that carried a flag before (cleared without evidence) is
+  // released again here; the release is idempotent, so a hold that an earlier
+  // failed release left behind cannot outlive the verification.
+  if (ok && trip.flaggedAt) {
+    for (const bookingId of trip.bookingIds) {
+      await runHook('onDisposalCleared', () =>
+        onDisposalCleared(bookingId, tripId, 'verified by automatic checks'),
+      );
+    }
+  }
+
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
   await emitTrip(
     riderId,
@@ -616,6 +627,59 @@ const recordPayoutEligibility = (
     data: { tripId, basis },
   });
 
+/**
+ * E2E-39: clears a flag raised before any evidence. The trip is NOT verified
+ * (no photo, no disposal.verified event, no payout-eligible event): it goes
+ * back to `at_site` and the rider uploads the evidence, which is then checked
+ * as usual. Holds made by the flag are released through the same hook as any
+ * cleared flag.
+ */
+const clearFlagWithoutEvidence = async (
+  trip: NonNullable<Awaited<ReturnType<typeof prisma.disposalTrip.findUnique>>>,
+  staffId: string,
+  note: string,
+) => {
+  assertIndependentDecider(trip, staffId);
+  const appealOpen = isAppealOpen(trip);
+  const now = new Date();
+  const done = await transactionWithRetry(async tx => {
+    const { count } = await tx.disposalTrip.updateMany({
+      where: { id: trip.id, status: TRIP_STATUS.flagged, AND: [unset('photoUrl')] },
+      data: {
+        status: TRIP_STATUS.atSite,
+        flagSeverity: null,
+        flaggedById: null,
+        disputedAmountPesewas: null,
+        reviewDueAt: null,
+        ...(appealOpen ? { appealOutcome: 'upheld', appealDecidedAt: now } : {}),
+      },
+    });
+    if (count !== 1) return false;
+    for (const bookingId of trip.bookingIds) {
+      await recordJobEvent(tx, {
+        bookingId,
+        type: JOB_EVENT.disposalCleared,
+        actor: actorOf('staff', staffId),
+        reason: note,
+        data: { tripId: trip.id, basis: 'flag_before_evidence' },
+      });
+    }
+    return true;
+  });
+  if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+  for (const bookingId of trip.bookingIds) {
+    await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, trip.id, note));
+  }
+  if (appealOpen) await closeAppealUpheld(trip, staffId, note);
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: trip.id } });
+  await emitTrip(
+    trip.riderId,
+    updated,
+    'The review was cleared. Take the disposal photo to finish this trip.',
+  );
+  return updated;
+};
+
 /** Compliance accepts the evidence (or clears a flag). */
 export const verifyTrip = async (tripId: string, staffId: string, note: string) => {
   const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
@@ -623,6 +687,11 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
   if (trip.status === TRIP_STATUS.verified) return trip; // idempotent
   if (trip.status !== TRIP_STATUS.flagged && trip.status !== TRIP_STATUS.atSite) {
     throw new AppError(httpStatus.CONFLICT, `The trip is ${trip.status}`);
+  }
+  // E2E-39: a trip flagged before its photo (possible before the flag rule
+  // above) is cleared back to at_site, so the rider can upload the evidence.
+  if (!trip.photoUrl && trip.status === TRIP_STATUS.flagged) {
+    return clearFlagWithoutEvidence(trip, staffId, note);
   }
   if (!trip.photoUrl) {
     throw new AppError(httpStatus.CONFLICT, 'The trip has no disposal photo yet');
@@ -669,7 +738,9 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
     return true;
   });
   if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
-  if (wasFlagged) {
+  // Also for a trip flagged earlier and cleared without evidence (E2E-39): the
+  // release is idempotent and does nothing when no amount is held.
+  if (wasFlagged || trip.flaggedAt) {
     for (const bookingId of trip.bookingIds) {
       await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, tripId, note));
     }
@@ -700,6 +771,17 @@ export const flagTrip = async (
   if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
   if (trip.status === TRIP_STATUS.transferBound) {
     throw new AppError(httpStatus.CONFLICT, 'The rider has not arrived at the site yet');
+  }
+  // E2E-39 (disposal-proof.md section 2: evidence, then validation, then the
+  // flag): a trip without its disposal photo cannot be flagged, or the review
+  // could never be cleared.
+  if (!trip.photoUrl) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The rider has not uploaded the disposal photo yet; a trip can be flagged after the evidence arrives',
+      '',
+      'EVIDENCE_REQUIRED',
+    );
   }
   const disputes = input.disputes ?? [];
   for (const d of disputes) {

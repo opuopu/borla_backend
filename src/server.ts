@@ -22,6 +22,7 @@ import {
 import { startMoneyJobs, stopMoneyJobs } from '@app/modules/cron/moneyCron';
 import { warnIfDerivedKey } from '@app/modules/auth/twofactor.totp';
 import { initCrashReporting, reportFatal } from '@app/utils/crashReporting';
+import { initFileStore } from '@app/utils/fileStore';
 
 // P0-RT-6: must stay below the pod's terminationGracePeriodSeconds (30 s).
 const SHUTDOWN_TIMEOUT_MS = 25_000;
@@ -43,6 +44,8 @@ function listen() {
         `💫 Simple Server Listening on  http://${config?.ip}:${currentPort} `,
       ),
     );
+    // E2E-34: outside production, pick local disk when S3 is absent or refused.
+    void initFileStore().catch(() => undefined);
     // P0-RT-4: Redis first, so the socket server starts with the cross-pod
     // adapter. Production without Redis fails fast (see utils/redis.ts).
     connectRedis()
