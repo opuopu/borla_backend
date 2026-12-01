@@ -51,6 +51,8 @@ const matches = (row: Row, where: Row = {}): boolean =>
   Object.entries(where).every(([k, v]) => {
     if (k === 'AND') return (v as Row[]).every(w => matches(row, w));
     if (k === 'OR') return (v as Row[]).some(w => matches(row, w));
+    // Compound unique key of approval requests.
+    if (k === 'makerId_idempotencyKey') return matches(row, v as Row);
     const x = row[k];
     if (!isOp(v)) return strictNull ? x === v : (x ?? null) === (v ?? null);
     return Object.entries(v).every(([op, val]) => {

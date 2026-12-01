@@ -1401,6 +1401,62 @@ const prepareCloseConfirmed = async (id: string, maker: { userId: string }, idem
 };
 
 /**
+ * P1-MON-HUB4b: a refusal that rests on Hubtel's answer (Paid, no answer, a
+ * status that is not understood) ends this request. It is returned, not
+ * thrown, so the approvals module stores it as the result of a finished
+ * request (EXECUTED, outcome `refused`) that can never run again; Finance
+ * files a new close request later, which needs its own approval. Nothing is
+ * posted and the refund stays in progress.
+ * The refusal is written on the request here, before anything else, so a
+ * crash or a failed write afterwards cannot leave it open for a retry that
+ * would read Hubtel again; `executeCloseConfirmed` answers a refused request
+ * with this stored result.
+ */
+const refuseClose = async (
+  request: { id: string; makerId: string },
+  actor: { userId: string; role: string },
+  refundId: string,
+  code: string,
+  message: string,
+) => {
+  const result = { refundId, status: REFUND_STATUS.processing, outcome: 'refused' as const, code, message };
+  await prisma.approvalRequest.updateMany({
+    where: { id: request.id, type: CLOSE_TYPE, status: 'APPROVED' },
+    data: { status: 'EXECUTED', executedAt: new Date(), executionResult: result, executionError: null },
+  });
+  // No path stores a close on a refund still in progress today; kept so a
+  // refused request can never stay named on the refund.
+  await prisma.refund.updateMany({
+    where: { id: refundId, status: REFUND_STATUS.processing, closeApprovalId: request.id },
+    data: { closeApprovalId: null },
+  });
+  await audit.record({
+    actorId: actor.userId,
+    actorRole: actor.role,
+    action: 'refund.close_confirmed.refused',
+    entityType: 'refund',
+    entityId: refundId,
+    after: { approvalId: request.id, makerId: request.makerId, code },
+    reason: message,
+  });
+  return result;
+};
+
+/**
+ * P1-MON-HUB4b: closes the check-then-create gap of the maker step. Of the
+ * open close requests of one refund the oldest stands; the maker route
+ * cancels any other right after creating it.
+ */
+const isFirstOpenClose = async (refundId: string, requestId: string) => {
+  const open = await prisma.approvalRequest.findMany({
+    where: { type: CLOSE_TYPE, entityType: 'refund', entityId: refundId, status: { in: ['PENDING', 'APPROVED'] } },
+    select: { id: true, createdAt: true },
+  });
+  const [first] = open.sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt) || (a.id < b.id ? -1 : 1));
+  return !first || first.id === requestId;
+};
+
+/**
  * Executor of an approved `refund.close_confirmed` request. Idempotent on the
  * request id; the refund is claimed at most once (processing -> succeeded,
  * no close stored yet) in the transaction that posts the ledger entry.
@@ -1412,6 +1468,8 @@ const prepareCloseConfirmed = async (id: string, maker: { userId: string }, idem
  * - No answer, an answer without a status, or a word Hubtel does not
  *   document: refused (try again); the close never rests on a check that was
  *   not made or not understood.
+ *   These three refusals finish the request (`refuseClose`) and a new one can
+ *   be filed; every other refusal throws and leaves the request open.
  * - `Unpaid` (the only other documented status): closed as refunded by the
  *   provider, with the same ledger entry a completed refund posts, and the
  *   evidence stored on the row.
@@ -1439,6 +1497,13 @@ const executeCloseConfirmed = async (
     // depends on one guard only.
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot approve your own request');
   }
+  // A request already refused stays refused, whatever calls this again.
+  const stored = await prisma.approvalRequest.findUnique({
+    where: { id: request.id },
+    select: { status: true, executionResult: true, founderRequired: true },
+  });
+  const prior = stored?.executionResult as { outcome?: unknown } | null | undefined;
+  if (stored?.status === 'EXECUTED' && prior?.outcome === 'refused') return prior;
   const r = await prisma.refund.findUnique({ where: { id } });
   if (!r) throw new AppError(httpStatus.NOT_FOUND, 'Refund not found');
   if (r.status === REFUND_STATUS.succeeded) {
@@ -1455,6 +1520,19 @@ const executeCloseConfirmed = async (
       'This request does not name this refund and its amount; prepare a new close request from the refund',
       '',
       'REFUND_CLOSE_REQUEST_MISMATCH',
+    );
+  }
+  // Founder threshold (CD-60), second guard: the approvals module decides it
+  // at approval and keeps that answer for retries, so a request approved
+  // before the rule applied to this type would pass a retry without it.
+  const threshold = Number(await getSetting('approvals.founderThresholdPesewas'));
+  if (Number.isFinite(threshold) && r.amountPesewas > threshold && stored?.founderRequired !== true) {
+    return refuseClose(
+      request,
+      actor,
+      id,
+      'REFUND_CLOSE_FOUNDER_REQUIRED',
+      'This amount needs the Founder or a designated deputy and this request was approved without that rule; the refund was not closed. File a new close request.',
     );
   }
   await assertCloseEligible(r);
@@ -1474,11 +1552,12 @@ const executeCloseConfirmed = async (
     payment = await readPaymentStatus(r.transactionId);
   } catch (error) {
     console.error('Payment status check before a refund close failed:', describeError(error));
-    throw new AppError(
-      httpStatus.BAD_GATEWAY,
-      'Hubtel did not answer the status check of this payment; the refund was not closed. Try again.',
-      '',
+    return refuseClose(
+      request,
+      actor,
+      id,
       'PROVIDER_ERROR',
+      'Hubtel did not answer the status check of this payment; the refund was not closed. File a new close request to try again.',
     );
   }
   const word = payment.status.trim().toLowerCase();
@@ -1515,23 +1594,25 @@ const executeCloseConfirmed = async (
       approvalId: request.id,
       providerEvidence,
     });
-    throw new AppError(
-      httpStatus.CONFLICT,
-      `Hubtel still reads this payment as Paid (not refunded); the refund was not closed.${
-        recorded.caseId ? ' A Finance case was opened.' : ''
-      } Do not pay it by hand before Hubtel explains the difference.`,
-      '',
+    return refuseClose(
+      request,
+      actor,
+      id,
       'REFUND_CLOSE_CONTRADICTION',
+      `Hubtel still reads this payment as Paid (not refunded); the refund was not closed.${
+        recorded.caseId ? ' A Finance case is open for it.' : ''
+      } Do not pay it by hand before Hubtel explains the difference.`,
     );
   }
   if (!CLOSEABLE_PAYMENT_STATUSES.includes(word)) {
-    throw new AppError(
-      httpStatus.BAD_GATEWAY,
-      word
-        ? 'Hubtel gave a payment status that is not understood; the refund was not closed. Check the Hubtel statement and try again.'
-        : 'Hubtel gave no status for this payment; the refund was not closed. Try again.',
-      '',
+    return refuseClose(
+      request,
+      actor,
+      id,
       'PROVIDER_ERROR',
+      word
+        ? 'Hubtel gave a payment status that is not understood; the refund was not closed. Check the Hubtel statement, then file a new close request.'
+        : 'Hubtel gave no status for this payment; the refund was not closed. File a new close request to try again.',
     );
   }
   const paymentStatus = payment.status.trim().slice(0, 40);
@@ -1623,6 +1704,7 @@ export const refundServices = {
   rejectRefund,
   markPaid,
   prepareCloseConfirmed,
+  isFirstOpenClose,
   executeCloseConfirmed,
   processProviderQueue,
   confirmProviderRefunds,

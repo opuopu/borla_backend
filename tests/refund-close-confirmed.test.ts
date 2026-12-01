@@ -85,7 +85,7 @@ const seed = async (hoursAgo: number) => {
 };
 
 /** A close request made straight in the approvals module (no maker-step check). */
-const makeRequest = async (payload: Record<string, unknown> = {}) => {
+const makeRequest = async (payload: Record<string, unknown> = {}, key = 'refund-close:key-00001') => {
   const { request: made } = await approvalServices.createRequest(
     {
       type: 'refund.close_confirmed',
@@ -94,7 +94,7 @@ const makeRequest = async (payload: Record<string, unknown> = {}) => {
       entityType: 'refund',
       entityId: REFUND,
       reason: 'Refunded from the Hubtel portal',
-      idempotencyKey: 'refund-close:key-00001',
+      idempotencyKey: key,
     },
     maker as never,
     makerAccess,
@@ -164,28 +164,156 @@ describe('refund.close_confirmed', () => {
     hubtel.mockResolvedValue({ status: 'Paid', amount: 48 });
     const id = await makeRequest();
     const out = await approve(id);
-    expect(out).toMatchObject({ status: 'APPROVED' });
-    expect(out.executionError).toMatch(/still reads this payment as Paid/);
+    // The refusal finishes the request: it can never run again.
+    expect(out).toMatchObject({ status: 'EXECUTED' });
+    expect(out.executionResult).toMatchObject({ outcome: 'refused', code: 'REFUND_CLOSE_CONTRADICTION', status: 'processing' });
+    expect(out.executionResult.message).toMatch(/still reads this payment as Paid/);
     expect(refund()).toMatchObject({ status: 'processing' });
-    expect(refund().closeApprovalId).toBeUndefined();
+    expect(refund().closeApprovalId ?? null).toBeNull();
     expect(paidJournals()).toHaveLength(0);
     expect(payable()).toBe(4800);
     expect(T().supportCase).toHaveLength(1);
     expect(T().supportCase[0]).toMatchObject({ category: 'payment', priority: 'high', bookingId: BOOKING });
+    expect(T().auditLog.filter(a => a.action === 'refund.close_confirmed.refused')).toHaveLength(1);
 
-    // A retry reads Hubtel again and is refused again; still one case.
+    // A retry of the finished request does not read Hubtel again.
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
     await approvalServices.retryExecution(id, checker as never, checkerAccess);
-    expect(T().supportCase).toHaveLength(1);
+    expect(hubtel).toHaveBeenCalledTimes(1);
+    expect(refund().status).toBe('processing');
     expect(paidJournals()).toHaveLength(0);
   });
 
   it('refuses the close when Hubtel gives no answer or no status', async () => {
     await seed(30);
     hubtel.mockRejectedValueOnce(new Error('timeout'));
-    const id = await makeRequest();
-    expect((await approve(id)).executionError).toMatch(/did not answer/);
+    const first = await approve(await makeRequest());
+    expect(first).toMatchObject({ status: 'EXECUTED' });
+    expect(first.executionResult).toMatchObject({ outcome: 'refused', code: 'PROVIDER_ERROR' });
+    expect(first.executionResult.message).toMatch(/did not answer/);
     hubtel.mockResolvedValueOnce(null);
-    expect((await approvalServices.retryExecution(id, checker as never, checkerAccess)).executionError).toMatch(/no status/);
+    const second = await approve(await makeRequest({}, 'refund-close:key-00002'));
+    expect(second.executionResult).toMatchObject({ outcome: 'refused', code: 'PROVIDER_ERROR' });
+    expect(second.executionResult.message).toMatch(/no status/);
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+  });
+
+  it('above the Founder threshold: refused without the Founder, closed with the Founder', async () => {
+    await seed(30);
+    setting.mockImplementation(async (key: string) =>
+      key === 'approvals.founderThresholdPesewas' ? 4799 : key === 'refund.closeConfirmed.minWaitHours' ? 24 : undefined,
+    );
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
+    const id = await makeRequest();
+    await expect(approve(id)).rejects.toMatchObject({ statusCode: 403, message: expect.stringMatching(/Founder/) });
+    expect(request().status).toBe('PENDING');
+    expect(hubtel).not.toHaveBeenCalled();
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+
+    const FOUNDER = '64b7f0c2a1b2c3d4e5f60003';
+    const out = await approvalServices.decide(
+      id,
+      'approve',
+      undefined,
+      { userId: FOUNDER, role: 'sub_admin', ip: null } as never,
+      access(FOUNDER, ['FND']),
+    );
+    expect(out).toMatchObject({ status: 'EXECUTED', founderRequired: true });
+    expect(out.executionResult).toMatchObject({ outcome: 'closed_by_provider_evidence' });
+    expect(refund()).toMatchObject({ status: 'succeeded', closeApprovalId: id });
+    expect(paidJournals()).toHaveLength(1);
+    expect(payable()).toBe(0);
+  });
+
+  it('at the Founder threshold the normal checker still approves', async () => {
+    await seed(30);
+    setting.mockImplementation(async (key: string) =>
+      key === 'approvals.founderThresholdPesewas' ? 4800 : key === 'refund.closeConfirmed.minWaitHours' ? 24 : undefined,
+    );
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
+    expect(await approve(await makeRequest())).toMatchObject({ status: 'EXECUTED', founderRequired: false });
+    expect(paidJournals()).toHaveLength(1);
+  });
+
+  it('after a refusal a new request can be filed and closes the refund once', async () => {
+    await seed(30);
+    hubtel.mockResolvedValueOnce({ status: 'Paid', amount: 48 });
+    const refused = await makeRequest();
+    expect((await approve(refused)).executionResult).toMatchObject({ outcome: 'refused' });
+    // While a request is open no other can be filed; after the refusal one can.
+    await expect(
+      refundServices.prepareCloseConfirmed(REFUND, maker, 'refund-close:key-00002'),
+    ).resolves.toMatchObject({ id: REFUND });
+
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
+    const next = await makeRequest({ providerEvidence: 'HUB-CASE-4500' }, 'refund-close:key-00002');
+    expect(next).not.toBe(refused);
+    const out = await approve(next);
+    expect(out).toMatchObject({ status: 'EXECUTED' });
+    expect(out.executionResult).toMatchObject({ outcome: 'closed_by_provider_evidence' });
+    expect(refund()).toMatchObject({ status: 'succeeded', closeApprovalId: next, closeEvidence: 'HUB-CASE-4500' });
+    expect(paidJournals()).toHaveLength(1);
+    expect(payable()).toBe(0);
+
+    // Neither request can post again, through the approvals module or directly.
+    const [old, done] = [refused, next].map(id => T().approvalRequest.find(a => a.id === id)!);
+    await approvalServices.retryExecution(refused, checker as never, checkerAccess);
+    await approvalServices.retryExecution(next, checker as never, checkerAccess);
+    expect(await refundServices.executeCloseConfirmed(old, checker)).toMatchObject({ outcome: 'refused' });
+    expect(await refundServices.executeCloseConfirmed(done, checker)).toMatchObject({ outcome: 'closed_by_provider_evidence' });
+    expect(old.executionResult).toMatchObject({ outcome: 'refused' });
+    expect(paidJournals()).toHaveLength(1);
+    expect(payable()).toBe(0);
+    expect(T().auditLog.filter(a => a.action === 'refund.closed_confirmed')).toHaveLength(1);
+  });
+
+  it('an open request blocks a second one for the same refund', async () => {
+    await seed(30);
+    const first = await makeRequest();
+    await expect(
+      refundServices.prepareCloseConfirmed(REFUND, maker, 'refund-close:key-00002'),
+    ).rejects.toMatchObject({ statusCode: 409, code: 'REFUND_CLOSE_REQUEST_OPEN' });
+    // Two made at the same moment: only the older one stands.
+    const second = await makeRequest({}, 'refund-close:key-00002');
+    expect(await refundServices.isFirstOpenClose(REFUND, first)).toBe(true);
+    expect(await refundServices.isFirstOpenClose(REFUND, second)).toBe(false);
+  });
+
+  it('a refusal is stored at once: a run that dies after it cannot close the refund on a retry', async () => {
+    await seed(30);
+    hubtel.mockResolvedValueOnce({ status: 'Paid', amount: 48 });
+    await makeRequest();
+    // The executor alone, as if the approvals module never wrote its result.
+    Object.assign(request(), { status: 'APPROVED', checkerId: CHECKER, executionClaimedAt: null });
+    expect(await refundServices.executeCloseConfirmed(request(), checker)).toMatchObject({ outcome: 'refused' });
+    expect(request()).toMatchObject({ status: 'EXECUTED' });
+    expect(request().executionResult).toMatchObject({ outcome: 'refused', code: 'REFUND_CLOSE_CONTRADICTION' });
+
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
+    await approvalServices.retryExecution(request().id, checker as never, checkerAccess);
+    expect(await refundServices.executeCloseConfirmed({ ...request(), status: 'APPROVED' }, checker)).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(hubtel).toHaveBeenCalledTimes(1);
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+    expect(payable()).toBe(4800);
+  });
+
+  it('a request approved before the Founder rule cannot close an amount above the threshold on retry', async () => {
+    await seed(30);
+    setting.mockImplementation(async (key: string) =>
+      key === 'approvals.founderThresholdPesewas' ? 4799 : key === 'refund.closeConfirmed.minWaitHours' ? 24 : undefined,
+    );
+    hubtel.mockResolvedValue({ status: 'Unpaid' });
+    const id = await makeRequest();
+    Object.assign(request(), { status: 'APPROVED', checkerId: CHECKER, founderRequired: false, executionClaimedAt: null });
+    const out = await approvalServices.retryExecution(id, checker as never, checkerAccess);
+    expect(out).toMatchObject({ status: 'EXECUTED' });
+    expect(out.executionResult).toMatchObject({ outcome: 'refused', code: 'REFUND_CLOSE_FOUNDER_REQUIRED' });
+    expect(hubtel).not.toHaveBeenCalled();
     expect(refund().status).toBe('processing');
     expect(paidJournals()).toHaveLength(0);
   });
@@ -252,12 +380,12 @@ describe('refund.close_confirmed', () => {
   it('reads the status word without case; a word Hubtel does not document closes nothing', async () => {
     await seed(30);
     hubtel.mockResolvedValueOnce({ status: ' PAID ' });
-    const id = await makeRequest();
-    expect((await approve(id)).executionError).toMatch(/still reads this payment as Paid/);
+    expect((await approve(await makeRequest())).executionResult.message).toMatch(/still reads this payment as Paid/);
     hubtel.mockResolvedValueOnce({ status: 'Success' });
-    expect((await approvalServices.retryExecution(id, checker as never, checkerAccess)).executionError).toMatch(
-      /not understood/,
-    );
+    const unknown = await approve(await makeRequest({}, 'refund-close:key-00002'));
+    expect(unknown).toMatchObject({ status: 'EXECUTED' });
+    expect(unknown.executionResult).toMatchObject({ outcome: 'refused', code: 'PROVIDER_ERROR' });
+    expect(unknown.executionResult.message).toMatch(/not understood/);
     expect(refund().status).toBe('processing');
     expect(paidJournals()).toHaveLength(0);
     expect(payable()).toBe(4800);
