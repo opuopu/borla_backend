@@ -173,7 +173,7 @@ describe('userService.update response', () => {
     await actual.userService.update(USER_ID, { name: 'Ama' });
 
     const args = prismaUpdate.mock.calls[0][0];
-    expect(args.omit).toEqual({ password: true });
+    expect(args.omit).toEqual({ password: true, refreshFamilies: true });
     expect(args.include.verification).toEqual({ omit: { otp: true } });
   });
 });

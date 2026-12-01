@@ -74,14 +74,14 @@ describe('request id on error responses (MA-9b)', () => {
     mini.use(globalErrorHandler);
 
     it('AppError response carries the id', async () => {
-      const res = await request(mini).get('/app-error');
+      const res = await request(mini).get('/app-error').set('Accept', 'application/json');
       expect(res.status).toBe(409);
       expect(res.body.requestId).toBe(res.headers['x-request-id']);
     });
 
     it('a 500 is logged with the same id', async () => {
       const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
-      const res = await request(mini).get('/crash?token=secret');
+      const res = await request(mini).get('/crash?token=secret').set('Accept', 'application/json');
       expect(res.status).toBe(500);
       expect(res.body.requestId).toBe(res.headers['x-request-id']);
       const logged = spy.mock.calls.find(c => c[0] === '[error]')?.[1];
