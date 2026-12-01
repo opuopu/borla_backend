@@ -95,7 +95,19 @@ export const recordJobEvent = async (tx: Tx, input: JobEventInput) => {
   });
 };
 
-const MAX_TX_ATTEMPTS = 3;
+// E2E-49: a conflicting writer is often still open when the loser retries, so
+// an immediate retry meets the same conflict. Each retry waits a little
+// longer (with jitter) first: about 1 s in total before the 409.
+const MAX_TX_ATTEMPTS = 5;
+const TX_RETRY_BASE_MS = 60;
+
+/** Pure: the wait before attempt `attempt + 1` (60, 120, 240, 480 ms, plus up to 50%). */
+export const txRetryDelayMs = (attempt: number, random = Math.random()) => {
+  const base = TX_RETRY_BASE_MS * 2 ** (attempt - 1);
+  return Math.round(base + base * 0.5 * random);
+};
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
  * prisma.$transaction with a retry on write conflicts (P2034). Every booking
@@ -113,7 +125,10 @@ export const transactionWithRetry = async <T>(
       return await prisma.$transaction(fn);
     } catch (error) {
       const code = (error as { code?: string })?.code;
-      if (code === 'P2034' && attempt < MAX_TX_ATTEMPTS) continue;
+      if (code === 'P2034' && attempt < MAX_TX_ATTEMPTS) {
+        await wait(txRetryDelayMs(attempt));
+        continue;
+      }
       if (code === 'P2034') {
         throw new AppError(
           httpStatus.CONFLICT,

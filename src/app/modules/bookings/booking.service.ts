@@ -95,6 +95,7 @@ import { getSetting } from '../settings/settings.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { pickupCoverage } from '../dispatch/dispatch.coverage';
 import { bookingPaymentActual } from '../payments/payment.actual';
+import { jobNotice, noticeRecipients } from './booking.notices';
 import { confirmJobPayment } from './booking.payment';
 import {
   getScheduleRules,
@@ -322,10 +323,14 @@ const processRiderSearch = async (bookingId: string) => {
       return { offered: 0, status: outcome.status };
     }
 
-    await prisma.booking.updateMany({
-      where: { id: booking.id },
-      data: { riderSearchLockUntil: null },
-    });
+    // E2E-49: the lock is normally released with the offer send, so no
+    // booking write lands while the offered rider is already accepting.
+    if (!outcome.lockReleased) {
+      await prisma.booking.updateMany({
+        where: { id: booking.id, status: 'pending', AND: [unset('riderId')] },
+        data: { riderSearchLockUntil: null },
+      });
+    }
     return { offered: outcome.offers.length, status: outcome.status };
   } catch (error) {
     await prisma.booking
@@ -1737,20 +1742,23 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
       throw error;
     });
 
-  await notificationService.createNotificationForUsers(
-    [updatedBooking.userId, riderId],
-    {
+  // E2E-48: each party gets its own wording.
+  const acceptCtx = {
+    riderName: updatedBooking.rider?.name,
+    jobNumber: updatedBooking.jobNumber,
+  };
+  for (const r of noticeRecipients(updatedBooking.userId, riderId)) {
+    await notificationService.createNotificationForUsers([r.userId], {
       type: 'booking_accepted',
-      title: 'Booking Accepted',
-      message: `${updatedBooking.rider?.name || 'A rider'} accepted your booking.`,
+      ...jobNotice('accepted', r.role, acceptCtx),
       data: {
         bookingId: updatedBooking.id,
         riderId,
         userId: updatedBooking.userId,
         status: updatedBooking.status,
       },
-    },
-  );
+    });
+  }
 
   // MA-6c0 (C40): whether a new rider took over after a release, and why
   // the last rider left; the previous rider's identity is never sent.
@@ -2318,29 +2326,31 @@ const confirmHandover = async (
   });
   const event =
     action === 'ready' ? 'booking:garbage_ready' : 'booking:garbage_collected';
-  const message =
-    action === 'ready'
-      ? 'The customer is ready to give the garbage. Confirm collection after receiving it.'
-      : 'The rider has collected your garbage. You can now pay.';
-  const data = {
-    bookingId,
-    userId: booking.userId,
-    riderId: booking.riderId,
-    status,
-    canPay: action === 'collect',
-    message,
-  };
-  const recipients = [booking.userId, booking.riderId];
-  recipients.forEach(userId => emitToUser(userId, event, data));
-  await notificationService.createNotificationForUsers(recipients, {
-    type:
-      action === 'ready'
-        ? 'booking_garbage_ready'
-        : 'booking_garbage_collected',
-    title: action === 'ready' ? 'Garbage Ready' : 'Garbage Collected',
-    message,
-    data,
+  // E2E-48: each party gets its own wording (same event and type for both).
+  const noticeEvent = action === 'ready' ? 'garbage_ready' : 'garbage_collected';
+  const notices = noticeRecipients(booking.userId, booking.riderId).map(r => {
+    const notice = jobNotice(noticeEvent, r.role, { jobNumber: updatedBooking.jobNumber });
+    const data = {
+      bookingId,
+      userId: booking.userId,
+      riderId: booking.riderId,
+      status,
+      canPay: action === 'collect',
+      message: notice.message,
+    };
+    return { userId: r.userId, notice, data };
   });
+  notices.forEach(n => emitToUser(n.userId, event, n.data));
+  for (const n of notices) {
+    await notificationService.createNotificationForUsers([n.userId], {
+      type:
+        action === 'ready'
+          ? 'booking_garbage_ready'
+          : 'booking_garbage_collected',
+      ...n.notice,
+      data: n.data,
+    });
+  }
   return updatedBooking;
 };
 const giveGarbage = (bookingId: string, userId: string) =>

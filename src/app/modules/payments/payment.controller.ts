@@ -9,6 +9,7 @@ import { callbackRecentlyChecked, hubtelCallbackRefs } from './payment.callback'
 import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
+import { jobNotice, noticeRecipients } from '../bookings/booking.notices';
 import AppError from '../../error/AppError';
 import { ADMIN_ROLES } from '../users/user.constants';
 import { accessServices, hasAnyPermission } from '../access/access.service';
@@ -127,32 +128,28 @@ const handleBookingCallback = catchAsync(
           `Booking ${updatedBooking.id} paid online (transaction ${updatedTransaction.id}, rider credited: ${result.credited}).`,
         );
 
-        const targetUsers = [
-          updatedBooking.userId,
-          updatedBooking.riderId,
-        ].filter(Boolean) as string[];
-
-        await notificationService.createNotificationForUsers(targetUsers, {
-          type: 'booking_payment_callback_success',
-          title: 'Payment Successful',
-          message: 'Booking payment callback confirmed successful payment.',
-          data: {
-            bookingId: updatedBooking.id,
-            transactionId: updatedTransaction.id,
-            status: 'success',
-          },
-        });
-
-        targetUsers.forEach(targetUserId => {
-          emitToUser(targetUserId, 'payment:callback', {
+        // E2E-48: plain wording, one text per recipient.
+        const jobNumber = (updatedBooking as { jobNumber?: string | null }).jobNumber;
+        for (const r of noticeRecipients(updatedBooking.userId, updatedBooking.riderId)) {
+          const notice = jobNotice('payment_success', r.role, { jobNumber });
+          await notificationService.createNotificationForUsers([r.userId], {
+            type: 'booking_payment_callback_success',
+            ...notice,
+            data: {
+              bookingId: updatedBooking.id,
+              transactionId: updatedTransaction.id,
+              status: 'success',
+            },
+          });
+          emitToUser(r.userId, 'payment:callback', {
             bookingId: updatedBooking.id,
             transactionId: updatedTransaction.id,
             // MA-8d2: the attempt this event belongs to.
             clientReference,
             status: 'success',
-            message: 'Booking payment callback confirmed successful payment.',
+            message: notice.message,
           });
-        });
+        }
       }
     } else {
       // 4. Handle Failed Payments (e.g., Wrong PIN, Insufficient Funds)

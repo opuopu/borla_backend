@@ -1,4 +1,4 @@
-import { canonicalPhone, phoneLookupValues } from '../../utils/phone';
+import { canonicalPhone, phoneLookupValues, samePhone } from '../../utils/phone';
 import AppError from '../../error/AppError';
 import httpStatus from 'http-status';
 import HashPassword from '../../shared/hashPassword';
@@ -97,7 +97,9 @@ const create = async (payload: User) => {
 
       throw new AppError(
         httpStatus.CONFLICT,
-        'User already exists and is verified',
+        samePhone(isExist.phoneNumber, payload.phoneNumber)
+          ? 'A user with this phone number already exists'
+          : 'A user with this email already exists',
       );
     }
     const result = await prisma.user.create({
@@ -112,6 +114,15 @@ const create = async (payload: User) => {
 
     return result;
   } catch (error: any) {
+    // E2E-52: a refusal made above keeps its own status (409, 403, 400).
+    if (error instanceof AppError) throw error;
+    // Two creates at the same moment: the unique index refuses the second.
+    if (error?.code === 'P2002') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'A user with this email or phone number already exists',
+      );
+    }
     throw new AppError(httpStatus?.BAD_GATEWAY, error?.message);
   }
 };

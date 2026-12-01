@@ -61,7 +61,12 @@ export type TDispatchJob = TJobForDispatch & {
 };
 
 export type TOfferOutcome =
-  | { status: 'offered'; offers: { id: string; riderId: string; expiresAt: Date }[] }
+  | {
+      status: 'offered';
+      offers: { id: string; riderId: string; expiresAt: Date }[];
+      /** E2E-49: the search lock was released with the offer send. */
+      lockReleased: boolean;
+    }
   | { status: 'waiting'; nextCheckAt: Date }
   | { status: 'no_candidates'; nextCheckAt: Date }
   | { status: 'aborted' };
@@ -312,6 +317,11 @@ export const createOffersForJob = async (
       },
       data: {
         nextRiderSearchAt: new Date(expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS),
+        // E2E-49: the search step's lock ends here, at the send. Nothing
+        // after this point writes the booking, so an accept that arrives
+        // while the timers and notices below are still being stored does not
+        // meet a write conflict on it.
+        riderSearchLockUntil: null,
       },
     }),
   ]).then(
@@ -377,7 +387,7 @@ export const createOffersForJob = async (
       console.error('Offer notification failed:', (error as Error)?.name),
     );
 
-  return { status: 'offered', offers };
+  return { status: 'offered', offers, lockReleased: restamped };
 };
 
 /**
