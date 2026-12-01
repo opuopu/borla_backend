@@ -5,7 +5,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { paymentServices } from './payment.service';
-import { hubtelCallbackRefs } from './payment.callback';
+import { callbackRecentlyChecked, hubtelCallbackRefs } from './payment.callback';
 import { refundServices } from '../refunds/refund.service';
 import { emitToUser } from '../../utils/socket';
 import { notificationService } from '../notifications/notification.service';
@@ -163,6 +163,9 @@ const handleBookingCallback = catchAsync(
       const verified = clientReference
         ? await paymentServices.syncTransactionStatus(clientReference, { fromCallback: true })
         : null;
+      // `failed` here marks this ATTEMPT only and is not final: nothing is
+      // decided on `Unpaid` or on age. The reconcile job keeps checking
+      // failed rows and a later `Paid` still settles (failed -> success).
       const notPaid = verified?.status === 'Unpaid' || verified?.status === 'Failed';
       const moved = clientReference && notPaid
         ? await prisma.transaction.updateMany({
@@ -244,6 +247,10 @@ const initiateRefund = catchAsync(async (_req: Request, res: Response) => {
   });
 });
 
+// One refund-payout status check per reference every 10 s (public route):
+// `callbackRecentlyChecked` in payment.callback.ts (shared with the wallet
+// payout callbacks).
+
 const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
   console.log('Refund callback:', summariseProviderPayload(req.body));
 
@@ -254,6 +261,34 @@ const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
   const responseCode = cb.responseCode;
   const message = cb.message;
   const orderId = cb.orderId ?? cb.checkoutId;
+
+  // P1-MON-HUB (CD-116): a refund paid by Send Money calls back with our
+  // `RFD...` reference. The body is not trusted: it only names the refund
+  // whose payout status is re-read from Hubtel (at most once per 10 s).
+  const payoutRef = cb.clientReference;
+  if (payoutRef && /^RFD[0-9a-f]{32}$/.test(payoutRef)) {
+    // The refund is looked up first: a reference that is not ours must not
+    // start the cooldown (and never reaches Hubtel).
+    const refund = await prisma.refund.findFirst({
+      // `failed` too: a payout reported failed can still be paid late; the
+      // status check moves it to succeeded only on a confirmed success.
+      // `succeeded` + handPaidRecheck: paid by hand after a Send Money
+      // attempt; a late Hubtel payment opens a Finance case.
+      where: {
+        providerReference: payoutRef,
+        OR: [{ status: { in: ['processing', 'failed'] } }, { status: 'succeeded', handPaidRecheck: true }],
+      },
+      select: { id: true },
+    });
+    if (refund && !callbackRecentlyChecked(payoutRef)) {
+      // 4075 / 3050 can arrive here after an accepted 0001: the code is
+      // only a hint, used once the status check reads `failed`.
+      await refundServices
+        .confirmProviderRefunds(undefined, refund.id, { callbackResponseCode: responseCode })
+        .catch(error => console.error('Refund payout confirmation failed:', (error as Error)?.name));
+    }
+    return res.sendStatus(200);
+  }
   if (orderId) {
 
     // Find the original transaction using the SalesInvoiceId (orderId)

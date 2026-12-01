@@ -166,7 +166,8 @@ describe('settling via Hubtel status (callback or verify)', () => {
     const second = await walletServices.syncWithdrawalOrBonusStatus(ref);
 
     expect(first).toMatchObject({ success: true, status: 'success' });
-    expect(second).toMatchObject({ success: false });
+    // An already-settled payout answers success (nothing is posted again).
+    expect(second).toMatchObject({ success: true, status: 'success' });
     const id = wdTxn().id;
     expect(wdTxn()).toMatchObject({ status: 'success', hubtelId: 'h1' });
     expect(journalIds().filter(j => j === `wd:${id}:paid`)).toHaveLength(1);

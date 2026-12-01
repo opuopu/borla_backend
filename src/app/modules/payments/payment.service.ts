@@ -11,7 +11,7 @@ import { bookingPriceBreakdown, hasPendingQuote, quoteTaxRatesOf } from '../pric
 import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
-import { hubtelDescription } from '../../utils/hubtel';
+import { hubtelDescription, hubtelReference, hubtelUrl } from '../../utils/hubtel';
 import { checkoutFigures, momoCustomerFeeBasisPoints } from './payment.fee';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
@@ -161,11 +161,17 @@ const attemptReference = (bookingId: string, attemptNo: number) => {
   if (!config.jwt_access_secret) {
     throw new AppError(httpStatus.INTERNAL_SERVER_ERROR, 'Payment reference key is not configured');
   }
-  return `BK-${crypto
-    .createHmac('sha256', `booking-pay:${config.jwt_access_secret}`)
-    .update(`booking-pay:${bookingId}:${attemptNo}`)
-    .digest('hex')
-    .slice(0, 24)}`;
+  // P1-MON-HUB: letters and digits only (Hubtel), 26 of at most 32. The cash
+  // row keeps `BK-<bookingId>` (never sent to Hubtel), so the two never meet.
+  return hubtelReference(
+    'BK',
+    crypto
+      .createHmac('sha256', `booking-pay:${config.jwt_access_secret}`)
+      .update(`booking-pay:${bookingId}:${attemptNo}`)
+      .digest('hex')
+      .slice(0, 24),
+    'checkout',
+  );
 };
 
 type LiveAttempt =
@@ -385,7 +391,7 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     cancellationUrl: `${config.server_url}/booking/failed`,
     merchantAccountNumber: config.HUBTEL_POS_ID,
     // Unguessable and never equal to the cash reference `BK-<bookingId>`
-    // (27 chars, within Hubtel's client reference limit). MA-8d2: derived
+    // (26 letters and digits, within Hubtel's limit of 32). MA-8d2: derived
     // from the attempt number so concurrent initiates collide on it.
     clientReference: attemptReference(booking.id, attemptNo),
   };
@@ -428,9 +434,9 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
   try {
     const response = await axios.post(
-      'https://payproxyapi.hubtel.com/items/initiate',
+      hubtelUrl('payproxyapi', 'items/initiate'),
       payload,
-      { headers: { Authorization: `Basic ${auth}` } },
+      { headers: { Authorization: `Basic ${auth}` }, timeout: 30_000 },
     );
     // The PayProxy API returns checkoutUrl and checkoutId. The CheckoutId is
     // the refund order id (Hubtel 2026-11-14); this response is the trusted
@@ -497,8 +503,11 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
 /**
  * processRefund
- * Strictly follows the Hubtel Refund API
- * URL: https://refund-api.hubtel.com/refund/{Hubtel_POS_Sales_ID}/order/{orderId}
+ * Hubtel Refund API. P1-MON-HUB (CD-116): NOT one of our allowed Hubtel
+ * products. It is called only when `refund.provider` is `refundApi` and
+ * `refund.providerCallsEnabled` is on; the default refund path is Send
+ * Money (refunds/refund.service.ts).
+ * URL: hubtelUrl('refund-api', 'refund/{Hubtel_POS_Sales_ID}/order/{orderId}')
  */
 const processRefund = async (
   orderId: string, // This is the CheckoutId from your callback Data
@@ -515,7 +524,7 @@ const processRefund = async (
   const posId = config.HUBTEL_POS_ID;
 
   // The endpoint path variable structure from your sample request
-  const url = `https://refund-api.hubtel.com/refund/${posId}/order/${orderId}`;
+  const url = hubtelUrl('refund-api', `refund/${posId}/order/${orderId}`);
 
   // Constructing payload based on your Sample Request snippets
   const payload = {
@@ -693,7 +702,10 @@ export const hubtelCollectionConfigured = () =>
 export const fetchCollectionStatus = async (clientReference: string) => {
   if (!hubtelCollectionConfigured()) return null;
   const auth = Buffer.from(`${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`).toString('base64');
-  const url = `https://api-txnstatus.hubtel.com/transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`;
+  const url = hubtelUrl(
+    'api-txnstatus',
+    `transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`,
+  );
   const response = await axios.get(url, { headers: { Authorization: `Basic ${auth}` }, timeout: 20_000 });
   return (response.data?.data ?? null) as Record<string, unknown> | null;
 };
@@ -790,7 +802,10 @@ const syncTransactionStatus = async (
     await prisma.transaction.update({ where: { id: txn.id }, data: { lastCheckedAt: new Date() } });
   }
   const auth = Buffer.from(`${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`).toString('base64');
-  const url = `https://api-txnstatus.hubtel.com/transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`;
+  const url = hubtelUrl(
+    'api-txnstatus',
+    `transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`,
+  );
 
   try {
     const response = await axios.get(url, {

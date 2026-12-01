@@ -5,6 +5,7 @@ import auth from '../../middleware/auth';
 import { ADMIN_ROLES, MONEY_ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
 import validateRequest from '../../middleware/validateRequest';
 import { paymentValidations } from './payment.validation';
+import { noteHubtelCallbackSource } from './hubtel.callbackSource';
 
 const router = Router();
 const upload = multer();
@@ -28,7 +29,11 @@ router.post(
  * Hubtel hits these from their servers.
  * Do NOT add auth() middleware here.
  */
-router.post('/booking-callback', paymentControllers.handleBookingCallback);
+router.post(
+  '/booking-callback',
+  noteHubtelCallbackSource('payments/booking-callback'),
+  paymentControllers.handleBookingCallback,
+);
 
 // Staff-only (K3). Finance roles and maker-checker come later (CD-15, CD-42).
 router.post(
@@ -38,7 +43,13 @@ router.post(
   paymentControllers.initiateRefund,
 );
 
-router.post('/refund-callback', paymentControllers.handleRefundCallback);
+// Refund API callback and, since P1-MON-HUB, the Send Money callback of a
+// refund payout (reference `RFD...`).
+router.post(
+  '/refund-callback',
+  noteHubtelCallbackSource('payments/refund-callback'),
+  paymentControllers.handleRefundCallback,
+);
 
 router.post(
   '/initiate/cash',

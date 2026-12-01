@@ -1,0 +1,994 @@
+// P1-MON-HUB (CD-116): Hubtel developer docs + sandbox. Core rules only:
+// reference format, URL per environment, Send Money answer mapping, and the
+// refund-by-Send-Money path sending at most once per refund.
+jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
+jest.mock('@app/shared/prisma', () => {
+  const { createFakePrisma } = require('./helpers/fakePrisma');
+  return { __esModule: true, default: createFakePrisma() };
+});
+jest.mock('../src/app/modules/settings/settings.service', () => ({
+  ...jest.requireActual('../src/app/modules/settings/settings.service'),
+  getSetting: jest.fn(),
+}));
+// The Finance case of an unrecovered payout is opened through the support
+// module (lazy import); only its three helpers are needed here.
+jest.mock('../src/app/modules/supportCases/supportCase.service', () => ({
+  __esModule: true,
+  newCaseNumber: () => 'SC-TEST-1',
+  initialDue: async () => ({}),
+  addEvent: jest.fn(async () => undefined),
+}));
+
+import axios from 'axios';
+import prisma from '@app/shared/prisma';
+import config from '../src/app/config';
+import { ACCOUNT } from '../src/app/modules/ledger/ledger.constants';
+import { customerAccount, platformAccount, postJournal, riderAccount } from '../src/app/modules/ledger/ledger.service';
+import { holdWithdrawal, moneyPostings } from '../src/app/modules/ledger/ledger.postings';
+import crypto from 'crypto';
+import { reverseWithdrawal, walletServices } from '../src/app/modules/wallets/wallet.service';
+import { executePayoutRelease, runPayoutStatusSweep } from '../src/app/modules/wallets/payout.sweep';
+import { fetchSendMoneyStatus } from '../src/app/modules/payments/hubtel.sendMoney';
+import { getSetting } from '../src/app/modules/settings/settings.service';
+import {
+  confirmProviderRefunds,
+  processProviderQueue,
+  refundPayoutReference,
+  refundServices,
+} from '../src/app/modules/refunds/refund.service';
+import {
+  classifyPayoutResponse,
+  hubtelEnv,
+  hubtelReference,
+  hubtelUrl,
+  isHubtelReference,
+  momoChannelOfMsisdn,
+  payoutFailureCode,
+  payoutStatusResponseOk,
+} from '../src/app/utils/hubtel';
+import { isListedCallbackSource, parseAllowedIps } from '../src/app/modules/payments/hubtel.callbackSource';
+import { acc } from './helpers/fakePrisma';
+
+const db = prisma as any;
+const T = () => db.__tables as Record<string, any[]>;
+const post = axios.post as jest.Mock;
+const get = axios.get as jest.Mock;
+const setting = getSetting as jest.Mock;
+
+describe('Hubtel ClientReference', () => {
+  it('accepts letters and digits within the product limit', () => {
+    expect(hubtelReference('BK', 'a'.repeat(24), 'checkout')).toBe(`BK${'a'.repeat(24)}`);
+    expect(hubtelReference('WDL', 'f'.repeat(32), 'payout')).toHaveLength(35);
+    expect(isHubtelReference('BKTOP0123456789abcdef01234567', 'checkout')).toBe(true);
+  });
+
+  it('refuses a hyphen, an empty value and an over-long reference', () => {
+    expect(() => hubtelReference('BK-', 'abc', 'checkout')).toThrow(/Invalid Hubtel/);
+    expect(() => hubtelReference('', '', 'payout')).toThrow();
+    expect(() => hubtelReference('BK', 'a'.repeat(31), 'checkout')).toThrow(); // 33 > 32
+    expect(isHubtelReference('W'.repeat(36), 'payout')).toBe(true);
+    expect(isHubtelReference('W'.repeat(37), 'payout')).toBe(false);
+    expect(isHubtelReference('WDL-0b0e7c7e-1111-2222-3333-444455556666', 'payout')).toBe(false);
+  });
+
+  it('gives a refund one fixed Send Money reference', () => {
+    const a = refundPayoutReference('refund:b1:manual:t1:1');
+    expect(a).toMatch(/^RFD[0-9a-f]{32}$/);
+    expect(refundPayoutReference('refund:b1:manual:t1:1')).toBe(a);
+    expect(refundPayoutReference('refund:b1:manual:t1:2')).not.toBe(a);
+  });
+});
+
+describe('hubtelUrl', () => {
+  it('reads the environment (default production)', () => {
+    expect(hubtelEnv(undefined)).toBe('production');
+    expect(hubtelEnv('')).toBe('production');
+    expect(hubtelEnv('live')).toBe('production');
+    expect(hubtelEnv(' Sandbox ')).toBe('sandbox');
+  });
+
+  it('builds production hosts', () => {
+    expect(hubtelUrl('payproxyapi', 'items/initiate', 'production')).toBe('https://payproxyapi.hubtel.com/items/initiate');
+    expect(hubtelUrl('smp', '/api/merchants/1/send/mobilemoney', 'production')).toBe(
+      'https://smp.hubtel.com/api/merchants/1/send/mobilemoney',
+    );
+    expect(hubtelUrl('smrsc', 'api/merchants/1/transactions/status?clientReference=A1', 'production')).toBe(
+      'https://smrsc.hubtel.com/api/merchants/1/transactions/status?clientReference=A1',
+    );
+    expect(hubtelUrl('api-txnstatus', 'transactions/9/status', 'production')).toBe(
+      'https://api-txnstatus.hubtel.com/transactions/9/status',
+    );
+  });
+
+  it('builds sandbox URLs under the developer portal', () => {
+    const base = 'https://developers.hubtel.com/sandbox/v1';
+    expect(hubtelUrl('payproxyapi', 'items/initiate', 'sandbox')).toBe(`${base}/payproxyapi/items/initiate`);
+    expect(hubtelUrl('smp', 'api/merchants/1/send/mobilemoney', 'sandbox')).toBe(
+      `${base}/smp/api/merchants/1/send/mobilemoney`,
+    );
+    expect(hubtelUrl('smrsc', 'api/merchants/1/transactions/status', 'sandbox')).toBe(
+      `${base}/smrsc/api/merchants/1/transactions/status`,
+    );
+    expect(hubtelUrl('api-txnstatus', 'transactions/9/status', 'sandbox')).toBe(
+      `${base}/api-txnstatus/transactions/9/status`,
+    );
+  });
+});
+
+describe('classifyPayoutResponse', () => {
+  it('accepted: 0001 / 0000 on a 2xx', () => {
+    expect(classifyPayoutResponse(200, { ResponseCode: '0001' })).toBe('accepted');
+    expect(classifyPayoutResponse(200, { responseCode: '0000' })).toBe('accepted');
+  });
+
+  it('duplicate reference: HTTP 400 4000 "already exists", or 2001 HT-S0001', () => {
+    expect(
+      classifyPayoutResponse(400, {
+        ResponseCode: '4000',
+        Message: 'Provided client reference already exists. Please check and try again.',
+      }),
+    ).toBe('duplicate');
+    expect(classifyPayoutResponse(400, { responseCode: '4000', data: 'provided client reference ALREADY EXISTS' })).toBe('duplicate');
+    expect(classifyPayoutResponse(200, { ResponseCode: '2001', Message: 'Request denied by rule HT-S0001' })).toBe('duplicate');
+  });
+
+  it('a 4000 validation error without that wording is not a duplicate', () => {
+    expect(classifyPayoutResponse(400, { ResponseCode: '4000', Message: 'Validation errors', Data: 'Channel is required' })).toBe('rejected');
+    expect(classifyPayoutResponse(400, { ResponseCode: '4000', Data: 'Invalid ClientReference' })).toBe('rejected');
+    expect(classifyPayoutResponse(400, { ResponseCode: '4000', Message: 'HT-S0001' })).toBe('rejected');
+    expect(classifyPayoutResponse(400, { ResponseCode: '2001', Message: 'reference already exists' })).toBe('rejected');
+  });
+
+  it('4075 and 3050 keep their own meaning, on any HTTP status', () => {
+    expect(classifyPayoutResponse(400, { ResponseCode: '4075' })).toBe('insufficient_balance');
+    expect(classifyPayoutResponse(200, { ResponseCode: '4075' })).toBe('insufficient_balance');
+    expect(classifyPayoutResponse(400, { ResponseCode: '3050' })).toBe('not_momo');
+  });
+
+  it('a clear refusal is rejected', () => {
+    expect(classifyPayoutResponse(400, { ResponseCode: '4000', Message: 'Amount is required' })).toBe('rejected');
+    expect(classifyPayoutResponse(400, { ResponseCode: '2001', Message: 'Unverifiable MSISDN' })).toBe('rejected');
+    expect(classifyPayoutResponse(401, undefined)).toBe('rejected');
+    expect(classifyPayoutResponse(403, '<html>Forbidden</html>')).toBe('rejected');
+  });
+
+  it('timeout, 5xx, 408/409/429 and 5000 are unknown (status check decides)', () => {
+    expect(classifyPayoutResponse(undefined, undefined)).toBe('unknown');
+    expect(classifyPayoutResponse(500, {})).toBe('unknown');
+    expect(classifyPayoutResponse(503, 'bad gateway')).toBe('unknown');
+    expect(classifyPayoutResponse(408, {})).toBe('unknown');
+    expect(classifyPayoutResponse(409, {})).toBe('unknown');
+    expect(classifyPayoutResponse(429, {})).toBe('unknown');
+    expect(classifyPayoutResponse(200, { ResponseCode: '5000' })).toBe('unknown');
+  });
+
+  it('payout status ResponseCode is success or 0000', () => {
+    expect(payoutStatusResponseOk('success')).toBe(true);
+    expect(payoutStatusResponseOk('Success')).toBe(true);
+    expect(payoutStatusResponseOk('0000')).toBe(true);
+    expect(payoutStatusResponseOk('2001')).toBe(false);
+    expect(payoutStatusResponseOk(undefined)).toBe(false);
+  });
+
+  it('names only 4075 and 3050 as final payout failure codes', () => {
+    expect(payoutFailureCode('4075')).toBe('4075');
+    expect(payoutFailureCode(' 3050 ')).toBe('3050');
+    expect(payoutFailureCode('2001')).toBeUndefined();
+    expect(payoutFailureCode(undefined)).toBeUndefined();
+  });
+});
+
+describe('payout failure that arrives late (callback after an accepted 0001)', () => {
+  const RIDER = '64b7f0c2a1b2c3d4e5f60901';
+  const REF = 'WDL0123456789abcdef0123456789abcdef';
+  const row = () => T().transaction.find(t => t.reference === REF)!;
+  const rbal = (code: string) => db.__balance(acc.rider(RIDER, code)) as number;
+  const journals = () => T().ledgerJournal.map(j => j.id).filter(id => id.startsWith('wd:'));
+  const alerts = (name: string) =>
+    (console.error as jest.Mock).mock.calls.filter(c => String(c[0]).includes(name)).length;
+  const status = (transactionStatus: unknown, extra: Record<string, unknown> = {}) =>
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus, ...extra } },
+    });
+
+  beforeEach(async () => {
+    for (const k of Object.keys(T())) T()[k].length = 0;
+    post.mockReset();
+    get.mockReset();
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    T().user.push({ id: RIDER, name: 'Kojo', phoneNumber: '0240000000', role: 'rider' });
+    await postJournal(db, {
+      id: 'seed:earnings',
+      kind: 'momo_received',
+      actor: { type: 'system' },
+      legs: [
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: 10000 },
+        { account: riderAccount(ACCOUNT.withdrawable, RIDER), side: 'CREDIT', amountPesewas: 10000 },
+      ],
+    });
+    // A withdrawal Hubtel accepted (0001): pending, GHS 50 held.
+    T().transaction.push({
+      id: 'wd1', reference: REF, clientReference: REF, type: 'WITHDRAWAL', status: 'pending',
+      userId: RIDER, amount: 50, amountPesewas: 5000,
+    });
+    await holdWithdrawal(db, { riderId: RIDER, transactionId: 'wd1', amountPesewas: 5000 });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('4075 by callback: hold reversed once, payout failed, Founders alerted; the sweep changes nothing', async () => {
+    status('failed');
+    const first = await walletServices.syncWithdrawalOrBonusStatus(REF, { callbackResponseCode: '4075' });
+    expect(first).toMatchObject({ status: 'failed', failureCode: '4075' });
+    expect(row()).toMatchObject({ status: 'failed', description: expect.stringMatching(/4075/) });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(0);
+    expect(journals().sort()).toEqual(['wd:wd1:failed', 'wd:wd1:hold']);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(1);
+
+    // The sweep and a repeated callback see the same failure: no second credit.
+    await walletServices.syncWithdrawalOrBonusStatus(REF);
+    await walletServices.syncWithdrawalOrBonusStatus(REF, { callbackResponseCode: '4075' });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(journals().sort()).toEqual(['wd:wd1:failed', 'wd:wd1:hold']);
+    expect(T().ledgerJournal.some(j => j.id === 'wd:wd1:paid')).toBe(false);
+  });
+
+  it('3050 named by the status record (sweep, no callback): reversed, no balance alert', async () => {
+    status('Failed', { ResponseCode: '3050' });
+    await walletServices.syncWithdrawalOrBonusStatus(REF);
+    expect(row()).toMatchObject({ status: 'failed', description: expect.stringMatching(/3050/) });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(0);
+  });
+
+  it('a callback code alone never fails a payout: unknown or missing status stays pending', async () => {
+    for (const value of ['processing', 'queued', 'reversed', 'declined', '', undefined]) {
+      status(value);
+      const out = await walletServices.syncWithdrawalOrBonusStatus(REF, { callbackResponseCode: '4075' });
+      expect(out.status).not.toBe('failed');
+    }
+    get.mockResolvedValue({ data: { ResponseCode: '2001', Data: { transactionStatus: 'failed' } } });
+    await walletServices.syncWithdrawalOrBonusStatus(REF, { callbackResponseCode: '3050' });
+
+    expect(row().status).toBe('pending');
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
+    expect(journals()).toEqual(['wd:wd1:hold']);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(0);
+    expect(alerts('PAYOUT_FAILURE_CALLBACK_UNCONFIRMED')).toBeGreaterThan(0);
+  });
+
+  it('status ResponseCode "0000" settles like "success", exactly once', async () => {
+    get.mockResolvedValue({
+      data: { ResponseCode: '0000', Data: { ClientReference: REF, transactionStatus: 'Success', TransactionId: 'h1' } },
+    });
+    await walletServices.syncWithdrawalOrBonusStatus(REF);
+    await walletServices.syncWithdrawalOrBonusStatus(REF, { callbackResponseCode: '4075' });
+    expect(row().status).toBe('success');
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(0);
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(5000);
+    expect(journals().sort()).toEqual(['wd:wd1:hold', 'wd:wd1:paid']);
+  });
+
+  it('a bonus that fails late is only marked failed (no ledger entry)', async () => {
+    const BNS = 'BNS0123456789abcdef0123456789abcdef';
+    T().transaction.push({
+      id: 'b1', reference: BNS, clientReference: BNS, type: 'BONUS', status: 'pending',
+      userId: RIDER, amount: 10, amountPesewas: 1000,
+    });
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: BNS, transactionStatus: 'failed' } },
+    });
+    await walletServices.syncWithdrawalOrBonusStatus(BNS, { callbackResponseCode: '4075' });
+    expect(T().transaction.find(t => t.id === 'b1')!.status).toBe('failed');
+    expect(journals()).toEqual(['wd:wd1:hold']);
+    expect(alerts('HUBTEL_DISBURSEMENT_BALANCE_LOW')).toBe(1);
+  });
+});
+
+describe('callback source list (log only)', () => {
+  it('parses the setting and matches IPv4-mapped addresses', () => {
+    const allowed = parseAllowedIps('108.129.40.25, 18.202.122.131');
+    expect(allowed).toEqual(['108.129.40.25', '18.202.122.131']);
+    expect(isListedCallbackSource('::ffff:18.202.122.131', allowed)).toBe(true);
+    expect(isListedCallbackSource('10.0.0.1', allowed)).toBe(false);
+    expect(isListedCallbackSource('10.0.0.1', parseAllowedIps(''))).toBe(true); // empty = off
+  });
+});
+
+describe('refund by Send Money (refund.provider = sendMoney)', () => {
+  const CUSTOMER = '64b7f0c2a1b2c3d4e5f60801';
+  const BOOKING = '64b7f0c2a1b2c3d4e5f60802';
+  const REFUND = `refund:${BOOKING}:auto_unassigned:t1`;
+  const REF = refundPayoutReference(REFUND);
+  const SETTINGS: Record<string, unknown> = { 'refund.providerCallsEnabled': true, 'refund.provider': 'sendMoney' };
+  const cfg = config as Record<string, unknown>;
+  const saved = { id: cfg.HUBTEL_API_ID, key: cfg.HUBTEL_API_KEY, prepaid: cfg.HUBTEL_PREPAID_ID };
+  const refund = () => T().refund.find(r => r.id === REFUND)!;
+  const bal = (id: string) => db.__balance(id) as number;
+
+  beforeEach(async () => {
+    for (const k of Object.keys(T())) T()[k].length = 0;
+    post.mockReset();
+    get.mockReset();
+    setting.mockReset();
+    setting.mockImplementation(async (key: string) => SETTINGS[key]);
+    SETTINGS['refund.providerCallsEnabled'] = true;
+    SETTINGS['refund.provider'] = 'sendMoney';
+    Object.assign(cfg, { HUBTEL_API_ID: 'id', HUBTEL_API_KEY: 'key', HUBTEL_PREPAID_ID: '2020' });
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    T().user.push({ id: CUSTOMER, name: 'Ama', phoneNumber: '0240000101', role: 'user', payoutChannel: null });
+    T().booking.push({ id: BOOKING, userId: CUSTOMER, isRefunded: false });
+    T().refund.push({
+      id: REFUND, bookingId: BOOKING, customerId: CUSTOMER, transactionId: 't1', kind: 'auto_unassigned',
+      amountPesewas: 4800, status: 'pending_provider', reason: 'No rider', jobNumber: 'BB-1', providerReference: null,
+    });
+    // The approved refund sits in refund payable (provider holds the money).
+    await postJournal(db, {
+      id: 'seed:refund-payable',
+      kind: 'momo_received',
+      actor: { type: 'system' },
+      legs: [
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: 4800 },
+        { account: customerAccount(ACCOUNT.refundPayable, CUSTOMER), side: 'CREDIT', amountPesewas: 4800 },
+      ],
+    });
+  });
+  afterEach(() => {
+    Object.assign(cfg, { HUBTEL_API_ID: saved.id, HUBTEL_API_KEY: saved.key, HUBTEL_PREPAID_ID: saved.prepaid });
+    jest.restoreAllMocks();
+  });
+
+  it('does nothing while provider calls are off', async () => {
+    SETTINGS['refund.providerCallsEnabled'] = false;
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(post).not.toHaveBeenCalled();
+    expect(refund().status).toBe('pending_provider');
+  });
+
+  it('sends once with the fixed reference to the account number, and never again', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+
+    expect(await processProviderQueue()).toEqual({ sent: 1 });
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+
+    expect(post).toHaveBeenCalledTimes(1);
+    const [url, body] = post.mock.calls[0];
+    expect(url).toBe('https://smp.hubtel.com/api/merchants/2020/send/mobilemoney');
+    expect(body).toMatchObject({
+      ClientReference: REF,
+      RecipientMsisdn: '233240000101',
+      Channel: 'mtn-gh',
+      Amount: 48,
+    });
+    expect(body.PrimaryCallbackURL).toMatch(/\/api\/v1\/payments\/refund-callback$/);
+    expect(refund()).toMatchObject({ status: 'processing', providerReference: REF });
+    // No ledger movement until Hubtel confirms.
+    expect(T().ledgerJournal.map(j => j.id)).toEqual(['seed:refund-payable']);
+  });
+
+  it('a timeout stays processing and is not resent with any reference', async () => {
+    post.mockRejectedValue({ code: 'ECONNABORTED' });
+    await processProviderQueue();
+    await processProviderQueue();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(refund()).toMatchObject({ status: 'processing', providerReference: REF });
+  });
+
+  it('a duplicate answer keeps the refund processing (status check decides)', async () => {
+    post.mockRejectedValue({ response: { status: 400, data: { ResponseCode: '2001', Message: 'HT-S0001' } } });
+    await processProviderQueue();
+    expect(refund().status).toBe('processing');
+  });
+
+  it('4075 marks it failed for Finance and does not resend', async () => {
+    post.mockRejectedValue({ response: { status: 400, data: { ResponseCode: '4075' } } });
+    await processProviderQueue();
+    await processProviderQueue();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(refund().status).toBe('failed');
+    expect(refund().failureReason).toMatch(/4075/);
+  });
+
+  it('a confirmed payout completes the refund once, with the fee as an expense', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'success', Fees: 0.48 } },
+    });
+
+    expect(await confirmProviderRefunds()).toEqual({ completed: 1 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+
+    expect(get.mock.calls[0][0]).toBe(
+      `https://smrsc.hubtel.com/api/merchants/2020/transactions/status?clientReference=${REF}`,
+    );
+    expect(refund().status).toBe('succeeded');
+    expect(T().ledgerJournal.filter(j => j.id === `${REFUND}:paid`)).toHaveLength(1);
+    expect(bal(acc.customer(CUSTOMER, ACCOUNT.refundPayable.code))).toBe(0);
+    expect(bal(acc.platform(ACCOUNT.providerFeesExpense.code))).toBe(48);
+    expect(T().booking[0].isRefunded).toBe(true);
+  });
+
+  it('a status reply for another reference, or a non-success code, settles nothing', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValueOnce({
+      data: { ResponseCode: 'success', Data: { ClientReference: 'RFDother', transactionStatus: 'success' } },
+    });
+    get.mockResolvedValueOnce({ data: { ResponseCode: '2001', Data: { transactionStatus: 'success' } } });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('processing');
+  });
+
+  it('4075 by callback after 0001: failed for Finance, payable kept, never also paid', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'failed' } },
+    });
+
+    expect(await confirmProviderRefunds(undefined, REFUND, { callbackResponseCode: '4075' })).toEqual({ completed: 0 });
+    expect(refund().status).toBe('failed');
+    expect(refund().failureReason).toMatch(/4075/);
+    expect(bal(acc.customer(CUSTOMER, ACCOUNT.refundPayable.code))).toBe(4800);
+
+    // Callback and sweep again, and not sent again.
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(T().ledgerJournal.some(j => j.id === `${REFUND}:paid`)).toBe(false);
+  });
+
+  it('an unknown payout status keeps the refund processing', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'processing' } },
+    });
+    expect(await confirmProviderRefunds(undefined, REFUND, { callbackResponseCode: '4075' })).toEqual({ completed: 0 });
+    expect(refund().status).toBe('processing');
+  });
+
+  it('a customer without a usable number stays in the queue for Finance', async () => {
+    T().user[0].phoneNumber = null;
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(post).not.toHaveBeenCalled();
+    expect(refund().status).toBe('pending_provider');
+    expect(momoChannelOfMsisdn('0300000000')).toBeNull();
+  });
+
+  // ---- review fixes (2, 5, 7, 8) ----
+  const sendThenFail = async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValue({ data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'failed' } } });
+    await confirmProviderRefunds();
+    expect(refund().status).toBe('failed');
+  };
+  const paid = (extra: Record<string, unknown> = {}) =>
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'success', ...extra } },
+    });
+  const paidJournals = () => T().ledgerJournal.filter(j => j.id === `${REFUND}:paid`);
+  const actor = { userId: 'fin1', role: 'admin' };
+
+  it('a Send Money refund marked failed that Hubtel pays late becomes succeeded, once', async () => {
+    await sendThenFail();
+    paid({ Amount: 48 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 1 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('succeeded');
+    expect(paidJournals()).toHaveLength(1);
+    expect(bal(acc.customer(CUSTOMER, ACCOUNT.refundPayable.code))).toBe(0);
+  });
+
+  it('a failed refund outside the re-check window, or re-checked as failed, is left alone', async () => {
+    await sendThenFail();
+    await confirmProviderRefunds(); // still failed at Hubtel: nothing changes
+    expect(refund().status).toBe('failed');
+    refund().providerSentAt = new Date(Date.now() - 4 * 86_400_000);
+    get.mockClear();
+    paid();
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(get).not.toHaveBeenCalled();
+    expect(refund().status).toBe('failed');
+  });
+
+  it('mark-paid is refused when Hubtel paid the RFD reference (the refund completes from the status check)', async () => {
+    await sendThenFail();
+    paid();
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({
+      code: 'REFUND_ALREADY_PAID_BY_PROVIDER',
+    });
+    expect(refund()).toMatchObject({ status: 'succeeded', providerReference: REF });
+    expect(paidJournals()).toHaveLength(1);
+  });
+
+  it('mark-paid is refused while the payout is still in progress or cannot be checked', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    get.mockResolvedValue({ data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'processing' } } });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'REFUND_PAYOUT_PENDING' });
+    // Sent a moment ago and no record yet: still pending.
+    get.mockResolvedValue({ data: { ResponseCode: '2001' } });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'REFUND_PAYOUT_PENDING' });
+    get.mockRejectedValue(new Error('timeout'));
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+  });
+
+  it('mark-paid goes through after Hubtel confirms the payout failed', async () => {
+    await sendThenFail();
+    const out = await refundServices.markPaid(REFUND, 'BANK-1', actor);
+    // M2: the Send Money reference is kept; the hand payment has its own field.
+    expect(out).toMatchObject({
+      status: 'succeeded', providerReference: REF, manualReference: 'BANK-1', handPaidRecheck: true,
+    });
+    expect(paidJournals()).toHaveLength(1);
+    expect(T().auditLog.filter(a => a.action === 'refund.marked_paid')).toHaveLength(1);
+  });
+
+  it('M2: a refund never sent keeps the hand reference as its provider reference (no re-check)', async () => {
+    const out = await refundServices.markPaid(REFUND, 'BANK-2', actor);
+    expect(out).toMatchObject({ status: 'succeeded', providerReference: 'BANK-2', manualReference: 'BANK-2' });
+    expect(out.handPaidRecheck).toBeUndefined();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('M2: Hubtel pays late after a hand payment -> one Finance case and alert, nothing posted', async () => {
+    await sendThenFail();
+    await refundServices.markPaid(REFUND, 'BANK-1', actor);
+    // Still failed at Hubtel: nothing happens, the re-check goes on.
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(T().supportCase).toHaveLength(0);
+    expect(refund().handPaidRecheck).toBe(true);
+
+    paid({ Amount: 48 });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(T().supportCase).toHaveLength(1);
+    expect(T().supportCase[0]).toMatchObject({ category: 'payment', priority: 'high', requesterId: null, bookingId: BOOKING });
+    expect(T().supportCase[0].subject).toContain(REF);
+    expect(T().auditLog.filter(a => a.action === 'refund.paid_twice')).toHaveLength(1);
+    expect((console.error as jest.Mock).mock.calls.some(c => String(c[0]).includes('REFUND_PAID_TWICE'))).toBe(true);
+    // No second posting, the refund row keeps both references.
+    expect(paidJournals()).toHaveLength(1);
+    expect(refund()).toMatchObject({ status: 'succeeded', providerReference: REF, manualReference: 'BANK-1', handPaidRecheck: false });
+
+    // Recorded: not re-checked again.
+    get.mockClear();
+    await confirmProviderRefunds();
+    expect(get).not.toHaveBeenCalled();
+    expect(T().supportCase).toHaveLength(1);
+  });
+
+  it('M2: a hand-paid refund outside the window is not re-checked', async () => {
+    await sendThenFail();
+    await refundServices.markPaid(REFUND, 'BANK-1', actor);
+    refund().completedAt = new Date(Date.now() - 4 * 86_400_000);
+    refund().providerSentAt = new Date(Date.now() - 5 * 86_400_000);
+    get.mockClear();
+    paid();
+    await confirmProviderRefunds();
+    expect(get).not.toHaveBeenCalled();
+    expect(T().supportCase).toHaveLength(0);
+  });
+
+  it('M3: a refund the queue claims between the check and the update is refused (409), nothing posted', async () => {
+    const original = db.refund.findUnique.bind(db.refund);
+    jest.spyOn(db.refund, 'findUnique').mockImplementationOnce(async (args: unknown) => {
+      const seen = { ...(await original(args)) };
+      // The provider queue claims it right after the check read the row.
+      Object.assign(refund(), { status: 'processing', providerReference: REF, providerSentAt: new Date() });
+      return seen;
+    });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REFUND_STATE_CHANGED',
+    });
+    expect(refund()).toMatchObject({ status: 'processing', providerReference: REF });
+    expect(refund().manualReference).toBeUndefined();
+    expect(paidJournals()).toHaveLength(0);
+  });
+
+  it('M3: a failed refund settled by Hubtel during the check is refused (409), posted once', async () => {
+    await sendThenFail();
+    get.mockImplementation(async () => {
+      // The reconcile cron completes it from a late success meanwhile.
+      refund().status = 'succeeded';
+      return { data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'failed' } } };
+    });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'REFUND_STATE_CHANGED' });
+    expect(paidJournals()).toHaveLength(0);
+    expect(refund().manualReference).toBeUndefined();
+  });
+
+  it('M3: a sent refund without a final status is payable by hand only on an explicit not-found, after 30 minutes', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    refund().providerSentAt = new Date(Date.now() - 45 * 60_000);
+    // An error body is not "no record".
+    get.mockResolvedValue({ data: { ResponseCode: '2001', Message: 'Something went wrong' } });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'REFUND_PAYOUT_PENDING' });
+    get.mockRejectedValue({ response: { status: 500 } });
+    await expect(refundServices.markPaid(REFUND, 'BANK-1', actor)).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+    expect(refund().status).toBe('processing');
+    // HTTP 404 with Hubtel's body: Hubtel has no such transaction.
+    get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+    expect(await refundServices.markPaid(REFUND, 'BANK-1', actor)).toMatchObject({
+      status: 'succeeded', providerReference: REF, manualReference: 'BANK-1', handPaidRecheck: true,
+    });
+    expect(paidJournals()).toHaveLength(1);
+  });
+
+  it('a paid status with another amount completes nothing and alerts', async () => {
+    post.mockResolvedValue({ status: 200, data: { ResponseCode: '0001' } });
+    await processProviderQueue();
+    paid({ Amount: '10.00' });
+    expect(await confirmProviderRefunds()).toEqual({ completed: 0 });
+    expect(refund().status).toBe('processing');
+    expect(paidJournals()).toHaveLength(0);
+    expect((console.error as jest.Mock).mock.calls.some(c => String(c[0]).includes('REFUND_PAYOUT_AMOUNT_MISMATCH'))).toBe(true);
+  });
+
+  it('a send that throws before anything leaves returns the refund to the queue', async () => {
+    refund().amountPesewas = 4800.5; // the client refuses a non-integer amount before calling Hubtel
+    expect(await processProviderQueue()).toEqual({ sent: 0 });
+    expect(post).not.toHaveBeenCalled();
+    expect(refund()).toMatchObject({ status: 'pending_provider', providerReference: null });
+  });
+});
+
+describe('Send Money status record: fee and amount (no float maths)', () => {
+  const REF = 'WDL00000000000000000000000000000001';
+  const record = (data: Record<string, unknown>) =>
+    get.mockResolvedValue({ data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus: 'success', ...data } } });
+  beforeEach(() => {
+    get.mockReset();
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('reads GHS strings and numbers as integer pesewas', async () => {
+    record({ Fees: '0.29', Amount: 50 });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ feePesewas: 29, amountPesewas: 5000 });
+    record({ Charges: 1.1, Amount: '50.10' });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ feePesewas: 110, amountPesewas: 5010 });
+  });
+
+  it('only HTTP 404 is "no such transaction"; an error body is unknown; 5xx and timeouts throw', async () => {
+    get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'not_found' });
+    // A 404 without Hubtel's JSON body (wrong merchant id, proxy page) proves nothing.
+    get.mockRejectedValue({ response: { status: 404, data: '<html>Not Found</html>' } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    get.mockRejectedValue({ response: { status: 404 } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    get.mockResolvedValue({ data: { ResponseCode: '2001', Message: 'Request failed' } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    get.mockResolvedValue({ data: { ResponseCode: 'success' } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    get.mockResolvedValue({ data: { ResponseCode: 'success', Data: { ClientReference: 'WDLother', transactionStatus: 'success' } } });
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: '', record: 'unknown' });
+    record({});
+    expect(await fetchSendMoneyStatus(REF)).toMatchObject({ status: 'success', record: 'found' });
+    get.mockRejectedValue({ response: { status: 500 } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+    get.mockRejectedValue({ response: { status: 400, data: { ResponseCode: '4000' } } });
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+    get.mockRejectedValue(new Error('timeout of 30000ms exceeded'));
+    await expect(fetchSendMoneyStatus(REF)).rejects.toBeDefined();
+  });
+
+  it('an unreadable value is never rounded: fee 0, amount null (a mismatch)', async () => {
+    record({ Fees: 0.1 + 0.2, Amount: '50.123' });
+    const out = await fetchSendMoneyStatus(REF);
+    expect(out.feePesewas).toBe(0);
+    expect(out.amountPesewas).toBeNull();
+    record({});
+    expect((await fetchSendMoneyStatus(REF)).amountPesewas).toBeUndefined();
+  });
+});
+
+describe('payout review fixes: late success, stuck withdrawals, release, idempotency', () => {
+  const RIDER = '64b7f0c2a1b2c3d4e5f60911';
+  const REF = 'WDL1123456789abcdef0123456789abcdef';
+  const row = () => T().transaction.find(t => t.reference === REF)!;
+  const rbal = (code: string) => db.__balance(acc.rider(RIDER, code)) as number;
+  const journals = () => T().ledgerJournal.map(j => j.id).filter(id => id.startsWith('wd:')).sort();
+  const alerts = (name: string) =>
+    (console.error as jest.Mock).mock.calls.filter(c => String(c[0]).includes(name)).length;
+  const status = (transactionStatus: unknown, extra: Record<string, unknown> = {}) =>
+    get.mockResolvedValue({
+      data: { ResponseCode: 'success', Data: { ClientReference: REF, transactionStatus, ...extra } },
+    });
+  // Explicit "no such transaction": HTTP 404.
+  const noRecord = () => get.mockRejectedValue({ response: { status: 404, data: { Message: 'Not found' } } });
+  const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+  const request = (over: Record<string, unknown> = {}) =>
+    ({
+      id: 'ap1', type: 'payout.release', payload: { clientReference: REF }, amountPesewas: 5000, currency: 'GHS',
+      entityType: 'transaction', entityId: 'wd1', makerId: 'maker1', checkerId: 'checker1', ...over,
+    }) as never;
+  const checker = { userId: 'checker1', role: 'admin' };
+
+  beforeEach(async () => {
+    for (const k of Object.keys(T())) T()[k].length = 0;
+    post.mockReset();
+    get.mockReset();
+    setting.mockReset();
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    T().user.push({ id: RIDER, name: 'Kojo', phoneNumber: '0240000000', role: 'rider' });
+    await postJournal(db, {
+      id: 'seed:earnings',
+      kind: 'momo_received',
+      actor: { type: 'system' },
+      legs: [
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: 10000 },
+        { account: riderAccount(ACCOUNT.withdrawable, RIDER), side: 'CREDIT', amountPesewas: 10000 },
+      ],
+    });
+    T().transaction.push({
+      id: 'wd1', reference: REF, clientReference: REF, type: 'WITHDRAWAL', status: 'pending',
+      userId: RIDER, amount: 50, amountPesewas: 5000, createdAt: minutesAgo(60),
+    });
+    await holdWithdrawal(db, { riderId: RIDER, transactionId: 'wd1', amountPesewas: 5000 });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  // ---- 1: late success after a reversal ----
+  it('the sweep re-checks a failed withdrawal: a late success takes the earnings again, with the fee', async () => {
+    await reverseWithdrawal(REF, 'reported failed');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    status('success', { Fees: '0.50', Amount: '50.00', TransactionId: 'h9' });
+
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 1 });
+    expect(row()).toMatchObject({ status: 'success', hubtelId: 'h9' });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(5000);
+    expect(db.__balance(acc.platform(ACCOUNT.providerFeesExpense.code))).toBe(50);
+    expect(journals()).toEqual(['wd:wd1:failed', 'wd:wd1:hold', 'wd:wd1:paid-after-failure']);
+
+    // Already settled: a repeat answers success and posts nothing.
+    expect(await walletServices.syncWithdrawalOrBonusStatus(REF)).toMatchObject({ success: true, status: 'success' });
+    expect(journals()).toHaveLength(3);
+  });
+
+  it('a late success that cannot be taken back opens one Finance case (durable), not only a log', async () => {
+    await reverseWithdrawal(REF, 'reported failed');
+    // The rider has used the returned earnings.
+    await postJournal(db, {
+      id: 'seed:spent',
+      kind: 'withdrawal_paid',
+      actor: { type: 'system' },
+      legs: [
+        { account: riderAccount(ACCOUNT.withdrawable, RIDER), side: 'DEBIT', amountPesewas: 10000 },
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: 10000 },
+      ],
+    });
+    status('success');
+
+    await runPayoutStatusSweep();
+    await runPayoutStatusSweep();
+
+    expect(row().status).toBe('failed');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(0);
+    expect(journals()).toEqual(['wd:wd1:failed', 'wd:wd1:hold']);
+    expect(T().supportCase).toHaveLength(1);
+    expect(T().supportCase[0]).toMatchObject({ category: 'payment', priority: 'high', requesterId: null });
+    expect(T().supportCase[0].subject).toContain(REF);
+    const audits = T().auditLog.filter(a => a.action === 'wallet.payout.unrecovered');
+    expect(audits).toHaveLength(1);
+    expect(audits[0].after).toMatchObject({ clientReference: REF, amountPesewas: 5000, riderId: RIDER });
+  });
+
+  it('a failed withdrawal older than the window is not re-checked', async () => {
+    await reverseWithdrawal(REF, 'reported failed');
+    row().createdAt = new Date(Date.now() - 5 * 86_400_000);
+    row().failedAt = new Date(Date.now() - 4 * 86_400_000);
+    status('success');
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 0 });
+    expect(get).not.toHaveBeenCalled();
+    expect(row().status).toBe('failed');
+  });
+
+  it('M1: the window counts from failedAt, not from the request (old rows fall back to createdAt)', async () => {
+    // Requested 5 days ago, released / failed only now.
+    row().createdAt = new Date(Date.now() - 5 * 86_400_000);
+    await reverseWithdrawal(REF, 'released');
+    expect(row().failedAt).toBeInstanceOf(Date);
+    status('failed');
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 1 });
+
+    // A row from before the field existed: createdAt decides.
+    delete row().failedAt;
+    get.mockClear();
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 0 });
+    expect(get).not.toHaveBeenCalled();
+    row().createdAt = new Date(Date.now() - 86_400_000);
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 1 });
+  });
+
+  it('M1: a bonus failed by the status check gets failedAt too', async () => {
+    Object.assign(row(), { type: 'BONUS' });
+    status('failed');
+    await walletServices.syncWithdrawalOrBonusStatus(REF);
+    expect(row()).toMatchObject({ status: 'failed' });
+    expect(row().failedAt).toBeInstanceOf(Date);
+  });
+
+  it('M4: a transient error on the late re-deduct opens no case; the next check takes the earnings', async () => {
+    await reverseWithdrawal(REF, 'reported failed');
+    status('success');
+    jest.spyOn(moneyPostings, 'lateWithdrawalSuccess').mockRejectedValueOnce(new Error('database unavailable'));
+    expect(await walletServices.syncWithdrawalOrBonusStatus(REF)).toMatchObject({ success: false, retry: true });
+    expect(T().supportCase).toHaveLength(0);
+    expect(T().auditLog.filter(a => a.action === 'wallet.payout.unrecovered')).toHaveLength(0);
+
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedFailed: 1 });
+    expect(row().status).toBe('success');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(5000);
+    expect(T().auditLog.filter(a => a.action === 'wallet.payout.recovered')).toHaveLength(0);
+  });
+
+  it('M4: a later successful re-deduct notes the open Finance case, so it is not recovered twice', async () => {
+    const { addEvent } = jest.requireMock('../src/app/modules/supportCases/supportCase.service');
+    await reverseWithdrawal(REF, 'reported failed');
+    await postJournal(db, {
+      id: 'seed:spent',
+      kind: 'withdrawal_paid',
+      actor: { type: 'system' },
+      legs: [
+        { account: riderAccount(ACCOUNT.withdrawable, RIDER), side: 'DEBIT', amountPesewas: 10000 },
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: 10000 },
+      ],
+    });
+    status('success');
+    await runPayoutStatusSweep();
+    expect(T().supportCase).toHaveLength(1);
+    expect(row().status).toBe('failed');
+
+    // The rider earns again; the next sweep takes the amount back.
+    await postJournal(db, {
+      id: 'seed:earned-again',
+      kind: 'momo_received',
+      actor: { type: 'system' },
+      legs: [
+        { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: 6000 },
+        { account: riderAccount(ACCOUNT.withdrawable, RIDER), side: 'CREDIT', amountPesewas: 6000 },
+      ],
+    });
+    (addEvent as jest.Mock).mockClear();
+    await runPayoutStatusSweep();
+    expect(row().status).toBe('success');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(1000);
+    expect(T().supportCase).toHaveLength(1);
+    const notes = (addEvent as jest.Mock).mock.calls.filter(c => c[1] === 'note');
+    expect(notes).toHaveLength(1);
+    expect(notes[0][0]).toBe(T().supportCase[0].id);
+    expect(String(notes[0][3])).toContain('Do not recover it again');
+    const recovered = T().auditLog.filter(a => a.action === 'wallet.payout.recovered');
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0].after).toMatchObject({ clientReference: REF, amountPesewas: 5000 });
+  });
+
+  // ---- 7: amount mismatch ----
+  it('a paid status with another amount settles nothing and alerts', async () => {
+    status('success', { Amount: '49.99' });
+    expect(await walletServices.syncWithdrawalOrBonusStatus(REF)).toMatchObject({ success: false, status: 'amount_mismatch' });
+    expect(row().status).toBe('pending');
+    expect(journals()).toEqual(['wd:wd1:hold']);
+    expect(alerts('PAYOUT_AMOUNT_MISMATCH')).toBe(1);
+  });
+
+  // ---- 3: stuck pending ----
+  it('a withdrawal pending past the alert age without a final status raises the stuck alert', async () => {
+    noRecord();
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedPending: 1, stuckAlerts: 1 });
+    expect(alerts('PAYOUT_STUCK_PENDING')).toBe(1);
+    expect(row().status).toBe('pending');
+
+    row().createdAt = minutesAgo(15); // checked, but younger than payout.stuckAlertMinutes (30)
+    expect(await runPayoutStatusSweep()).toMatchObject({ checkedPending: 1, stuckAlerts: 0 });
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
+  });
+
+  it('release: no record at Hubtel -> the hold goes back once, with an audit row', async () => {
+    noRecord();
+    expect(await executePayoutRelease({ request: request(), actor: checker })).toMatchObject({ released: true });
+    expect(row().status).toBe('failed');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(0);
+    expect(journals()).toEqual(['wd:wd1:failed', 'wd:wd1:hold']);
+    expect(T().auditLog.filter(a => a.action === 'wallet.payout.released')).toHaveLength(1);
+    // The release journal names the approving admin; the window starts now.
+    expect(T().ledgerJournal.find(j => j.id === 'wd:wd1:failed')).toMatchObject({ actorType: 'staff', actorId: 'checker1' });
+    expect(row().failedAt).toBeInstanceOf(Date);
+
+    // Re-run of the same approval (crash recovery): nothing more.
+    expect(await executePayoutRelease({ request: request(), actor: checker })).toEqual({ released: false, status: 'failed' });
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(10000);
+    expect(journals()).toHaveLength(2);
+  });
+
+  it('release is refused for the maker, a wrong amount, a young withdrawal, or a payout still in progress', async () => {
+    noRecord();
+    await expect(
+      executePayoutRelease({ request: request(), actor: { userId: 'maker1', role: 'admin' } }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    await expect(executePayoutRelease({ request: request({ amountPesewas: 4000 }), actor: checker })).rejects.toMatchObject({
+      statusCode: 409,
+    });
+    status('processing');
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({
+      code: 'PAYOUT_STILL_PROCESSING',
+    });
+    get.mockRejectedValue(new Error('timeout'));
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+    row().createdAt = minutesAgo(5);
+    noRecord();
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({
+      code: 'PAYOUT_NOT_STUCK_YET',
+    });
+    expect(row().status).toBe('pending');
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
+    expect(journals()).toEqual(['wd:wd1:hold']);
+  });
+
+  it('release needs an explicit not-found: an error body, an empty record or a 5xx releases nothing', async () => {
+    for (const data of [{ ResponseCode: '2001' }, { ResponseCode: 'success' }, { ResponseCode: '4000', Message: 'Invalid' }]) {
+      get.mockResolvedValue({ data });
+      await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'PAYOUT_STATUS_UNKNOWN',
+      });
+    }
+    get.mockRejectedValue({ response: { status: 404, data: '<html>Not Found</html>' } });
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({ code: 'PAYOUT_STATUS_UNKNOWN' });
+    get.mockRejectedValue({ response: { status: 503 } });
+    await expect(executePayoutRelease({ request: request(), actor: checker })).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+    expect(row().status).toBe('pending');
+    expect(rbal(ACCOUNT.payoutInTransit.code)).toBe(5000);
+    expect(journals()).toEqual(['wd:wd1:hold']);
+    expect(T().auditLog.filter(a => a.action === 'wallet.payout.released')).toHaveLength(0);
+  });
+
+  it('release never gives the hold back when the fresh check shows Hubtel paid: it settles instead', async () => {
+    status('success');
+    expect(await executePayoutRelease({ request: request(), actor: checker })).toMatchObject({
+      released: false,
+      settledByStatusCheck: true,
+      status: 'success',
+    });
+    expect(row().status).toBe('success');
+    expect(rbal(ACCOUNT.withdrawable.code)).toBe(5000);
+    expect(journals()).toEqual(['wd:wd1:hold', 'wd:wd1:paid']);
+  });
+
+  // ---- 8: Idempotency-Key reuse ----
+  it('the same Idempotency-Key with another amount is refused with 409', async () => {
+    const keyRef = hubtelReference(
+      'WDL',
+      crypto.createHash('sha256').update(`${RIDER}:key-1`).digest('hex').slice(0, 32),
+      'payout',
+    );
+    T().transaction.push({
+      id: 'wd2', reference: keyRef, clientReference: keyRef, type: 'WITHDRAWAL', status: 'pending',
+      userId: RIDER, amount: 50, amountPesewas: 5000, createdAt: new Date(),
+    });
+    await expect(walletServices.requestRiderWithdrawal(RIDER, 60, 'mtn-gh', 'key-1')).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    expect(await walletServices.requestRiderWithdrawal(RIDER, 50, 'mtn-gh', 'key-1')).toMatchObject({
+      clientReference: keyRef,
+      duplicate: true,
+    });
+    expect(post).not.toHaveBeenCalled();
+  });
+});

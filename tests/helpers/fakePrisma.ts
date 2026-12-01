@@ -20,6 +20,8 @@ const MODELS = [
   'paymentAllocation',
   'commissionReservation',
   'refund',
+  'supportCase',
+  'auditLog',
 ] as const;
 
 const DEFAULTS: Record<string, Row> = {

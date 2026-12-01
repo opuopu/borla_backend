@@ -9,4 +9,10 @@ router.get(
 );
 router.get('/booking/failed', paymentPagesControllers.renderBookingFailedPage);
 
+// P1-MON-HUB: Hubtel sandbox certification check (sandbox only, read-only).
+router.get(
+  '/hubtel/certification/orders/:reference',
+  paymentPagesControllers.hubtelCertificationOrder,
+);
+
 export const paymentPagesRoutes = router;

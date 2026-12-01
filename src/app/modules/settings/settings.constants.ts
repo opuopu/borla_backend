@@ -401,6 +401,29 @@ export const SETTINGS = {
     default: 10_000,
     source: 'CD-55',
   },
+  // P1-MON-HUB (review): Send Money payouts. A payout or refund payout that
+  // was marked failed is still re-checked for this many days (Hubtel can pay
+  // late); a withdrawal that stays pending without a usable Hubtel status
+  // raises a Finance alert after this many minutes (and may then be released
+  // by a `payout.release` approval).
+  'payout.failedRecheckDays': {
+    description:
+      'Days a failed withdrawal, bonus or Send Money refund is still re-checked with Hubtel for a late success (0 = never)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(30),
+    default: 3,
+    source: 'P1-MON-HUB money review (provisional)',
+  },
+  'payout.stuckAlertMinutes': {
+    description:
+      'Minutes after which a withdrawal or bonus still pending without a final Hubtel status raises a Finance alert; also the minimum age before Finance may release the hold',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(10).max(10_080),
+    default: 30,
+    source: 'P1-MON-HUB money review (provisional)',
+  },
   'refund.providerCallsEnabled': {
     description:
       'Send approved refunds to Hubtel automatically; off until the owner configures Hubtel (Finance marks them paid by hand meanwhile)',
@@ -409,6 +432,29 @@ export const SETTINGS = {
     schema: z.boolean(),
     default: false,
     source: 'CD-40, CD-70',
+  },
+  // P1-MON-HUB (CD-116): the Refund API is not one of Borla's allowed Hubtel
+  // products, so refunds are paid by Send Money unless this is changed.
+  'refund.provider': {
+    description:
+      'How an approved refund is paid when provider calls are on: sendMoney = Hubtel Send Money to the customer account phone number (provisional until Hubtel confirms); refundApi = Hubtel Refund API (not an allowed product today)',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['sendMoney', 'refundApi']),
+    default: 'sendMoney',
+    source: 'CD-116 (provisional)',
+  },
+  'hubtel.callbackAllowedIps': {
+    description:
+      'Hubtel callback source addresses, separated by commas (Checkout 108.129.40.25, Send Money 18.202.122.131). A callback from another address is only logged; it is still verified by a status check. Empty = no check',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z
+      .string()
+      .max(500)
+      .regex(/^\s*$|^\s*[0-9a-fA-F:.]+(\s*,\s*[0-9a-fA-F:.]+)*\s*$/, 'Use IP addresses separated by commas'),
+    default: '108.129.40.25,18.202.122.131',
+    source: 'CD-116',
   },
   // P1-DSP-3: late rider (CD-38) and repeated drops (CD-57).
   'dispatch.lateWarnAfterMinutes': {
@@ -1209,6 +1255,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   if (
     key.startsWith('support.') ||
     key.startsWith('app.') ||
+    // P1-MON-HUB: log-only callback source list, no money effect.
+    key.startsWith('hubtel.') ||
     key.startsWith('hazard.')
   ) {
     return 'technical';

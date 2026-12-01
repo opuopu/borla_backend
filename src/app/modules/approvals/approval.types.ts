@@ -70,6 +70,13 @@ export const APPROVAL_TYPES = {
   'settings.money': t('Money settings change', 'settings.money'),
   'settings.dispatch': t('Dispatch settings change', 'settings.dispatch'),
   'payout.manual': t('Payout batch / manual payout', 'payouts.manual', { amountRequired: true }),
+  // P1-MON-HUB (review): give a stuck withdrawal hold back to the rider after
+  // a fresh Hubtel status check shows no record or a failure. payload:
+  // { clientReference }; amountPesewas = the withdrawal amount.
+  'payout.release': t('Release of a stuck withdrawal hold', 'payouts.manual', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
   'payout.writeoff': t('Bad-debt write-off', 'payouts.writeoff', {
     amountRequired: true,
     founderAlways: true,

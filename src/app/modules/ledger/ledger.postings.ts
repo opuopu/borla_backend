@@ -635,7 +635,12 @@ export const completeWithdrawal = (
     actor: { type: 'webhook' },
   });
 
-export const failWithdrawal = (tx: Tx, p: { riderId: string; transactionId: string; amountPesewas: number }) =>
+// `actor`: the approving admin when Finance releases a stuck hold
+// (`payout.release`); the status check otherwise.
+export const failWithdrawal = (
+  tx: Tx,
+  p: { riderId: string; transactionId: string; amountPesewas: number; actor?: { type: 'staff'; id: string } },
+) =>
   postJournal(tx, {
     id: `wd:${p.transactionId}:failed`,
     kind: LEDGER_KIND.withdrawalFailed,
@@ -645,24 +650,30 @@ export const failWithdrawal = (tx: Tx, p: { riderId: string; transactionId: stri
     ],
     transactionId: p.transactionId,
     riderId: p.riderId,
-    actor: { type: 'webhook' },
+    actor: p.actor ?? { type: 'webhook' },
   });
 
 /**
  * A payout reported failed (and reversed) that the provider later confirms
  * paid: the money left, so the earnings are taken again (may fail if already
- * withdrawn; then Finance resolves it).
+ * withdrawn; then Finance resolves it). The provider fee is an expense, as on
+ * the normal success path (`completeWithdrawal`).
  */
 export const lateWithdrawalSuccess = (
   tx: Tx,
-  p: { riderId: string; transactionId: string; amountPesewas: number },
+  p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },
 ) =>
   postJournal(tx, {
     id: `wd:${p.transactionId}:paid-after-failure`,
     kind: LEDGER_KIND.withdrawalPaid,
     legs: [
       { account: riderAccount(ACCOUNT.withdrawable, p.riderId), side: 'DEBIT', amountPesewas: p.amountPesewas },
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: Math.max(0, p.feePesewas ?? 0) },
+      {
+        account: platformAccount(ACCOUNT.providerCollection),
+        side: 'CREDIT',
+        amountPesewas: p.amountPesewas + Math.max(0, p.feePesewas ?? 0),
+      },
     ],
     transactionId: p.transactionId,
     riderId: p.riderId,
@@ -689,14 +700,21 @@ export const postRefundApproved = (
 
 export const postRefundPaid = (
   tx: Tx,
-  p: { refundId: string; bookingId: string; customerId: string; amountPesewas: number; actor: Actor },
+  // P1-MON-HUB: `feePesewas` is Hubtel's Send Money fee when the refund is
+  // paid by Send Money (Borla bears it; zero legs are dropped by postJournal).
+  p: { refundId: string; bookingId: string; customerId: string; amountPesewas: number; actor: Actor; feePesewas?: number },
 ) =>
   postJournal(tx, {
     id: `${p.refundId}:paid`,
     kind: LEDGER_KIND.refundPaid,
     legs: [
       { account: customerAccount(ACCOUNT.refundPayable, p.customerId), side: 'DEBIT', amountPesewas: p.amountPesewas },
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: Math.max(0, p.feePesewas ?? 0) },
+      {
+        account: platformAccount(ACCOUNT.providerCollection),
+        side: 'CREDIT',
+        amountPesewas: p.amountPesewas + Math.max(0, p.feePesewas ?? 0),
+      },
     ],
     bookingId: p.bookingId,
     customerId: p.customerId,

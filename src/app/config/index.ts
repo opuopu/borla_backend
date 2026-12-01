@@ -67,6 +67,9 @@ export default {
   // Account Number, HUBTEL_PREPAID_ID = Disbursement Account Number.
   HUBTEL_API_ID: process.env.HUBTEL_API_ID,
   HUBTEL_API_KEY: process.env.HUBTEL_API_KEY,
+  // P1-MON-HUB (CD-116): optional, `sandbox` or `production` (default). Read
+  // through `hubtelEnv()` in utils/hubtel.ts, which builds every Hubtel URL.
+  HUBTEL_ENV: process.env.HUBTEL_ENV,
   aws,
   admin_credentials,
 };

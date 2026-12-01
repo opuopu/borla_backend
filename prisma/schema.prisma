@@ -519,6 +519,7 @@ model Transaction {
   riderSharePesewas   Int?
   currency            String?         @default("GHS")
   lastCheckedAt       DateTime? // P0-MONEY-5: last Hubtel status check (reconcile rotates by it)
+  failedAt            DateTime? // P1-MON-HUB: when a payout (WITHDRAWAL / BONUS) was marked failed; start of the late-success re-check window
   type                TransactionType
   status              String          @default("pending") // pending, success, failed
   clientReference     String          @unique
@@ -1502,6 +1503,16 @@ model Refund {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
   completedAt       DateTime?
+  // P1-MON-HUB: when the Send Money payout was claimed for sending (window of
+  // the late-success re-check) and the last provider status check (rotation).
+  providerSentAt    DateTime?
+  lastCheckedAt     DateTime?
+  // P1-MON-HUB: reference of a hand payment (mark-paid). A Send Money (RFD)
+  // providerReference is kept, so a late Hubtel payment is still found.
+  manualReference   String?
+  // true = paid by hand after a Send Money attempt: the RFD reference is still
+  // re-checked; false once Hubtel is seen to have paid it too (Finance case).
+  handPaidRecheck   Boolean?
 
   @@index([status, createdAt])
   @@index([bookingId])
