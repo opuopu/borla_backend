@@ -503,10 +503,9 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
 /**
  * processRefund
- * Hubtel Refund API. P1-MON-HUB (CD-116): NOT one of our allowed Hubtel
- * products. It is called only when `refund.provider` is `refundApi` and
- * `refund.providerCallsEnabled` is on; the default refund path is Send
- * Money (refunds/refund.service.ts).
+ * Legacy Hubtel Refund API call. P1-MON-HUB2 (CD-117): no longer used by the
+ * refund queue; the queue calls `requestHubtelRefund`
+ * (payments/hubtel.refundApi.ts), which maps every documented answer.
  * URL: hubtelUrl('refund-api', 'refund/{Hubtel_POS_Sales_ID}/order/{orderId}')
  */
 const processRefund = async (
@@ -840,6 +839,18 @@ const syncTransactionStatus = async (
         data: { description: `${reason}: Hubtel reported ${reported ?? 'no amount'} pesewas, expected ${expected}. Finance to check.` },
       });
       return { success: false, status: reason === 'AMOUNT_MISMATCH' ? 'amount_mismatch' : 'amount_not_confirmed', settlement: null };
+    }
+    // P1-MON-HUB2: the payment method named by the status check (mobilemoney
+    // / card) decides later whether the Refund API can refund this payment.
+    // Stored from this trusted answer only; a failed write changes nothing.
+    const paymentMethod = hubtelData?.paymentMethod ?? hubtelData?.PaymentMethod;
+    if (typeof paymentMethod === 'string' && paymentMethod.trim()) {
+      await prisma.transaction
+        .updateMany({
+          where: { id: txn.id },
+          data: { providerPaymentMethod: paymentMethod.trim().toLowerCase().slice(0, 40) },
+        })
+        .catch(error => console.error('Payment method was not stored:', describeError(error)));
     }
     // `amount` is what the customer paid; Hubtel's fee is `charges` (we net
     // `amountAfterCharges`). The fee is booked as a provider fee expense.

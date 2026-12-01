@@ -155,6 +155,8 @@ export type RefundPaidTwice = {
   manualReference: string | null;
   /** Amount Hubtel names for its payment (may differ from the refund). */
   providerPesewas: number | null;
+  /** `refundApi` = the second payment is a Hubtel Refund API refund of the payment. */
+  via?: 'sendMoney' | 'refundApi';
 };
 
 export const refundPaidTwiceSubject = (providerReference: string) =>
@@ -205,7 +207,9 @@ export const recordRefundPaidTwice = async (p: RefundPaidTwice) => {
       created.id,
       'created',
       null,
-      'This refund was paid by hand and Hubtel later paid the same refund by Send Money. The customer received it twice. Nothing was posted for the second payment. Finance: recover it from the customer or prepare a ledger correction.',
+      p.via === 'refundApi'
+        ? 'This refund was already paid (by hand or by Send Money) and Hubtel later refunded the original payment through its Refund API. The customer received it twice. Nothing was posted for the second payment. Finance: recover it from the customer or prepare a ledger correction.'
+        : 'This refund was paid by hand and Hubtel later paid the same refund by Send Money. The customer received it twice. Nothing was posted for the second payment. Finance: recover it from the customer or prepare a ledger correction.',
       data,
     );
     await audit.record({
@@ -218,7 +222,7 @@ export const recordRefundPaidTwice = async (p: RefundPaidTwice) => {
     });
     await alertPayoutException('REFUND_PAID_TWICE', `refund-twice:${p.refundId}`, {
       title: 'A refund was paid twice',
-      message: `Hubtel paid a refund that Finance had already paid by hand. Case ${created.caseNumber} was opened for Finance.`,
+      message: `Hubtel paid a refund that had already been paid. Case ${created.caseNumber} was opened for Finance.`,
       data: { refundId: p.refundId, amountPesewas: p.amountPesewas, caseId: created.id },
     });
     return { caseId: created.id, created: true };

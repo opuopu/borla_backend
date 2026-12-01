@@ -22,6 +22,7 @@ const MODELS = [
   'refund',
   'supportCase',
   'auditLog',
+  'providerTransfer',
 ] as const;
 
 const DEFAULTS: Record<string, Row> = {

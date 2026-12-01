@@ -11,10 +11,13 @@
 // - Hubtel refund calls only when `refund.providerCallsEnabled` (owner
 //   configures Hubtel later, CD-70); until then Finance pays by hand and
 //   records the provider reference ("mark paid").
-// - P1-MON-HUB (CD-116, PROVISIONAL): the Refund API is not one of Borla's
-//   allowed Hubtel products. `refund.provider` = `sendMoney` (default) pays
-//   the refund by Send Money to the customer's account phone number, with one
-//   fixed reference per refund; `refundApi` keeps the old path.
+// - P1-MON-HUB2 (CD-117): `refund.provider` = `refundApi` (default) sends a
+//   refund through the Hubtel Refund API when it can take it (full amount of a
+//   mobile money payment, at least GHS 1, not older than 45 days, order id
+//   known). Every other refund, and one the Refund API answers 4509 / 4000
+//   for, is paid by Send Money to the customer's account phone number with
+//   one fixed reference per refund (CD-116). `sendMoney` = always Send Money.
+//   The transport never changes which refunds exist or their amounts.
 // Refund ids are deterministic ("refund:<bookingId>:<kind>:<paymentId>"), so
 // the same payment is never refunded twice by the same path.
 import crypto from 'crypto';
@@ -23,6 +26,7 @@ import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
 import config from '../../config';
 import { describeError } from '../../utils/safeLog';
+import { ghsToPesewas } from '../../utils/money';
 import { hubtelDescription, hubtelMsisdn, hubtelReference, momoChannelOfMsisdn, payoutFailureCode, payoutFailureReason } from '../../utils/hubtel';
 import {
   alertDisbursementBalanceLow,
@@ -31,6 +35,8 @@ import {
   payoutAmountMatches,
   sendMoney,
 } from '../payments/hubtel.sendMoney';
+import { BalanceGate, hubtelSetting, isCount, openBalanceGate } from '../payments/hubtel.balance';
+import { isHubtelOrderId, refundApiConfigured, requestHubtelRefund } from '../payments/hubtel.refundApi';
 import { isPayoutChannel } from '../wallets/wallet.constants';
 import { getSetting } from '../settings/settings.service';
 import { ledgerTransaction, reverseJournal, Tx } from '../ledger/ledger.service';
@@ -347,7 +353,41 @@ const rejectRefund = async (id: string, reason: string, actor: { userId: string;
 const HAND_PAYABLE: string[] = [REFUND_STATUS.pendingProvider, REFUND_STATUS.processing, REFUND_STATUS.failed];
 
 /** The row state a hand payment was checked against (guards the final update). */
-type SeenRefund = { status: string; providerReference: string | null };
+type SeenRefund = { status: string; providerReference: string | null; refundApiAsked?: boolean };
+
+/**
+ * P1-MON-HUB2 (review): true when the Hubtel Refund API was asked for this
+ * refund (it may still carry it out, whatever happened to the row since).
+ * Rows written before `refundApiOrderId` existed keep the order id as their
+ * provider reference.
+ */
+const refundApiAsked = (r: { refundApiOrderId?: string | null; providerRoute?: string | null; providerReference?: string | null }) =>
+  Boolean(r.refundApiOrderId) || (r.providerRoute === 'refundApi' && Boolean(r.providerReference));
+
+/**
+ * The original payment's Transaction Status Check, for a refund. `status` is
+ * Hubtel's word (`Paid`, `Refunded`, ...; '' = no usable answer).
+ * `amountPesewas`: undefined = Hubtel named no amount, null = unreadable.
+ * Throws when Hubtel cannot be reached.
+ */
+const readPaymentStatus = async (transactionId: string | null | undefined) => {
+  if (!transactionId) return { status: '', amountPesewas: undefined };
+  const txn = await prisma.transaction.findUnique({ where: { id: transactionId } });
+  if (!txn) return { status: '', amountPesewas: undefined };
+  const { fetchCollectionStatus } = await import('../payments/payment.service');
+  const data = await fetchCollectionStatus(txn.clientReference);
+  const raw = data?.amount ?? data?.Amount;
+  let amountPesewas: number | null | undefined;
+  if (raw === undefined || raw === null || raw === '') amountPesewas = undefined;
+  else {
+    try {
+      amountPesewas = ghsToPesewas(raw as number | string);
+    } catch {
+      amountPesewas = null; // never rounded or guessed: a mismatch
+    }
+  }
+  return { status: String(data?.status ?? ''), amountPesewas };
+};
 
 /**
  * P1-MON-HUB (review): before a hand payment of a refund that has a Send Money
@@ -365,9 +405,58 @@ type SeenRefund = { status: string; providerReference: string | null };
 const assertNotPaidByProvider = async (id: string): Promise<SeenRefund> => {
   const r = await prisma.refund.findUnique({ where: { id } });
   if (!r) throw new AppError(httpStatus.NOT_FOUND, 'Refund not found');
-  const seen: SeenRefund = { status: r.status, providerReference: r.providerReference ?? null };
+  const seen: SeenRefund = {
+    status: r.status,
+    providerReference: r.providerReference ?? null,
+    refundApiAsked: refundApiAsked(r),
+  };
   if (!HAND_PAYABLE.includes(r.status)) {
     throw new AppError(httpStatus.CONFLICT, 'Refund is not waiting for payment');
+  }
+  if (seen.refundApiAsked) {
+    // P1-MON-HUB2 (review): the Refund API was asked for this refund, so the
+    // original payment is read first. `Refunded` -> completed from Hubtel's
+    // answer, hand payment refused. A request still open at Hubtel
+    // (`processing`) is never payable by hand; a refused one (`failed`), or
+    // one that fell back to Send Money, only while the payment still reads
+    // `Paid`. No clear answer -> refused.
+    let payment: Awaited<ReturnType<typeof readPaymentStatus>>;
+    try {
+      payment = await readPaymentStatus(r.transactionId);
+    } catch (error) {
+      console.error('Payment status check before a hand payment failed:', describeError(error));
+      throw new AppError(
+        httpStatus.BAD_GATEWAY,
+        'Hubtel did not answer the status check of this payment; the refund was not marked paid. Try again.',
+        '',
+        'PROVIDER_ERROR',
+      );
+    }
+    if (payment.status === 'Refunded') {
+      await completeRefundApiRefund(r, payment.amountPesewas, HAND_PAYABLE);
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'Hubtel has already refunded this payment; do not pay it by hand',
+        '',
+        'REFUND_ALREADY_PAID_BY_PROVIDER',
+      );
+    }
+    if (r.providerRoute === 'refundApi' && r.status === REFUND_STATUS.processing) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'This refund was requested from Hubtel and is still in progress; it cannot be paid by hand yet',
+        '',
+        'REFUND_PAYOUT_PENDING',
+      );
+    }
+    if (payment.status !== 'Paid') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'Hubtel did not clearly say that this payment is still not refunded; it cannot be paid by hand yet. Check the Hubtel statement.',
+        '',
+        'REFUND_PAYOUT_PENDING',
+      );
+    }
   }
   if (!isRefundPayoutReference(r.providerReference)) return seen;
   if (r.status === REFUND_STATUS.pendingProvider) return seen;
@@ -437,6 +526,10 @@ const markPaidInLedger = async (
     // it late, and only that reference finds the payment. The hand payment
     // reference has its own field.
     const sentByProvider = isRefundPayoutReference(seen.providerReference);
+    // P1-MON-HUB2 (review): the same for a Refund API order id. Hubtel can
+    // still carry that refund out, so the payment stays re-checked.
+    const askedRefundApi = seen.refundApiAsked === true;
+    const keepReference = sentByProvider || (askedRefundApi && Boolean(seen.providerReference));
     const { count } = await tx.refund.updateMany({
       // Exactly the state the status check saw. `pending_provider` and a
       // `processing` row without a reference are matched on the status alone
@@ -451,7 +544,9 @@ const markPaidInLedger = async (
         status: REFUND_STATUS.succeeded,
         manualReference,
         completedAt: new Date(),
-        ...(sentByProvider ? { handPaidRecheck: true } : { providerReference: manualReference }),
+        ...(keepReference ? {} : { providerReference: manualReference }),
+        ...(sentByProvider ? { handPaidRecheck: true } : {}),
+        ...(askedRefundApi ? { refundApiRecheck: true } : {}),
       },
     });
     if (count !== 1) {
@@ -477,7 +572,11 @@ const markPaidInLedger = async (
         action: 'refund.marked_paid',
         entityType: 'refund',
         entityId: id,
-        after: { providerReference: manualReference, sendMoneyReference: sentByProvider ? seen.providerReference : null },
+        after: {
+          providerReference: manualReference,
+          sendMoneyReference: sentByProvider ? seen.providerReference : null,
+          refundApiAsked: askedRefundApi,
+        },
       },
       tx,
     );
@@ -519,9 +618,9 @@ const failedRecheckDays = async () => {
 
 const alertRefundAmountMismatch = (r: { id: string; amountPesewas: number }, providerPesewas?: number | null) =>
   alertPayoutException('REFUND_PAYOUT_AMOUNT_MISMATCH', `refund-amount:${r.id}`, {
-    title: 'Hubtel refund payout amount does not match',
+    title: 'Hubtel refund amount does not match',
     message:
-      'Hubtel reports a paid refund payout whose amount is not the refund amount. The refund was not completed; check the Hubtel statement.',
+      'Hubtel reports a refund (or refund payout) whose amount is not the refund amount. The refund was not completed; check the Hubtel statement.',
     data: { refundId: r.id, expectedPesewas: r.amountPesewas, providerPesewas: providerPesewas ?? null },
   });
 
@@ -536,7 +635,7 @@ type RefundRow = {
 
 /** Marks a provider-paid refund succeeded and posts the ledger entry, once. */
 const completeProviderRefund = async (
-  r: Pick<RefundRow, 'id' | 'bookingId' | 'customerId' | 'amountPesewas'>,
+  r: Pick<RefundRow, 'id' | 'bookingId' | 'customerId' | 'amountPesewas'> & { refundApiOrderId?: string | null },
   // allowFailed: a Send Money payout reported failed that Hubtel paid after
   // all (failed -> succeeded only on a confirmed success).
   extra: { providerReference?: string; feePesewas?: number; allowFailed?: boolean } = {},
@@ -553,6 +652,9 @@ const completeProviderRefund = async (
         status: REFUND_STATUS.succeeded,
         completedAt: new Date(),
         ...(extra.providerReference ? { providerReference: extra.providerReference } : {}),
+        // Paid by Send Money after the Refund API was asked (fallback): the
+        // payment is still watched for a late `Refunded`.
+        ...(r.refundApiOrderId ? { refundApiRecheck: true } : {}),
       },
     });
     if (moved.count !== 1) return false;
@@ -567,6 +669,44 @@ const completeProviderRefund = async (
     await tx.booking.updateMany({ where: { id: r.bookingId }, data: { isRefunded: true, refundedAt: new Date() } });
     return true;
   });
+
+/**
+ * P1-MON-HUB2 (review): completes a refund Hubtel carried out through the
+ * Refund API (the payment reads `Refunded`), once, from one of the `from`
+ * statuses. An amount Hubtel names that is not the refund amount completes
+ * nothing and alerts. A row that also has a Send Money reference keeps being
+ * re-checked on it (that payout would be a second payment).
+ */
+const completeRefundApiRefund = async (
+  r: Pick<RefundRow, 'id' | 'bookingId' | 'customerId' | 'amountPesewas'> & { providerReference?: string | null },
+  providerPesewas: number | null | undefined,
+  from: string[],
+) => {
+  if (providerPesewas !== undefined && providerPesewas !== r.amountPesewas) {
+    await alertRefundAmountMismatch(r, providerPesewas);
+    return false;
+  }
+  return ledgerTransaction(async tx => {
+    const moved = await tx.refund.updateMany({
+      where: { id: r.id, status: { in: from } },
+      data: {
+        status: REFUND_STATUS.succeeded,
+        completedAt: new Date(),
+        ...(isRefundPayoutReference(r.providerReference) ? { handPaidRecheck: true } : {}),
+      },
+    });
+    if (moved.count !== 1) return false;
+    await moneyPostings.postRefundPaid(tx, {
+      refundId: r.id,
+      bookingId: r.bookingId,
+      customerId: r.customerId,
+      amountPesewas: r.amountPesewas,
+      actor: { type: 'webhook' },
+    });
+    await tx.booking.updateMany({ where: { id: r.bookingId }, data: { isRefunded: true, refundedAt: new Date() } });
+    return true;
+  });
+};
 
 const failProviderRefund = (id: string, failureReason: string) =>
   prisma.refund.updateMany({
@@ -585,7 +725,7 @@ const failProviderRefund = (id: string, failureReason: string) =>
  * - Only a clear refusal marks it `failed` (Finance pays by hand); an accepted,
  *   duplicate or unknown answer stays `processing` until the status check.
  */
-const sendRefundBySendMoney = async (r: RefundRow) => {
+const sendRefundBySendMoney = async (r: RefundRow, gate?: BalanceGate) => {
   const customer = await prisma.user.findUnique({
     where: { id: r.customerId },
     select: { name: true, phoneNumber: true, payoutChannel: true },
@@ -598,9 +738,17 @@ const sendRefundBySendMoney = async (r: RefundRow) => {
   if (!/^233\d{9}$/.test(msisdn) || !channel || r.amountPesewas <= 0) return false;
 
   const clientReference = refundPayoutReference(r.id);
+  // P1-MON-HUB2: balance pre-check before the claim. Not covered = the refund
+  // stays queued (`pending_provider`) and is tried again on the next run.
+  if (gate && !(await gate.covers(r.amountPesewas, clientReference))) return false;
   const claimed = await prisma.refund.updateMany({
     where: { id: r.id, status: REFUND_STATUS.pendingProvider },
-    data: { status: REFUND_STATUS.processing, providerReference: clientReference, providerSentAt: new Date() },
+    data: {
+      status: REFUND_STATUS.processing,
+      providerReference: clientReference,
+      providerSentAt: new Date(),
+      providerRoute: 'sendMoney',
+    },
   });
   if (claimed.count !== 1) return false;
 
@@ -645,10 +793,159 @@ const sendRefundBySendMoney = async (r: RefundRow) => {
   return true;
 };
 
+// ---- P1-MON-HUB2: Refund API transport with Send Money fallback ----
+
+export const REFUND_API_MIN_PESEWAS = 100; // Hubtel refuses an order under GHS 1 (4000)
+
+type PaymentRow = {
+  id: string;
+  clientReference: string;
+  amountPesewas: number | null;
+  checkoutId: string | null;
+  hubtelId: string | null;
+  providerPaymentMethod: string | null;
+  createdAt: Date | string;
+};
+
+/**
+ * PROVISIONAL: which stored Hubtel id is the Refund API order id. Hubtel named
+ * the CheckoutId (2026-11-14); the docs also say "OrderId or TransactionId".
+ * Setting `refund.api.orderIdSource`: `checkoutId` (default) or
+ * `transactionId` (the status check's transactionId). Both are stored only
+ * from a trusted response, never from a callback.
+ */
+const refundOrderId = (txn: PaymentRow, source: string) => {
+  const id = source === 'transactionId' ? txn.hubtelId : txn.checkoutId;
+  return isHubtelOrderId(id) ? id : null;
+};
+
+/**
+ * The transport of one approved refund. `refundApi` only when Hubtel's Refund
+ * API can take it; the reason of a Send Money choice is returned for logs and
+ * tests. Pure: no I/O.
+ */
+export const chooseRefundRoute = (
+  r: { amountPesewas: number; providerRoute?: string | null },
+  txn: PaymentRow | null,
+  o: { provider: string; orderIdSource: string; maxAgeDays: number; now?: Date },
+): { route: 'refundApi' | 'sendMoney'; reason: string; orderId?: string } => {
+  const viaSendMoney = (reason: string) => ({ route: 'sendMoney' as const, reason });
+  if (o.provider !== 'refundApi') return viaSendMoney('provider_setting');
+  if (r.providerRoute === 'sendMoney') return viaSendMoney('refund_api_refused');
+  if (!txn) return viaSendMoney('no_payment');
+  if (txn.amountPesewas !== r.amountPesewas) return viaSendMoney('partial');
+  if (r.amountPesewas < REFUND_API_MIN_PESEWAS) return viaSendMoney('under_minimum');
+  // Known and not mobile money (card): the Refund API covers mobile money only.
+  const method = String(txn.providerPaymentMethod ?? '').trim().toLowerCase();
+  if (method && method !== 'mobilemoney') return viaSendMoney('not_mobile_money');
+  const ageMs = (o.now ?? new Date()).getTime() - new Date(txn.createdAt).getTime();
+  if (!(ageMs <= o.maxAgeDays * 86_400_000)) return viaSendMoney('too_old');
+  const orderId = refundOrderId(txn, o.orderIdSource);
+  if (!orderId) return viaSendMoney('no_order_id');
+  return { route: 'refundApi', reason: 'eligible', orderId };
+};
+
+/**
+ * Refund API refused it and nothing was refunded: back to the queue, for Send
+ * Money. `refundApiOrderId` stays on the row, so a later `Refunded` on the
+ * payment is still noticed (paid twice: Finance case).
+ */
+const fallBackToSendMoney = (id: string, orderId: string, why: string) =>
+  prisma.refund.updateMany({
+    where: { id, status: REFUND_STATUS.processing, providerReference: orderId },
+    data: {
+      status: REFUND_STATUS.pendingProvider,
+      providerRoute: 'sendMoney',
+      providerReference: null,
+      providerSentAt: null,
+      failureReason: why.slice(0, 300),
+    },
+  });
+
+/**
+ * Asks the Hubtel Refund API for one refund. Returns true when a request was
+ * made. The refund is claimed (pending_provider -> processing, with the order
+ * id as its reference) BEFORE the call and is never asked for twice.
+ * - 0001 / 202 pending, 4515 / 423 already processing, timeout or 5xx: stays
+ *   `processing`; the payment's status check (`Refunded`) completes it.
+ * - 4509 not eligible / 4000 under GHS 1 (a 4000 that does not say so is a
+ *   plain refusal: `failed`, Finance): Hubtel refunded nothing. The payment
+ *   is status-checked first: `Paid` -> Send Money fallback; `Refunded` -> it
+ *   stays `processing` and is completed by the confirmation; no clear answer
+ *   -> `failed` for Finance (never a blind second payout).
+ * - 3000 order not found and any other refusal: `failed`, Finance pays by hand.
+ */
+const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: string) => {
+  const claimed = await prisma.refund.updateMany({
+    where: { id: r.id, status: REFUND_STATUS.pendingProvider },
+    data: {
+      status: REFUND_STATUS.processing,
+      providerReference: orderId,
+      providerSentAt: new Date(),
+      providerRoute: 'refundApi',
+      refundApiOrderId: orderId,
+    },
+  });
+  if (claimed.count !== 1) return false;
+  let asked: Awaited<ReturnType<typeof requestHubtelRefund>>;
+  try {
+    asked = await requestHubtelRefund(orderId, r.amountPesewas);
+  } catch (error) {
+    // Thrown only before anything is sent: back to the queue, same route.
+    console.error('Refund API request was not sent:', describeError(error));
+    await prisma.refund.updateMany({
+      where: { id: r.id, status: REFUND_STATUS.processing, providerReference: orderId },
+      data: { status: REFUND_STATUS.pendingProvider, providerReference: null, providerSentAt: null, refundApiOrderId: null },
+    });
+    return false;
+  }
+  const code = asked.responseCode ?? String(asked.httpStatus ?? 'refused');
+  switch (asked.outcome) {
+    case 'pending':
+    case 'already_processing':
+    case 'unknown':
+      return true;
+    case 'not_eligible':
+    case 'too_small': {
+      let paymentStatus = '';
+      try {
+        const { fetchCollectionStatus } = await import('../payments/payment.service');
+        paymentStatus = String((await fetchCollectionStatus(txn.clientReference))?.status ?? '');
+      } catch (error) {
+        console.error('Payment status check after a Refund API refusal failed:', describeError(error));
+      }
+      if (paymentStatus === 'Refunded') return true; // already refunded at Hubtel; the confirmation completes it
+      if (paymentStatus === 'Paid') {
+        await fallBackToSendMoney(r.id, orderId, `Refund API ${code}: not refundable through the API; paid by Send Money`);
+      } else {
+        await failProviderRefund(
+          r.id,
+          `Refund API ${code}; the payment status could not be confirmed. Pay by hand after checking the Hubtel statement`,
+        );
+      }
+      return true;
+    }
+    case 'not_found':
+      await failProviderRefund(r.id, 'Refund API 3000: Hubtel has no order with this id; pay by hand');
+      return true;
+    default:
+      await failProviderRefund(r.id, `Hubtel refused the refund (${code}); pay by hand`);
+      if (asked.httpStatus === 401 || asked.httpStatus === 403) {
+        await alertPayoutException('HUBTEL_REFUND_API_REFUSED', 'refund-api-access', {
+          title: 'Hubtel Refund API refused our request',
+          message:
+            'The Hubtel Refund API refused a refund request (keys or server address not allowed). Refunds go to Finance for hand payment until this is fixed.',
+          data: { refundId: r.id, httpStatus: asked.httpStatus },
+        });
+      }
+      return true;
+  }
+};
+
 /**
  * Sends approved refunds to Hubtel when enabled. A refund is claimed with a
  * conditional pending_provider -> processing move, so it is sent at most once;
- * an unclear result stays `processing` for Finance to confirm.
+ * an unclear result stays `processing` until a status check decides.
  */
 export const processProviderQueue = async () => {
   if (providerRunning) return { sent: 0 };
@@ -657,6 +954,10 @@ export const processProviderQueue = async () => {
   let sent = 0;
   try {
     const provider = (await getSetting('refund.provider')) as string;
+    const orderIdSource = await hubtelSetting('refund.api.orderIdSource', (v): v is string => typeof v === 'string', 'checkoutId');
+    const maxAgeDays = await hubtelSetting('refund.api.maxAgeDays', isCount, 45);
+    const apiReady = provider === 'refundApi' && refundApiConfigured();
+    const payoutReady = sendMoneyConfigured();
     // Oldest first. More rows are read than are sent, so refunds that cannot
     // be sent (no usable number: Finance pays by hand) never starve later ones.
     const queued = await prisma.refund.findMany({
@@ -664,74 +965,27 @@ export const processProviderQueue = async () => {
       orderBy: { createdAt: 'asc' },
       take: 200,
     });
-    const due = provider === 'refundApi' ? queued.slice(0, PROVIDER_BATCH) : queued;
-    if (provider !== 'refundApi') {
-      // Default (CD-116): Send Money. Any amount can be sent. Nothing is
-      // claimed while the Disbursement account is not configured.
-      if (!(config.HUBTEL_API_ID && config.HUBTEL_API_KEY && config.HUBTEL_PREPAID_ID)) return { sent: 0 };
-      for (const r of due) {
-        if (sent >= PROVIDER_BATCH) break;
-        try {
-          if (await sendRefundBySendMoney(r)) sent++;
-        } catch (error) {
-          console.error('Refund Send Money step failed:', describeError(error));
-        }
-      }
-      return { sent };
-    }
-    // Lazy import: payment.service imports this module through settlement.
-    const { paymentServices } = await import('../payments/payment.service');
-    for (const r of due) {
-      const txn = r.transactionId ? await prisma.transaction.findUnique({ where: { id: r.transactionId } }) : null;
-      // The Hubtel refund API refunds the whole order: only a refund of the
-      // full payment goes automatically; partial ones are paid by Finance.
-      // Hubtel refunds only whole orders of at least GHS 1 (Refund API).
-      if (!txn?.checkoutId || txn.amountPesewas !== r.amountPesewas || r.amountPesewas < 100) continue;
-      const claimed = await prisma.refund.updateMany({
-        where: { id: r.id, status: REFUND_STATUS.pendingProvider },
-        data: { status: REFUND_STATUS.processing },
-      });
-      if (claimed.count !== 1) continue;
-      let res: { responseCode?: string } | null = null;
+    const gate = openBalanceGate();
+    for (const r of queued) {
+      if (sent >= PROVIDER_BATCH) break;
       try {
-        res = (await paymentServices.processRefund(txn.checkoutId, r.reason)) as { responseCode?: string } | null;
-        sent++;
-      } catch (error) {
-        // Only a provider rejection (HTTP 4xx) proves nothing was refunded; a
-        // timeout or 5xx stays `processing` for Finance to confirm.
-        const status = (error as { statusCode?: number; response?: { status?: number } })?.statusCode;
-        if (!status || status >= 500) {
-          console.error('Refund provider outcome unknown:', describeError(error));
-          continue;
+        const txn =
+          apiReady && r.transactionId
+            ? ((await prisma.transaction.findUnique({ where: { id: r.transactionId } })) as PaymentRow | null)
+            : null;
+        const choice = chooseRefundRoute(r, txn, {
+          provider: apiReady ? 'refundApi' : 'sendMoney',
+          orderIdSource,
+          maxAgeDays,
+        });
+        if (choice.route === 'refundApi' && txn && choice.orderId) {
+          if (await sendRefundByRefundApi(r, txn, choice.orderId)) sent++;
+        } else if (payoutReady) {
+          // Nothing is claimed while the Disbursement account is not configured.
+          if (await sendRefundBySendMoney(r, gate)) sent++;
         }
-        await prisma.refund.updateMany({
-          where: { id: r.id, status: REFUND_STATUS.processing },
-          data: { status: REFUND_STATUS.failed, failureReason: (error as Error)?.message?.slice(0, 300) ?? 'Provider error' },
-        });
-        console.error('Refund provider call failed:', describeError(error));
-        continue;
-      }
-      if (res?.responseCode !== '0000') continue; // stays processing; Finance confirms (mark-paid)
-      try {
-        await ledgerTransaction(async tx => {
-          const moved = await tx.refund.updateMany({
-            where: { id: r.id, status: REFUND_STATUS.processing },
-            data: { status: REFUND_STATUS.succeeded, completedAt: new Date(), providerReference: txn.checkoutId },
-          });
-          if (moved.count !== 1) return;
-          await moneyPostings.postRefundPaid(tx, {
-            refundId: r.id,
-            bookingId: r.bookingId,
-            customerId: r.customerId,
-            amountPesewas: r.amountPesewas,
-            actor: { type: 'webhook' },
-          });
-          await tx.booking.updateMany({ where: { id: r.bookingId }, data: { isRefunded: true, refundedAt: new Date() } });
-        });
       } catch (error) {
-        // Paid by the provider but not recorded: stays processing (never
-        // `failed`, which would invite a second payout).
-        console.error('ALERT REFUND_PAID_NOT_RECORDED', { refundId: r.id, error: describeError(error) });
+        console.error('Refund provider step failed:', describeError(error));
       }
     }
   } finally {
@@ -746,7 +1000,11 @@ export const processProviderQueue = async () => {
  * - Send Money refunds (reference `RFD...`, P1-MON-HUB): the Send Money status
  *   check on that reference; `success` completes, `failed` marks it failed.
  * - Refund API refunds: the original payment's Transaction Status Check reads
- *   `Refunded`.
+ *   `Refunded` (and names the refund amount, when it names one). Also for one
+ *   marked failed inside the re-check window.
+ * - Refunds the Refund API was asked for and that were settled another way
+ *   (by hand, Send Money fallback): a late `Refunded` is a second payment,
+ *   reported to Finance (case + alert), never posted.
  * - Refunds paid by hand after a Send Money attempt: a late Hubtel success is
  *   reported to Finance (case + alert), never posted.
  */
@@ -769,7 +1027,8 @@ export const confirmProviderRefunds = async (
   });
   // Send Money refunds marked failed in the last days: Hubtel can pay after a
   // failure report. Only a confirmed success changes them.
-  const days = sendMoneyConfigured() ? await failedRecheckDays() : 0;
+  const windowDays = await failedRecheckDays();
+  const days = sendMoneyConfigured() ? windowDays : 0;
   const lateFailed =
     days > 0
       ? await prisma.refund.findMany({
@@ -828,9 +1087,64 @@ export const confirmProviderRefunds = async (
       console.error('Hand-paid refund status check failed:', describeError(error));
     }
   }
-  const { fetchCollectionStatus } = await import('../payments/payment.service');
+  // P1-MON-HUB2 (review): refunds the Refund API was asked for and that were
+  // then settled another way (by hand, or by Send Money after the fallback).
+  // A payment that later reads `Refunded` is a second payment of the refund.
+  const apiSettled =
+    windowDays > 0
+      ? await prisma.refund.findMany({
+          where: {
+            status: REFUND_STATUS.succeeded,
+            refundApiRecheck: true,
+            completedAt: { gte: new Date(now.getTime() - windowDays * 86_400_000) },
+            ...scope,
+          },
+          orderBy: { lastCheckedAt: 'asc' },
+          take: 10,
+        })
+      : [];
+  for (const r of apiSettled) {
+    await prisma.refund.updateMany({ where: { id: r.id }, data: { lastCheckedAt: now } });
+    try {
+      const payment = await readPaymentStatus(r.transactionId);
+      if (payment.status !== 'Refunded') continue;
+      const recorded = await recordRefundPaidTwice({
+        refundId: r.id,
+        bookingId: r.bookingId,
+        customerId: r.customerId,
+        amountPesewas: r.amountPesewas,
+        providerReference: r.refundApiOrderId ?? r.providerReference ?? r.id,
+        manualReference: r.manualReference ?? null,
+        providerPesewas: payment.amountPesewas ?? null,
+        via: 'refundApi',
+      });
+      if (recorded.caseId) {
+        await prisma.refund.updateMany({
+          where: { id: r.id, refundApiRecheck: true },
+          data: { refundApiRecheck: false },
+        });
+      }
+    } catch (error) {
+      console.error('Refund API re-check of a settled refund failed:', describeError(error));
+    }
+  }
+  // Refund API refunds marked failed in the window: Hubtel can still carry
+  // one out. Only a `Refunded` payment changes them.
+  const lateFailedApi =
+    windowDays > 0
+      ? await prisma.refund.findMany({
+          where: {
+            status: REFUND_STATUS.failed,
+            providerRoute: 'refundApi',
+            providerSentAt: { gte: new Date(now.getTime() - windowDays * 86_400_000) },
+            ...scope,
+          },
+          orderBy: { lastCheckedAt: 'asc' },
+          take: 10,
+        })
+      : [];
   let completed = 0;
-  for (const r of [...open, ...lateFailed]) {
+  for (const r of [...open, ...lateFailed, ...lateFailedApi]) {
     const wasFailed = r.status === REFUND_STATUS.failed;
     await prisma.refund.updateMany({ where: { id: r.id }, data: { lastCheckedAt: now } });
     if (isRefundPayoutReference(r.providerReference)) {
@@ -875,33 +1189,37 @@ export const confirmProviderRefunds = async (
       }
       continue;
     }
-    if (wasFailed || !r.transactionId) continue;
-    const txn = await prisma.transaction.findUnique({ where: { id: r.transactionId } });
-    if (!txn) continue;
-    let data: Record<string, unknown> | null = null;
+    if (!r.transactionId) continue;
+    let payment: Awaited<ReturnType<typeof readPaymentStatus>>;
     try {
-      data = await fetchCollectionStatus(txn.clientReference);
+      payment = await readPaymentStatus(r.transactionId);
     } catch (error) {
       console.error('Refund status check failed:', describeError(error));
       continue;
     }
-    if (String(data?.status ?? '') !== 'Refunded') continue;
-    await ledgerTransaction(async tx => {
-      const moved = await tx.refund.updateMany({
-        where: { id: r.id, status: REFUND_STATUS.processing },
-        data: { status: REFUND_STATUS.succeeded, completedAt: new Date() },
-      });
-      if (moved.count !== 1) return;
-      await moneyPostings.postRefundPaid(tx, {
-        refundId: r.id,
-        bookingId: r.bookingId,
-        customerId: r.customerId,
-        amountPesewas: r.amountPesewas,
-        actor: { type: 'webhook' },
-      });
-      await tx.booking.updateMany({ where: { id: r.bookingId }, data: { isRefunded: true, refundedAt: new Date() } });
-    });
-    completed++;
+    if (payment.status !== 'Refunded') {
+      // P1-MON-HUB2: a Refund API refund Hubtel has not carried out a day
+      // after the request is shown to the Founders (never asked for again).
+      if (
+        !wasFailed &&
+        r.providerRoute === 'refundApi' &&
+        Date.now() - new Date(r.providerSentAt ?? r.updatedAt ?? Date.now()).getTime() > 24 * 60 * 60_000
+      ) {
+        await alertPayoutException('REFUND_API_UNCONFIRMED', `refund-api-unconfirmed:${r.id}`, {
+          title: 'A Hubtel refund is not confirmed',
+          message:
+            'A refund requested through the Hubtel Refund API is still not shown as refunded after a day. Check the Hubtel statement before paying it by hand.',
+          data: { refundId: r.id, amountPesewas: r.amountPesewas },
+        }, 24 * 60 * 60_000);
+      }
+      continue;
+    }
+    // The amount Hubtel names (when it names one) must be the refund amount.
+    const from = wasFailed ? [REFUND_STATUS.processing, REFUND_STATUS.failed] : [REFUND_STATUS.processing];
+    if (await completeRefundApiRefund(r, payment.amountPesewas, from)) {
+      completed++;
+      if (wasFailed) console.error('ALERT REFUND_API_SUCCESS_AFTER_FAILED', { refundId: r.id });
+    }
   }
   return { completed };
 };

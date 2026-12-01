@@ -29,14 +29,20 @@ export const pick = (obj: unknown, ...keys: string[]): unknown => {
 // Source: developers.hubtel.com (read 2026-12-01).
 
 export type HubtelEnv = 'sandbox' | 'production';
-export type HubtelService = 'payproxyapi' | 'smp' | 'smrsc' | 'api-txnstatus' | 'refund-api';
+// P1-MON-HUB2 (CD-117): `refund-api` (Refund API), `trnf` (balance query and
+// Collection -> Disbursement transfer) and `rnv` (MoMo wallet verification).
+// Production calls to these three hosts need Borla's server IP on Hubtel's
+// allowlist (403 `4030` otherwise).
+export type HubtelService = 'payproxyapi' | 'smp' | 'smrsc' | 'api-txnstatus' | 'refund-api' | 'trnf' | 'rnv';
 
 /** `HUBTEL_ENV=sandbox` selects Hubtel's sandbox; anything else is production. */
 export const hubtelEnv = (raw: string | undefined = config.HUBTEL_ENV): HubtelEnv =>
   String(raw ?? '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
 
-// Confirmed for all four services, `smp` and `smrsc` included (Hubtel docs,
-// read 2026-12-01).
+// Confirmed for `payproxyapi`, `api-txnstatus`, `smp`, `smrsc` and `refund-api`
+// (the Refund OpenAPI spec names its sandbox server). `trnf` and `rnv` follow
+// the same documented rule (first part of the production host); the testing
+// page does not list them by name (PROVISIONAL, blockers.md "For Hubtel").
 const SANDBOX_BASE = 'https://developers.hubtel.com/sandbox/v1';
 
 /**

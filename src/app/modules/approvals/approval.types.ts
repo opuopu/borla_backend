@@ -77,6 +77,15 @@ export const APPROVAL_TYPES = {
     amountRequired: true,
     thresholdApplies: true,
   }),
+  // P1-MON-HUB2 (CD-117): move money from Borla's Hubtel Collection account to
+  // its Disbursement account. amountPesewas = the transfer; no payload.
+  'provider.transfer': t('Hubtel Collection to Disbursement transfer', 'payouts.manual', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
+  // P1-MON-HUB2: accept a payout wallet whose registered name does not match
+  // the rider (`payout.verification.mode` = enforce). payload: { riderId }.
+  'payout.name_review': t('Payout wallet name mismatch review', 'payouts.manual'),
   'payout.writeoff': t('Bad-debt write-off', 'payouts.writeoff', {
     amountRequired: true,
     founderAlways: true,

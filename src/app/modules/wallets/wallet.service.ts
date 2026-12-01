@@ -13,6 +13,8 @@ import {
   payoutAmountMatches,
   sendMoney,
 } from '../payments/hubtel.sendMoney';
+import { disbursementCovers } from '../payments/hubtel.balance';
+import { checkPayoutWallet } from './payout.verification';
 import { noteRecoveredPayout, recordUnrecoveredPayout } from './payout.incident';
 import {
   formatGhs,
@@ -455,6 +457,16 @@ const requestRiderWithdrawal = async (
   }
   const dayStart = utcDayStart();
 
+  // P1-MON-HUB2: wallet name lookup at the first payout to a number. In the
+  // default `record` mode it never stops a payout. In `enforce` mode a lookup
+  // that gives no answer holds the payout for a name review (fail closed).
+  try {
+    await checkPayoutWallet(user, channel);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    console.error('Payout wallet check failed (not blocking):', describeError(error));
+  }
+
   // 1. Hold: record the pending withdrawal and move the amount from
   //    withdrawable earnings to payout-in-transit in one DB transaction,
   //    before anything is sent (the ledger guard refuses an overdraw). The
@@ -510,6 +522,35 @@ const requestRiderWithdrawal = async (
         throw error;
       }
     });
+  }
+
+  // P1-MON-HUB2: balance pre-check. A Disbursement balance that does not cover
+  // the amount plus the fee estimate only DELAYS the send: the hold stays, the
+  // row is marked queued and the payout sweep sends it (same reference, first
+  // and only send) once the balance covers it. An unreadable balance does not
+  // delay anything.
+  let covered = true;
+  try {
+    covered = await disbursementCovers(amountPesewas, clientReference);
+  } catch (error) {
+    console.error('Balance pre-check failed (sending):', describeError(error));
+  }
+  if (!covered) {
+    // The number and network of this request are stored on the row: the queue
+    // sends only to them (review fix). Known gap (accepted, review LOW 7): if
+    // this write fails the row is pending, not queued and never sent; the
+    // stuck alert shows it and `payout.release` gives the hold back.
+    await prisma.transaction.updateMany({
+      where: { reference: clientReference, status: 'pending' },
+      data: { sendDeferredAt: new Date(), deferredChannel: channel, deferredMsisdn: hubtelMsisdn(user.phoneNumber) },
+    });
+    return {
+      clientReference,
+      status: 'pending',
+      amount,
+      queued: true,
+      message: 'Withdrawal is queued and will be sent shortly',
+    };
   }
 
   // 2. Send (P1-MON-HUB: one client, one classifier for Hubtel's answer).
@@ -674,6 +715,24 @@ const assignBonusToRider = async (
     );
   }
 
+  // P1-MON-HUB2: balance pre-check before anything is written. Nothing is
+  // created and nothing is sent; the same Idempotency-Key works after the
+  // top-up. An unreadable balance does not stop the bonus.
+  let covered = true;
+  try {
+    covered = await disbursementCovers(amountPesewas, clientReference);
+  } catch (error) {
+    console.error('Balance pre-check failed (sending):', describeError(error));
+  }
+  if (!covered) {
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'The Hubtel disbursement balance does not cover this bonus. Nothing was sent; top it up and send again with the same Idempotency-Key.',
+      '',
+      'DISBURSEMENT_BALANCE_LOW',
+    );
+  }
+
   let transactionId: string;
   try {
     const row = await prisma.transaction.create({
@@ -804,6 +863,15 @@ const syncWithdrawalOrBonusStatus = async (
   hint: { callbackResponseCode?: string } = {},
 ) => {
   try {
+    // P1-MON-HUB2: a withdrawal queued by the balance pre-check was never
+    // sent, so Hubtel has nothing to say about it and nothing may settle.
+    const queued = await prisma.transaction.findUnique({
+      where: { reference: clientReference },
+      select: { status: true, sendDeferredAt: true },
+    });
+    if (queued?.status === 'pending' && queued.sendDeferredAt) {
+      return { success: false, status: 'queued', data: undefined };
+    }
     // smrsc answers { ResponseCode: "success" | "0000", Data: { TransactionId,
     // transactionStatus, Fees, ... } } with mixed key casing. The client
     // returns an empty status for any other ResponseCode or reference.

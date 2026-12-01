@@ -433,16 +433,90 @@ export const SETTINGS = {
     default: false,
     source: 'CD-40, CD-70',
   },
-  // P1-MON-HUB (CD-116): the Refund API is not one of Borla's allowed Hubtel
-  // products, so refunds are paid by Send Money unless this is changed.
+  // P1-MON-HUB2 (CD-117): Hubtel allows every API Borla needs, so the Refund
+  // API is the default transport; Send Money stays the fallback (CD-116).
   'refund.provider': {
     description:
-      'How an approved refund is paid when provider calls are on: sendMoney = Hubtel Send Money to the customer account phone number (provisional until Hubtel confirms); refundApi = Hubtel Refund API (not an allowed product today)',
+      'How an approved refund is paid when provider calls are on: refundApi = Hubtel Refund API when it can take the refund (full amount of a mobile money payment, at least GHS 1, inside the age limit), Send Money for every other refund and when the Refund API answers that the order is not eligible; sendMoney = always Hubtel Send Money to the customer account phone number',
     unit: 'text',
     zoneOverridable: false,
     schema: z.enum(['sendMoney', 'refundApi']),
-    default: 'sendMoney',
-    source: 'CD-116 (provisional)',
+    default: 'refundApi',
+    source: 'CD-117',
+  },
+  'refund.api.maxAgeDays': {
+    description:
+      'A payment older than this many days is not sent to the Hubtel Refund API (Hubtel limit: 45 days); its refund is paid by Send Money',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(45),
+    default: 45,
+    source: 'CD-117 (Hubtel Refund API)',
+  },
+  'refund.api.orderIdSource': {
+    description:
+      'Which stored Hubtel id is sent to the Refund API as the order id: checkoutId (from the checkout response) or transactionId (from the payment status check). Provisional until the sandbox test shows which one Hubtel accepts',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['checkoutId', 'transactionId']),
+    default: 'checkoutId',
+    source: 'CD-117 (provisional)',
+  },
+  // P1-MON-HUB2 (CD-117): Disbursement balance pre-check, top-up and wallet
+  // name lookup. None of these changes an amount or a payout rule.
+  'payout.balanceCheck.enabled': {
+    description:
+      'Read the Hubtel Disbursement balance before a withdrawal, bonus or Send Money refund; when it does not cover the amount plus the fee estimate the send waits (the withdrawal hold is kept) and the Founders are alerted. If the balance cannot be read the send goes ahead',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: true,
+    source: 'CD-117',
+  },
+  'payout.balanceCheck.feeBasisPoints': {
+    description:
+      'Fee estimate added to the amount in the balance pre-check, in basis points of the amount (100 = 1%). Provisional: Hubtel has not confirmed its Send Money fee',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(1000),
+    default: 100,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.lowBalanceAlertPesewas': {
+    description:
+      'Alert the Founders when the Hubtel Disbursement balance falls below this amount (0 = no alert)',
+    unit: 'pesewas',
+    zoneOverridable: false,
+    schema: pesewas(100_000_000),
+    default: 20_000,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.autoTopUp': {
+    description:
+      'Provisional, off by default: when queued payouts do not fit the Disbursement balance, the payout sweep may move the shortfall from the Hubtel Collection account without an approval, up to the daily cap. Off = every transfer needs a provider.transfer approval',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: false,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.autoTopUp.dailyCapPesewas': {
+    description:
+      'Most the automatic top-up may move from Collection to Disbursement in one day (0 = nothing)',
+    unit: 'pesewas',
+    zoneOverridable: false,
+    schema: pesewas(1_000_000_000),
+    default: 0,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.verification.mode': {
+    description:
+      'Hubtel wallet name lookup at a rider\'s first payout to a number: off = no lookup; record = store the looked-up name and flag a mismatch for Finance, never stops a payout; enforce = also refuse a number that is not a registered wallet and hold a payout whose wallet name does not match until a payout.name_review approval',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['off', 'record', 'enforce']),
+    default: 'record',
+    source: 'CD-117 (provisional name rule)',
   },
   'hubtel.callbackAllowedIps': {
     description:

@@ -292,8 +292,10 @@ const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
   if (orderId) {
 
     // Find the original transaction using the SalesInvoiceId (orderId)
+    // P1-MON-HUB2: the refund order id is the CheckoutId or the status
+    // check's transactionId (setting `refund.api.orderIdSource`).
     const transaction = await prisma.transaction.findFirst({
-      where: { checkoutId: orderId },
+      where: { OR: [{ checkoutId: orderId }, { hubtelId: orderId }] },
     });
 
     if (!transaction) {
@@ -312,8 +314,9 @@ const handleRefundCallback = catchAsync(async (req: Request, res: Response) => {
     console.log('Refund callback received; confirming with Hubtel', {
       refundId: refund?.id ?? null,
     });
-    // Completed only when the payment's status check reads `Refunded`.
-    if (refund) {
+    // Completed only when the payment's status check reads `Refunded`
+    // (at most one check per order every 10 s from this public route).
+    if (refund && !callbackRecentlyChecked(`refund-order:${orderId}`)) {
       await refundServices
         .confirmProviderRefunds(transaction.id)
         .catch(error => console.error('Refund confirmation failed:', (error as Error)?.name));

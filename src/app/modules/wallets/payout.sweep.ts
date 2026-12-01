@@ -22,7 +22,12 @@ import prisma from '../../shared/prisma';
 import { describeError } from '../../utils/safeLog';
 import type { ApprovalExecutor } from '../approvals/approval.registry';
 import { audit } from '../audit/audit.service';
-import { alertPayoutException, fetchSendMoneyStatus } from '../payments/hubtel.sendMoney';
+import config from '../../config';
+import { hubtelDescription, hubtelMsisdn } from '../../utils/hubtel';
+import { openBalanceGate } from '../payments/hubtel.balance';
+import { alertDisbursementBalanceLow, alertPayoutException, fetchSendMoneyStatus, sendMoney } from '../payments/hubtel.sendMoney';
+import { confirmProviderTransfers, maybeAutoTopUp } from '../payments/hubtel.transfer';
+import { isPayoutChannel } from './wallet.constants';
 import { getSetting } from '../settings/settings.service';
 import { reverseWithdrawal, walletServices, withdrawalPesewasOf } from './wallet.service';
 
@@ -44,9 +49,123 @@ export const stuckAlertMinutes = () => numberSetting('payout.stuckAlertMinutes',
 
 const FINAL = new Set(['success', 'failed']);
 
+/**
+ * P1-MON-HUB2: the one claim of a withdrawal queued by the balance pre-check.
+ * Whoever clears `sendDeferredAt` (the sender below, or the Finance release)
+ * owns the row; the other one finds nothing to claim. So a queued withdrawal
+ * is sent at most once and is never sent after its hold was released.
+ */
+const claimDeferred = async (id: string) =>
+  (
+    await prisma.transaction.updateMany({
+      where: { id, status: 'pending', type: 'WITHDRAWAL', sendDeferredAt: { not: null } },
+      data: { sendDeferredAt: null },
+    })
+  ).count === 1;
+
+/**
+ * Sends withdrawals that were queued because the Disbursement balance did not
+ * cover them, oldest first, while the balance covers them. The reference is
+ * the one the withdrawal was created with (its first and only send). Hubtel's
+ * answer is handled as at request time: a clear refusal gives the hold back,
+ * an unclear answer keeps it until the status check.
+ *
+ * Review fix: the number and network are the ones stored on the row when it
+ * was queued, never the rider's profile at send time. If the rider's number is
+ * no longer that number (or the row has no stored pair), nothing is sent: the
+ * hold stays, the Founders are alerted and Finance decides (`payout.release`
+ * gives the hold back; the rider can then ask again with the new number).
+ */
+export const sendDeferredWithdrawals = async () => {
+  const result = { sent: 0, waiting: 0, held: 0, shortfallPesewas: 0 };
+  const queued = await prisma.transaction.findMany({
+    where: { type: 'WITHDRAWAL', status: 'pending', sendDeferredAt: { not: null } },
+    orderBy: { createdAt: 'asc' },
+    take: 50,
+  });
+  if (!queued.length) return result;
+  const gate = openBalanceGate();
+  for (const t of queued) {
+    const amountPesewas = withdrawalPesewasOf(t);
+    const rider = await prisma.user.findUnique({
+      where: { id: t.userId },
+      select: { name: true, phoneNumber: true },
+    });
+    const msisdn = typeof t.deferredMsisdn === 'string' ? t.deferredMsisdn : '';
+    const channel = t.deferredChannel;
+    if (!/^233\d{9}$/.test(msisdn) || !isPayoutChannel(channel) || hubtelMsisdn(rider?.phoneNumber) !== msisdn) {
+      // Not claimed and not sent; checked before the balance so it reserves nothing.
+      result.held++;
+      await alertPayoutException('QUEUED_PAYOUT_NUMBER_CHANGED', `queued-number:${t.clientReference}`, {
+        title: 'A queued withdrawal was not sent',
+        message:
+          'The rider\'s phone number is no longer the number this queued withdrawal was asked for (or the row has no stored number). It was not sent and the hold is kept. Finance: release the hold with a "payout.release" approval; the rider can then ask again.',
+        data: { clientReference: t.clientReference, riderId: t.userId, amountPesewas },
+      });
+      continue;
+    }
+    if (!(await gate.covers(amountPesewas, t.clientReference))) {
+      result.waiting++;
+      continue;
+    }
+    // Known gap (accepted, review LOW 7): a process that stops between this
+    // claim and the send leaves a pending row that was never sent. The stuck
+    // alert shows it and `payout.release` gives the hold back after Hubtel
+    // answers "no such transaction".
+    if (!(await claimDeferred(t.id))) continue;
+    let sent: Awaited<ReturnType<typeof sendMoney>>;
+    try {
+      sent = await sendMoney({
+        recipientName: rider?.name,
+        msisdn,
+        channel,
+        amountPesewas,
+        callbackUrl: `${config.server_url}/api/v1/wallets/send-callback`,
+        description: hubtelDescription(`Borla Borla rider payout ${rider?.name ?? ''}`),
+        clientReference: t.clientReference,
+      });
+    } catch (error) {
+      // Thrown only before anything is sent.
+      console.error('Queued withdrawal was not sent:', describeError(error));
+      await reverseWithdrawal(t.clientReference, 'Not sent: the payout request could not be built');
+      continue;
+    }
+    result.sent++;
+    if (sent.outcome === 'duplicate') {
+      await walletServices
+        .syncWithdrawalOrBonusStatus(t.clientReference)
+        .catch(error => console.error('Status check after a duplicate answer failed:', describeError(error)));
+    } else if (sent.outcome === 'insufficient_balance') {
+      await reverseWithdrawal(t.clientReference, 'Hubtel 4075: disbursement balance too low');
+      await alertDisbursementBalanceLow(t.clientReference);
+    } else if (sent.outcome === 'not_momo') {
+      await reverseWithdrawal(t.clientReference, 'Hubtel 3050: number not registered for mobile money');
+    } else if (sent.outcome === 'rejected') {
+      await reverseWithdrawal(t.clientReference, `Hubtel refused the payout (${sent.responseCode ?? sent.httpStatus ?? 'refused'})`);
+    }
+    // accepted / unknown: pending; the callback or the status sweep settles it.
+  }
+  result.shortfallPesewas = gate.shortfallPesewas();
+  return result;
+};
+
 export const runPayoutStatusSweep = async (now: Date = new Date()) => {
   const [days, alertMinutes] = await Promise.all([failedRecheckDays(), stuckAlertMinutes()]);
-  const result = { checkedPending: 0, checkedFailed: 0, stuckAlerts: 0 };
+  const result = { checkedPending: 0, checkedFailed: 0, stuckAlerts: 0, deferredSent: 0, deferredWaiting: 0, deferredHeld: 0 };
+
+  // P1-MON-HUB2: transfers first (a completed top-up lets queued payouts go),
+  // then the queued withdrawals, then the optional automatic top-up. None of
+  // these steps may stop the status sweep below.
+  try {
+    await confirmProviderTransfers();
+    const deferred = await sendDeferredWithdrawals();
+    result.deferredSent = deferred.sent;
+    result.deferredWaiting = deferred.waiting;
+    result.deferredHeld = deferred.held;
+    if (deferred.shortfallPesewas > 0) await maybeAutoTopUp(deferred.shortfallPesewas, now);
+  } catch (error) {
+    console.error('Queued payout step failed:', describeError(error));
+  }
 
   const pending = await prisma.transaction.findMany({
     where: {
@@ -64,6 +183,9 @@ export const runPayoutStatusSweep = async (now: Date = new Date()) => {
     const checked = await walletServices.syncWithdrawalOrBonusStatus(t.clientReference);
     result.checkedPending++;
     const ageMs = now.getTime() - new Date(t.createdAt).getTime();
+    // A queued (not yet sent) withdrawal is not stuck: the low-balance alert
+    // already covers it.
+    if (checked.status === 'queued') continue;
     if (!FINAL.has(String(checked.status)) && ageMs >= alertMinutes * 60_000) {
       result.stuckAlerts++;
       await alertPayoutException('PAYOUT_STUCK_PENDING', `stuck:${t.clientReference}`, {
@@ -141,6 +263,32 @@ export const executePayoutRelease: ApprovalExecutor = async ({ request, actor })
       '',
       'PAYOUT_NOT_STUCK_YET',
     );
+  }
+
+  // P1-MON-HUB2: a withdrawal still queued by the balance pre-check was never
+  // sent. Taking the queue claim proves it never will be; the hold goes back
+  // without asking Hubtel (which has no record to give).
+  if (txn.sendDeferredAt && (await claimDeferred(txn.id))) {
+    const back = await reverseWithdrawal(
+      clientReference,
+      `Released by Finance (approval ${request.id}): queued for the disbursement balance, never sent`,
+      {
+        actor: { type: 'staff', id: actor.userId },
+        inTx: tx =>
+          audit.record(
+            {
+              actorId: actor.userId,
+              actorRole: actor.role,
+              action: 'wallet.payout.released',
+              entityType: 'transaction',
+              entityId: txn.id,
+              after: { clientReference, amountPesewas, approvalId: request.id, makerId: request.makerId, neverSent: true },
+            },
+            tx,
+          ),
+      },
+    );
+    return { released: back, status: back ? 'failed' : txn.status, neverSent: true };
   }
 
   // Fresh status check, on the same reference, at execution time.

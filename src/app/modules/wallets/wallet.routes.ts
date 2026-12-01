@@ -8,11 +8,17 @@ import { walletValidations } from './wallet.validation';
 import { noteHubtelCallbackSource } from '../payments/hubtel.callbackSource';
 import { registerApprovalExecutor } from '../approvals/approval.registry';
 import { executePayoutRelease } from './payout.sweep';
+import { executePayoutNameReview } from './payout.verification';
 
 // P1-MON-HUB (review): Finance release of a stuck withdrawal hold. Prepared
 // with POST /approvals (type `payout.release`, payload { clientReference },
 // amountPesewas = the withdrawal amount); maker-checker, no self-approval.
 registerApprovalExecutor('payout.release', executePayoutRelease);
+// P1-MON-HUB2: Finance accepts a payout wallet whose name does not match the
+// rider (only needed when `payout.verification.mode` is `enforce`). Prepared
+// with POST /approvals (type `payout.name_review`, payload { riderId, msisdn,
+// channel }); the approval covers that number + network only.
+registerApprovalExecutor('payout.name_review', executePayoutNameReview);
 
 const router = Router();
 const upload = multer();

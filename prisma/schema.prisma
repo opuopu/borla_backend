@@ -82,6 +82,18 @@ model User {
   profilePictureS3    String?
   phoneNumber         String? // Unique supplied values enforced by partial MongoDB index
   payoutChannel       String? // P1-MON-5: MoMo network for scheduled payouts (mtn-gh, vodafone-gh, tigo-gh)
+  // P1-MON-HUB2: last Hubtel wallet name lookup of the payout number (the
+  // account phone number + payoutChannel). Status: matched, mismatch,
+  // not_registered, error. `payoutNameApprovedMsisdn` = number Finance approved
+  // after a name mismatch (approval type `payout.name_review`).
+  payoutVerifiedMsisdn     String?
+  payoutVerifiedChannel    String?
+  payoutVerifiedName       String?
+  payoutVerifiedAt         DateTime?
+  payoutVerifyStatus       String?
+  payoutNameApprovedMsisdn String?
+  // P1-MON-HUB2 (review): the approval covers the number + network pair.
+  payoutNameApprovedChannel String?
   dateOfBirth         DateTime?
   ghanaCardId         String[]           @default([])
   ghanaCardIdS3       String[]           @default([])
@@ -520,6 +532,17 @@ model Transaction {
   currency            String?         @default("GHS")
   lastCheckedAt       DateTime? // P0-MONEY-5: last Hubtel status check (reconcile rotates by it)
   failedAt            DateTime? // P1-MON-HUB: when a payout (WITHDRAWAL / BONUS) was marked failed; start of the late-success re-check window
+  // P1-MON-HUB2: a withdrawal held but NOT yet sent to Hubtel because the
+  // Disbursement balance did not cover it (set = queued; cleared by the one
+  // claim that sends it or releases it). `deferredChannel` = the MoMo network asked for.
+  sendDeferredAt        DateTime?
+  deferredChannel       String?
+  // P1-MON-HUB2 (review): the number the queued withdrawal was asked for; the
+  // queue sends only to this number, and only while it is still the rider's.
+  deferredMsisdn        String?
+  // P1-MON-HUB2: `paymentMethod` of the collection, from the status check only
+  // (mobilemoney / card); decides whether the Refund API can refund it.
+  providerPaymentMethod String?
   type                TransactionType
   status              String          @default("pending") // pending, success, failed
   clientReference     String          @unique
@@ -1513,10 +1536,44 @@ model Refund {
   // true = paid by hand after a Send Money attempt: the RFD reference is still
   // re-checked; false once Hubtel is seen to have paid it too (Finance case).
   handPaidRecheck   Boolean?
+  // P1-MON-HUB2: how the refund is (or was) sent: refundApi or sendMoney.
+  // `sendMoney` on a queued refund = the Refund API refused it (fallback).
+  providerRoute     String?
+  // P1-MON-HUB2 (review): the order id the Refund API was asked with. Kept
+  // when the refund is then paid another way (Send Money fallback, by hand);
+  // `refundApiRecheck` true = the payment is still re-checked for a late
+  // `Refunded` (a second payment: Finance case), false once the case exists.
+  refundApiOrderId  String?
+  refundApiRecheck  Boolean?
 
   @@index([status, createdAt])
   @@index([bookingId])
   @@map("refunds")
+}
+
+// P1-MON-HUB2: one Hubtel Collection -> Disbursement transfer (a movement
+// between Borla's own Hubtel accounts; no ledger posting). The id is the
+// ClientReference sent to Hubtel, so one approval can never send twice.
+// Status: pending (sent or being sent), success, failed.
+model ProviderTransfer {
+  id                String    @id @map("_id") // "TRF" + 32 hex
+  amountPesewas     Int
+  currency          String    @default("GHS")
+  status            String
+  source            String // manual (approval) or auto (payout.autoTopUp)
+  approvalRequestId String?
+  makerId           String?
+  checkerId         String?
+  hubtelId          String?
+  failureReason     String?
+  sentAt            DateTime?
+  lastCheckedAt     DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@map("provider_transfers")
 }
 
 // P1-DSP-5: disposal trip (disposal-proof.md section 3). One rider carries
