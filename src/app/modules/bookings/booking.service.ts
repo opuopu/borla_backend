@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -171,10 +172,11 @@ const processRiderSearch = async (bookingId: string) => {
     where: {
       id: bookingId,
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: 'active',
       OR: [
         { riderSearchLockUntil: null },
+        { riderSearchLockUntil: { isSet: false } },
         { riderSearchLockUntil: { lt: now } },
       ],
     },
@@ -209,7 +211,7 @@ const processRiderSearch = async (bookingId: string) => {
         {
           id: booking.id,
           status: 'pending',
-          riderId: null,
+          AND: [unset('riderId')],
           riderSearchStatus: 'active',
         },
         {
@@ -415,7 +417,7 @@ const processActiveSearches = async (now: Date) => {
   const bookings = await prisma.booking.findMany({
     where: {
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: 'active',
       OR: [
         { nextRiderSearchAt: { lte: now } },
@@ -672,7 +674,7 @@ const deleteBooking = async (bookingId: string, userId: string) => {
      actor: { type: 'customer', id: userId },
    });
    return tx.booking.delete({
-    where: { id: bookingId, userId, status: 'pending', riderId: null },
+    where: { id: bookingId, userId, status: 'pending', AND: [unset('riderId')] },
     include: {
       user: {
         select: {
@@ -1795,7 +1797,7 @@ const stopRiderSearch = async (bookingId: string, userId: string) => {
       id: bookingId,
       userId,
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: 'active',
     },
     {

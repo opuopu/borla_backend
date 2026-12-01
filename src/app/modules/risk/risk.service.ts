@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -174,7 +175,7 @@ export const raiseSignal = async (signal: RiskSignal) => {
 // (customers have none; same rule as support cases, provisional).
 const zoneWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
-  return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
+  return f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {};
 };
 
 const loadAlert = async (id: string, access: Access) => {
@@ -209,7 +210,7 @@ const listAlerts = async (
     ...(q.assigneeId === 'me'
       ? { assigneeId: access.userId }
       : q.assigneeId === 'none'
-        ? { assigneeId: null }
+        ? { AND: [unset('assigneeId')] }
         : q.assigneeId
           ? { assigneeId: q.assigneeId }
           : {}),

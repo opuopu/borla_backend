@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -376,7 +377,7 @@ const mergeCases = async (input: PairInput, actor: Actor, access: Access) => {
 
   const now = new Date();
   const claim = await prisma.supportCase.updateMany({
-    where: { id: secondary.id, mergedIntoId: null, status: secondary.status },
+    where: { id: secondary.id, AND: [unset('mergedIntoId')], status: secondary.status },
     data: {
       status: 'closed',
       closedAt: now,
@@ -393,7 +394,7 @@ const mergeCases = async (input: PairInput, actor: Actor, access: Access) => {
   // A serious safety case keeps its review rule: the merged case needs a review before it closes.
   const safetyCarry = isSafetyCase(secondary) && secondary.serious;
   const primaryUpdate = await prisma.supportCase.updateMany({
-    where: { id: primary.id, mergedIntoId: null, status: { in: OPEN_STATUSES } },
+    where: { id: primary.id, AND: [unset('mergedIntoId')], status: { in: OPEN_STATUSES } },
     data: {
       ...(newJobs.length ? { bookingIds: { push: newJobs } } : {}),
       ...(newLinks.length ? { linkedCaseIds: { push: newLinks } } : {}),

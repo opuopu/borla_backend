@@ -41,6 +41,7 @@ jest.mock('@app/modules/dispatch/lateRiderTimers', () => ({
   scheduleLateRiderTimer: jest.fn(),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { updateBookingWithEvent } from '@app/modules/jobEvents/jobEvent.service';
 import { onJobExpiredUnassigned } from '@app/modules/dispatch/dispatch.hooks';
@@ -207,7 +208,7 @@ describe('startDueScheduledSearches', () => {
       nextRiderSearchAt: { lte: dispatchStart },
     });
     const [where, data, event] = update.mock.calls[0];
-    expect(where).toEqual({ id: 'a', status: 'pending', riderId: null, riderSearchStatus: 'scheduled' });
+    expect(where).toEqual({ id: 'a', status: 'pending', AND: [unset('riderId')], riderSearchStatus: 'scheduled' });
     expect(data.riderSearchStatus).toBe('active');
     expect(data.riderSearchStartedAt).toEqual(dispatchStart);
     expect(data.riderSearchExpiresAt).toEqual(new Date(dispatchStart.getTime() + VALIDITY));
@@ -274,12 +275,12 @@ describe('MA-5e3: cancelling a held (scheduled) paid job', () => {
     expect(db.booking.findFirst.mock.calls[0][0].where).toMatchObject({
       id: 'j2',
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: { in: ['scheduled', 'paused_review'] },
       userId: 'u1',
     });
     const write = db.booking.updateMany.mock.calls[0][0];
-    expect(write.where).toMatchObject({ riderSearchStatus: 'scheduled', riderId: null });
+    expect(write.where).toMatchObject({ riderSearchStatus: 'scheduled', AND: [unset('riderId')] });
     expect(write.data).toMatchObject({ status: 'cancelled', riderSearchStatus: 'cancelled' });
     expect(write.data.pauseHistory).toBeUndefined();
     expect(refundHook).toHaveBeenCalledTimes(1);

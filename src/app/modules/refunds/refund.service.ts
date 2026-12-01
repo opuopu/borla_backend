@@ -24,6 +24,7 @@ import crypto from 'crypto';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
+import { unset } from '../../utils/unset';
 import config from '../../config';
 import { describeError } from '../../utils/safeLog';
 import { ghsToPesewas } from '../../utils/money';
@@ -303,7 +304,12 @@ const linkApproval = async (id: string, approvalRequestId: string) => {
     if (prev && (prev.status === 'REJECTED' || prev.status === 'CANCELLED')) replaceable = current.approvalRequestId;
   }
   const { count } = await prisma.refund.updateMany({
-    where: { id, status: REFUND_STATUS.pendingApproval, approvalRequestId: replaceable },
+    // No request linked yet (null or never written), or the closed one found above.
+    where: {
+      id,
+      status: REFUND_STATUS.pendingApproval,
+      ...(replaceable ? { approvalRequestId: replaceable } : unset('approvalRequestId')),
+    },
     data: { approvalRequestId },
   });
   if (count !== 1) {

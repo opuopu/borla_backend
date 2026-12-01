@@ -4,6 +4,7 @@
 // alerted at once at any hour. A serious case is resolved or closed only after a
 // CX Supervisor or Operations Manager review. Evidence (messages, attachments,
 // location) of a safety case is kept: `assertEvidenceKept` refuses any delete.
+import { unset } from '../../utils/unset';
 import { maskCase } from './supportCase.masking';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
@@ -157,7 +158,7 @@ export const alertResponders = async (c: {
   serious?: boolean;
 }) => {
   const claim = await prisma.supportCase.updateMany({
-    where: { id: c.id, alertedAt: null },
+    where: { id: c.id, AND: [unset('alertedAt')] },
     data: { alertedAt: new Date() },
   });
   if (claim.count === 0) return 0;
@@ -383,7 +384,7 @@ const review = async (id: string, note: string, actor: Actor, access: Access) =>
   }
   if (c.reviewedAt) return c;
   const res = await prisma.supportCase.updateMany({
-    where: { id, reviewedAt: null },
+    where: { id, AND: [unset('reviewedAt')] },
     data: { reviewedAt: new Date(), reviewedById: actor.userId, reviewNote: note },
   });
   if (res.count === 0) return loadCase(id, access);
@@ -447,7 +448,7 @@ const queue = async (q: QueueQuery, access: Access) => {
         ? { status: { in: ['resolved', 'closed'] } }
         : {}),
     ...(q.serious !== undefined && seesAllCases(access) ? { serious: q.serious } : {}),
-    ...(q.awaitingReview ? { serious: true, reviewedAt: null } : {}),
+    ...(q.awaitingReview ? { serious: true, AND: [unset('reviewedAt')] } : {}),
   };
   const [total, rows, open, awaitingReview, enabled] = await Promise.all([
     prisma.supportCase.count({ where }),
@@ -459,7 +460,7 @@ const queue = async (q: QueueQuery, access: Access) => {
     }),
     prisma.supportCase.count({ where: { ...base, status: { in: OPEN_STATUSES } } }),
     prisma.supportCase.count({
-      where: { ...base, status: { in: OPEN_STATUSES }, serious: true, reviewedAt: null },
+      where: { ...base, status: { in: OPEN_STATUSES }, serious: true, AND: [unset('reviewedAt')] },
     }),
     getSetting('support.emergencyOnCallEnabled' as never).catch(() => false),
   ]);

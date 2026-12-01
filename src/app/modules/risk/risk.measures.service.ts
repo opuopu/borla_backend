@@ -12,6 +12,7 @@
 // measure. Enforcement lives in dispatch (eligibility, go online, accept
 // recheck) and bookings (creation guard); login, appeals, support and
 // withdrawals are untouched.
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -593,7 +594,7 @@ const requestAppealDecision = async (
 
 const zoneWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
-  return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
+  return f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {};
 };
 
 const listMeasures = async (
@@ -686,8 +687,8 @@ export const executeRestrictionReview: Parameters<typeof registerApprovalExecuto
       where: {
         id: m.id,
         status: MEASURE_STATUS.active,
-        confirmedAt: null,
-        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        AND: [unset('confirmedAt')],
+        OR: [{ expiresAt: null }, { expiresAt: { isSet: false } }, { expiresAt: { gt: now } }],
       },
       data: {
         confirmedAt: now,
@@ -879,7 +880,7 @@ export const runMeasureSweep = async (now: Date = new Date()) => {
     where: {
       kind: 'restriction',
       status: MEASURE_STATUS.active,
-      confirmedAt: null,
+      AND: [unset('confirmedAt')],
       expiresAt: { lte: now },
     },
     take: 200,
@@ -889,7 +890,7 @@ export const runMeasureSweep = async (now: Date = new Date()) => {
       const ok = await prisma.$transaction(async tx => {
         // Re-checks "unconfirmed" in the same conditional update that ends it.
         const res = await tx.riskMeasure.updateMany({
-          where: { id: m.id, status: MEASURE_STATUS.active, confirmedAt: null, expiresAt: { lte: now } },
+          where: { id: m.id, status: MEASURE_STATUS.active, AND: [unset('confirmedAt')], expiresAt: { lte: now } },
           data: {
             status: MEASURE_STATUS.expired,
             endedAt: now,
@@ -932,13 +933,13 @@ export const runMeasureSweep = async (now: Date = new Date()) => {
   }
 
   const overdue = await prisma.riskAppeal.findMany({
-    where: { status: APPEAL_STATUS.open, overdueAt: null, dueAt: { lt: now } },
+    where: { status: APPEAL_STATUS.open, AND: [unset('overdueAt')], dueAt: { lt: now } },
     take: 200,
   });
   for (const a of overdue) {
     try {
       const res = await prisma.riskAppeal.updateMany({
-        where: { id: a.id, status: APPEAL_STATUS.open, overdueAt: null },
+        where: { id: a.id, status: APPEAL_STATUS.open, AND: [unset('overdueAt')] },
         data: { overdueAt: now },
       });
       if (res.count !== 1) continue;

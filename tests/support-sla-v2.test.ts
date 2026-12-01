@@ -14,6 +14,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   loadHours: jest.fn().mockResolvedValue({ startMin: 480, endMin: 1200 }),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { notificationService } from '@app/modules/notifications/notification.service';
 import { SETTINGS } from '@app/modules/settings/settings.constants';
@@ -146,7 +147,7 @@ describe('first reply rule', () => {
     db.supportCase.updateMany.mockResolvedValue({ count: 1 });
     expect(await markFirstResponse({ chatId: 'c' }, 'chat', new Date(), { text: 'Hi' })).toBe(1);
     const where = db.supportCase.findMany.mock.calls[0][0].where;
-    expect(where.firstResponseAt).toBeNull();
+    expect(where.AND).toContainEqual(unset('firstResponseAt'));
     expect(where.status.in).toEqual(expect.arrayContaining(['awaiting_internal', 'escalated']));
   });
 });

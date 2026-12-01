@@ -21,6 +21,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   dueFor: jest.fn().mockResolvedValue({}),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { notificationService } from '@app/modules/notifications/notification.service';
 import { getSetting } from '@app/modules/settings/settings.service';
@@ -134,7 +135,7 @@ describe('breach sweep', () => {
     db.supportCase.findMany.mockResolvedValueOnce([overdue]);
     expect(await runFollowUpSweep(NOW)).toBe(1);
     const where = db.supportCase.updateMany.mock.calls[0][0].where;
-    expect(where).toMatchObject({ id: 'c1', followUpBreachedAt: null, followUpDueAt: overdue.followUpDueAt });
+    expect(where).toMatchObject({ id: 'c1', AND: [unset('followUpBreachedAt')], followUpDueAt: overdue.followUpDueAt });
     expect(db.supportCaseEvent.create.mock.calls[0][0].data.kind).toBe('follow_up_breach');
     const calls = (notificationService.createNotificationForUsers as jest.Mock).mock.calls;
     expect(calls.map(c => c[0])).toEqual([['agent1'], ['cxs1']]);
@@ -152,7 +153,7 @@ describe('breach sweep', () => {
     await runFollowUpSweep(NOW);
     const where = db.supportCase.findMany.mock.calls[0][0].where;
     expect(where.followUpDueAt).toEqual({ lte: NOW });
-    expect(where.followUpBreachedAt).toBeNull();
+    expect(where.AND).toContainEqual(unset('followUpBreachedAt'));
     expect(where.status.in).not.toContain('resolved');
   });
 

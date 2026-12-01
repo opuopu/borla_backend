@@ -782,6 +782,7 @@ const syncTransactionStatus = async (
         id: txn.id,
         OR: [
           { lastCheckedAt: null },
+          { lastCheckedAt: { isSet: false } },
           { lastCheckedAt: { lt: new Date(now - CALLBACK_CHECK_COOLDOWN_MS) } },
         ],
       },

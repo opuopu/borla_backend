@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import { randomBytes } from 'node:crypto';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
@@ -215,7 +216,7 @@ const myCase = async (userId: string, id: string) => {
 // (customers have no zone; provisional).
 export const zoneWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
-  return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
+  return f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {};
 };
 
 export const loadCase = async (id: string, access: Access) => {
@@ -244,8 +245,8 @@ const listCases = async (
   const dueSoon = {
     status: { in: OPEN_STATUSES },
     OR: [
-      { firstResponseAt: null, firstResponseDueAt: { gt: now, lte: soon } },
-      { resolvedAt: null, pausedAt: null, resolutionDueAt: { gt: now, lte: soon } },
+      { AND: [unset('firstResponseAt')], firstResponseDueAt: { gt: now, lte: soon } },
+      { AND: [unset('resolvedAt'), unset('pausedAt')], resolutionDueAt: { gt: now, lte: soon } },
     ],
   };
   const slaWhere =
@@ -262,12 +263,14 @@ const listCases = async (
     q.followUpState === 'late'
       ? { ...followUpOpen, OR: [{ followUpBreachedAt: { not: null } }, { followUpDueAt: { lte: now } }] }
       : q.followUpState === 'due_soon'
-        ? { status: { in: OPEN_STATUSES }, followUpBreachedAt: null, followUpDueAt: { gt: now, lte: soon } }
+        ? { status: { in: OPEN_STATUSES }, AND: [unset('followUpBreachedAt')], followUpDueAt: { gt: now, lte: soon } }
         : {};
   // Zone, SLA and follow-up filters each may use OR/AND keys, so they are combined with AND;
   // spreading them would let one overwrite another (the zone scope was lost on `breached`).
   const where = {
-    AND: [zoneWhere(access), slaWhere, followUpWhere].filter((w) => Object.keys(w).length) as object[],
+    AND: [zoneWhere(access), slaWhere, followUpWhere, q.assigneeId === 'none' ? unset('assigneeId') : {}].filter(
+      (w) => Object.keys(w).length,
+    ) as object[],
     ...(q.repeat === true || q.repeat === 'true' ? { repeatAt: { not: null } } : {}),
     ...(q.status ? { status: q.status } : {}),
     ...(q.channel ? { channel: q.channel } : {}),
@@ -277,11 +280,9 @@ const listCases = async (
     ...(q.chatId ? { chatId: q.chatId } : {}),
     ...(q.assigneeId === 'me'
       ? { assigneeId: access.userId }
-      : q.assigneeId === 'none'
-        ? { assigneeId: null }
-        : q.assigneeId
-          ? { assigneeId: q.assigneeId }
-          : {}),
+      : q.assigneeId && q.assigneeId !== 'none'
+        ? { assigneeId: q.assigneeId }
+        : {}),
   };
   const [total, data] = await Promise.all([
     prisma.supportCase.count({ where }),
@@ -415,7 +416,7 @@ export const flagReopenReview = async (c: { id: string; caseNumber: string }, re
   }
   if (reopenCount < threshold) return false;
   const res = await prisma.supportCase.updateMany({
-    where: { id: c.id, reopenReviewAt: null },
+    where: { id: c.id, AND: [unset('reopenReviewAt')] },
     data: { reopenReviewAt: new Date() },
   });
   if (res.count !== 1) return false;

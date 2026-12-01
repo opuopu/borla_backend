@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
@@ -254,7 +255,7 @@ export const processLateRider = async (
   if (t >= eta + warnMs && !booking.lateWarnedAt) {
     const warned = await transactionWithRetry(async tx => {
       const { count } = await tx.booking.updateMany({
-        where: { id: booking.id, status: 'accepted', riderId, lateWarnedAt: null },
+        where: { id: booking.id, status: 'accepted', riderId, AND: [unset('lateWarnedAt')] },
         data: { lateWarnedAt: now },
       });
       if (count !== 1) return false;
@@ -291,7 +292,7 @@ export const processLateRider = async (
 
   if (t >= eta && !booking.etaNotifiedAt) {
     const { count } = await prisma.booking.updateMany({
-      where: { id: booking.id, status: 'accepted', riderId, etaNotifiedAt: null },
+      where: { id: booking.id, status: 'accepted', riderId, AND: [unset('etaNotifiedAt')] },
       data: { etaNotifiedAt: now },
     });
     if (count === 1) {
@@ -818,7 +819,7 @@ export const resumeReassignment = async (
   let newExpiresAt: Date | null = null;
   const resumed = await transactionWithRetry(async tx => {
     const current = await tx.booking.findFirst({
-      where: { id: bookingId, status: 'pending', riderId: null, riderSearchStatus: SEARCH_PAUSED },
+      where: { id: bookingId, status: 'pending', AND: [unset('riderId')], riderSearchStatus: SEARCH_PAUSED },
       select: { resumeCount: true, pauseHistory: true, riderSearchExpiresAt: true },
     });
     if (!current) return false;
@@ -852,7 +853,7 @@ export const resumeReassignment = async (
       where: {
         id: bookingId,
         status: 'pending',
-        riderId: null,
+        AND: [unset('riderId')],
         riderSearchStatus: SEARCH_PAUSED,
       },
       data: {
@@ -920,7 +921,7 @@ const cancelUnassignedJob = async (
       where: {
         id: bookingId,
         status: 'pending',
-        riderId: null,
+        AND: [unset('riderId')],
         riderSearchStatus: { in: searchStatuses },
         ...(actor.type === 'customer' ? { userId: actor.id } : {}),
       },
@@ -942,7 +943,7 @@ const cancelUnassignedJob = async (
       where: {
         id: bookingId,
         status: 'pending',
-        riderId: null,
+        AND: [unset('riderId')],
         riderSearchStatus: current.riderSearchStatus,
       },
       data: {

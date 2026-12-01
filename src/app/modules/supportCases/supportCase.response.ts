@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import prisma from '../../shared/prisma';
 import { CASE_EVENT, OPEN_STATUSES } from './supportCase.constants';
 import { notificationService } from '../notifications/notification.service';
@@ -27,7 +28,7 @@ export const markFirstResponse = async (
     const cases = await prisma.supportCase.findMany({
       where: {
         ...(match.caseId ? { id: match.caseId } : { chatId: match.chatId }),
-        firstResponseAt: null,
+        AND: [unset('firstResponseAt')],
         status: { in: OPEN_STATUSES },
       },
       select: { id: true },
@@ -36,7 +37,7 @@ export const markFirstResponse = async (
     let marked = 0;
     for (const c of cases) {
       const res = await prisma.supportCase.updateMany({
-        where: { id: c.id, firstResponseAt: null },
+        where: { id: c.id, AND: [unset('firstResponseAt')] },
         data: { firstResponseAt: at },
       });
       if (res.count === 1) {

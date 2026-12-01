@@ -364,7 +364,7 @@ describe('job and case links', () => {
 
 describe('case list keeps the zone scope with SLA and follow-up filters', () => {
   const zoneAgent = access(AGENT_PERMS, [Z1]);
-  const zoneScope = { OR: [{ zoneId: expect.anything() }, { zoneId: null }] };
+  const zoneScope = { OR: [{ zoneId: expect.anything() }, { zoneId: null }, { zoneId: { isSet: false } }] };
   it.each([
     [{ slaState: 'breached' }, { OR: [{ firstResponseBreachedAt: { not: null } }, { resolutionBreachedAt: { not: null } }] }],
     [{ slaState: 'due_soon' }, expect.objectContaining({ AND: expect.any(Array) })],

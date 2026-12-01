@@ -1,5 +1,6 @@
 // P2-SUP-14 (CD-90, BB-13): follow-up deadlines (set, clear, breach sweep) and
 // repeat-contact detection. Rules are pure and live in supportCase.followUp.ts.
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -260,7 +261,7 @@ export const runFollowUpSweep = async (now = new Date()) => {
     where: {
       status: { in: OPEN_STATUSES },
       followUpDueAt: { lte: now },
-      followUpBreachedAt: null,
+      AND: [unset('followUpBreachedAt')],
     },
     select: { id: true, caseNumber: true, assigneeId: true, priority: true, followUpDueAt: true },
     take: 200,
@@ -270,7 +271,7 @@ export const runFollowUpSweep = async (now = new Date()) => {
     if (!c.followUpDueAt) continue;
     // Only the follow-up that was read: a reply or a new follow-up in between wins.
     const res = await prisma.supportCase.updateMany({
-      where: { id: c.id, followUpBreachedAt: null, followUpDueAt: c.followUpDueAt, status: { in: OPEN_STATUSES } },
+      where: { id: c.id, AND: [unset('followUpBreachedAt')], followUpDueAt: c.followUpDueAt, status: { in: OPEN_STATUSES } },
       data: { followUpBreachedAt: now },
     });
     if (res.count !== 1) continue;
@@ -317,7 +318,7 @@ export const detectRepeatContact = async (caseId: string, via: 'new' | 'reopen')
   const days = await windowDays();
   const since = new Date(own.createdAt.getTime() - days * 86_400_000);
   const cases = await prisma.supportCase.findMany({
-    where: { requesterId: c.requesterId, mergedIntoId: null },
+    where: { requesterId: c.requesterId, AND: [unset('mergedIntoId')] },
     select: { id: true, caseNumber: true, category: true, bookingId: true, bookingIds: true },
     take: 200,
   });

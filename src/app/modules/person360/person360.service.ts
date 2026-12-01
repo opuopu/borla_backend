@@ -62,7 +62,7 @@ const assertInScope = async (
 
 const zoneScopedWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
-  return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
+  return f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {};
 };
 
 const casesSection = async (access: Access, userId: string) => {

@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
@@ -81,7 +82,7 @@ export const startTrip = async (
   if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
 
   const open = await prisma.disposalTrip.findFirst({
-    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, resumedAt: null },
+    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, AND: [unset('resumedAt')] },
     select: { id: true },
   });
   if (open) {
@@ -180,7 +181,7 @@ export const startTrip = async (
           id: b.id,
           riderId,
           status: 'payment_collected',
-          disposalTripId: null,
+          AND: [unset('disposalTripId')],
         },
         data: {
           status: 'heading_to_station',
@@ -469,7 +470,7 @@ export const resumePickup = async (tripId: string, riderId: string) => {
     completed.push(bookingId);
   }
   await prisma.disposalTrip.updateMany({
-    where: { id: tripId, resumedAt: null },
+    where: { id: tripId, AND: [unset('resumedAt')] },
     data: { resumedAt: new Date() },
   });
   // CD-74: emptying the vehicle at the site clears "vehicle full".
@@ -490,7 +491,7 @@ export const getMyActiveTrip = async (riderId: string) => {
     where: {
       riderId,
       status: { in: [...OPEN_TRIP_STATUSES, TRIP_STATUS.verified] },
-      resumedAt: null,
+      AND: [unset('resumedAt')],
     },
     orderBy: { startedAt: 'desc' },
   });

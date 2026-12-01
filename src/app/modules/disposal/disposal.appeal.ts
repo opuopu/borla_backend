@@ -165,7 +165,7 @@ export const submitAppeal = async (
     where: {
       id: tripId,
       status: { in: [...FLAGGED_STATUSES] },
-      OR: [{ appealedAt: null }, ...(trip.flaggedAt ? [{ appealedAt: { lt: trip.flaggedAt } }] : [])],
+      OR: [{ appealedAt: null }, { appealedAt: { isSet: false } }, ...(trip.flaggedAt ? [{ appealedAt: { lt: trip.flaggedAt } }] : [])],
     },
     data: { appealedAt: now, appealDueAt: dueAt },
   });

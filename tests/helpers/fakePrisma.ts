@@ -4,6 +4,12 @@
 // `{ increment }` updates, create/createMany/upsert, count and `_sum`
 // aggregates. `$transaction(fn)` runs fn on the same client and rolls every
 // table back if fn throws (so a refused hold leaves nothing behind).
+//
+// `createFakePrisma({ strictNull: true })` copies how Prisma treats optional
+// fields on MongoDB: `{ f: null }` matches a stored null only, never a field
+// that was not written; `{ f: { isSet: false } }` matches only the missing
+// field; and `{ increment }` on a missing or null number stays null. Without
+// the option null and missing are the same (the older, lenient behaviour).
  
 type Row = Record<string, any>;
 
@@ -23,6 +29,7 @@ const MODELS = [
   'supportCase',
   'auditLog',
   'providerTransfer',
+  'approvalRequest',
 ] as const;
 
 const DEFAULTS: Record<string, Row> = {
@@ -38,14 +45,18 @@ const isOp = (v: unknown): v is Row =>
 
 const cmp = (a: any, b: any) => (a instanceof Date || b instanceof Date ? +a - +b : a - b);
 
+let strictNull = false;
+
 const matches = (row: Row, where: Row = {}): boolean =>
   Object.entries(where).every(([k, v]) => {
     if (k === 'AND') return (v as Row[]).every(w => matches(row, w));
     if (k === 'OR') return (v as Row[]).some(w => matches(row, w));
     const x = row[k];
-    if (!isOp(v)) return (x ?? null) === (v ?? null);
+    if (!isOp(v)) return strictNull ? x === v : (x ?? null) === (v ?? null);
     return Object.entries(v).every(([op, val]) => {
       switch (op) {
+        case 'isSet':
+          return (x !== undefined) === val;
         case 'not':
           return (x ?? null) !== (val ?? null);
         case 'in':
@@ -70,13 +81,14 @@ const matches = (row: Row, where: Row = {}): boolean =>
 
 const applyData = (row: Row, data: Row) => {
   for (const [k, v] of Object.entries(data)) {
-    if (isOp(v) && 'increment' in v) row[k] = (row[k] ?? 0) + v.increment;
+    if (isOp(v) && 'increment' in v) row[k] = strictNull && row[k] == null ? null : (row[k] ?? 0) + v.increment;
     else if (isOp(v) && 'decrement' in v) row[k] = (row[k] ?? 0) - v.decrement;
     else if (v !== undefined) row[k] = v;
   }
 };
 
-export const createFakePrisma = () => {
+export const createFakePrisma = (options: { strictNull?: boolean } = {}) => {
+  strictNull = !!options.strictNull;
   const tables: Record<string, Row[]> = {};
   for (const m of MODELS) tables[m] = [];
   const client: any = {};
@@ -99,7 +111,7 @@ export const createFakePrisma = () => {
       if (data.reference && rows.some(r => r.reference === data.reference)) {
         throw Object.assign(new Error(`Unique constraint failed on ${m}.reference`), { code: 'P2002' });
       }
-      const row: Row = { ...(DEFAULTS[m] ?? {}), id: data.id ?? newId(), createdAt: new Date() };
+      const row: Row = { ...(strictNull ? {} : (DEFAULTS[m] ?? {})), id: data.id ?? newId(), createdAt: new Date() };
       applyData(row, data);
       rows.push(row);
       return row;
@@ -115,7 +127,10 @@ export const createFakePrisma = () => {
         return withRelations(r, args);
       },
       findFirst: async (args: Row = {}) => {
-        const r = rows.find(x => matches(x, args.where));
+        const hit = rows.filter(x => matches(x, args.where));
+        const [key, dir] = Object.entries((args.orderBy ?? {}) as Row)[0] ?? [];
+        if (key) hit.sort((a, b) => (dir === 'desc' ? cmp(b[key], a[key]) : cmp(a[key], b[key])));
+        const r = hit[0];
         return r ? withRelations(r, args) : null;
       },
       findMany: async (args: Row = {}) => {

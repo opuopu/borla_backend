@@ -1,6 +1,7 @@
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
+import { unsetOr } from '../../utils/unset';
 import {
   EventSource,
   getRequestContext,
@@ -27,6 +28,40 @@ export type JobEventInput = {
 };
 
 /**
+ * First numbered event of a booking whose `eventSeq` was never written. A
+ * booking is created without the field, and an increment of a missing (or
+ * null) number stays null, so the counter is started here: one above the
+ * highest seq already stored (1 for a new booking; older bookings may hold an
+ * event from before the counter worked). The write is conditional on the
+ * counter still being empty, and it runs in the caller's transaction, so two
+ * concurrent first events cannot both take the same seq; the unique index on
+ * (bookingId, seq) is the last guard.
+ */
+const startEventSeq = async (tx: Tx, bookingId: string): Promise<number> => {
+  const last = await tx.jobEvent.findFirst({
+    where: { bookingId },
+    orderBy: { seq: 'desc' },
+    select: { seq: true },
+  });
+  const next = (last?.seq ?? 0) + 1;
+  const { count } = await tx.booking.updateMany({
+    where: { id: bookingId, ...unsetOr('eventSeq', { eventSeq: { lt: 1 } }) },
+    data: { eventSeq: next },
+  });
+  if (count === 1) return next;
+  // Another writer started the counter in between: take the next number.
+  const again = await tx.booking.update({
+    where: { id: bookingId },
+    data: { eventSeq: { increment: 1 } },
+    select: { eventSeq: true },
+  });
+  if (again.eventSeq == null) {
+    throw new AppError(httpStatus.CONFLICT, 'Could not number the job event; try again');
+  }
+  return again.eventSeq;
+};
+
+/**
  * Appends one job_event. Must run inside the transaction that makes the
  * change, so the change and its event commit together. The per-booking
  * sequence is incremented on the booking in the same transaction; two
@@ -40,11 +75,12 @@ export const recordJobEvent = async (tx: Tx, input: JobEventInput) => {
     data: { eventSeq: { increment: 1 } },
     select: { eventSeq: true, jobNumber: true },
   });
+  const seq = booking.eventSeq ?? (await startEventSeq(tx, input.bookingId));
   return tx.jobEvent.create({
     data: {
       bookingId: input.bookingId,
       jobNumber: booking.jobNumber ?? null,
-      seq: booking.eventSeq ?? 1,
+      seq,
       type: input.type,
       fromStatus: input.fromStatus ?? null,
       toStatus: input.toStatus ?? null,

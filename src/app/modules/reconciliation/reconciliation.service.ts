@@ -13,6 +13,7 @@
 // by the approved finance.daily_close request (maker-checker); a closed day is
 // never re-run. Postings found later in a closed day are reported in the next
 // run as LATE_POSTING.
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -609,7 +610,7 @@ const claimRun = async (date: string, opts: Required<RunOptions>) => {
   if (opts.scheduled && existing.finishedAt) return { run: existing, ran: false as const, reason: 'already_ran' };
   const stale = new Date(opts.now.getTime() - RUN_STALE_MS);
   const claimed = await prisma.reconciliationRun.updateMany({
-    where: { id, status: 'open', OR: [{ runningSince: null }, { runningSince: { lt: stale } }] },
+    where: { id, status: 'open', OR: [{ runningSince: null }, { runningSince: { isSet: false } }, { runningSince: { lt: stale } }] },
     data: { runningSince: opts.now, triggeredBy: opts.by },
   });
   if (claimed.count !== 1) {
@@ -1016,7 +1017,7 @@ const prepareClose = async (date: string, body: CloseBody, actor: Actor, access:
   if (staleIds.length) {
     // Conditional again on "approved, not claimed": a retry that started meanwhile wins.
     const res = await prisma.approvalRequest.updateMany({
-      where: { id: { in: staleIds }, status: APPROVAL_STATUS.APPROVED, executionClaimedAt: null },
+      where: { id: { in: staleIds }, status: APPROVAL_STATUS.APPROVED, AND: [unset('executionClaimedAt')] },
       data: { status: APPROVAL_STATUS.CANCELLED, decisionReason: 'Superseded: the day changed after it was prepared and a new close was prepared', decidedAt: now },
     });
     supersededCount = res.count;
@@ -1111,7 +1112,7 @@ export const executeClose = async (ctx: ApprovalExecutorContext) => {
         throw new AppError(httpStatus.CONFLICT, `${n} exception(s) are open; a close with open exceptions needs the override request`);
       }
       const { count } = await tx.reconciliationRun.updateMany({
-        where: { id: run.id, status: 'open', runCount: run.runCount, dirty: false, runningSince: null },
+        where: { id: run.id, status: 'open', runCount: run.runCount, dirty: false, AND: [unset('runningSince')] },
         data: {
           status: 'closed',
           closedAt: new Date(),

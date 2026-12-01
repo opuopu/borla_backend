@@ -35,6 +35,7 @@ jest.mock('@app/modules/approvals/approval.service', () => {
   return { ...actual, approvalServices: { ...actual.approvalServices, createRequest: jest.fn() } };
 });
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { assertCanApprove, approvalServices } from '@app/modules/approvals/approval.service';
 import { notificationService } from '@app/modules/notifications/notification.service';
@@ -155,7 +156,7 @@ describe('restriction expiry and confirmation', () => {
     expect(r.expired).toBe(1);
     const call = db.riskMeasure.updateMany.mock.calls[0][0];
     // The same conditional update that ends it re-checks "unconfirmed".
-    expect(call.where).toMatchObject({ id: MEASURE, status: 'active', confirmedAt: null, expiresAt: { lte: now } });
+    expect(call.where).toMatchObject({ id: MEASURE, status: 'active', AND: [unset('confirmedAt')], expiresAt: { lte: now } });
     expect(call.data).toMatchObject({ status: 'expired', liftReason: 'not_confirmed_in_time' });
     expect(db.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { riskStatus: 'none' } }));
     // Its pending confirmation request is cancelled.
@@ -179,7 +180,7 @@ describe('restriction expiry and confirmation', () => {
     const r = await runMeasureSweep(new Date());
     expect(r.flagged).toBe(1);
     expect(db.riskAppeal.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ overdueAt: null }) }),
+      expect.objectContaining({ where: expect.objectContaining({ AND: [unset('overdueAt')] }) }),
     );
   });
 

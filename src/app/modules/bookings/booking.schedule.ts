@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -229,7 +230,7 @@ export const startDueScheduledSearches = async (
   const due = await prisma.booking.findMany({
     where: {
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: SEARCH_SCHEDULED,
       nextRiderSearchAt: { lte: now },
     },
@@ -277,7 +278,7 @@ const flipToActive = async (
     {
       id: job.id,
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       riderSearchStatus: SEARCH_SCHEDULED,
     },
     {
