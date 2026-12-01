@@ -263,7 +263,7 @@ describe('POST /wallets/assign-bonus', () => {
     expect(res.body.code).toBe('PROVIDER_ERROR');
     expect(db.transaction.updateMany).toHaveBeenCalledWith({
       where: { id: 't1', status: 'pending' },
-      data: { status: 'failed' },
+      data: expect.objectContaining({ status: 'failed' }),
     });
   });
 

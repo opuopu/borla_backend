@@ -465,6 +465,7 @@ describe('governance classes', () => {
       'app.minimumVersion.ios',
       'app.storeUrl.ios',
       'hazard.customerGuidance',
+      'hubtel.callbackAllowedIps',
       'support.duplicate.windowHours',
       'support.email',
       'support.firstResponseTargetMinutes',
