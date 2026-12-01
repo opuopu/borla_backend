@@ -18,6 +18,11 @@ registerApprovalExecutor('refund.manual', async ({ request, actor }) => {
   return refundServices.executeApprovedRefund(refundId, request.id, actor);
 });
 
+// P1-MON-HUB4 (CD-119): two-person close of a "nothing left to refund" refund.
+registerApprovalExecutor('refund.close_confirmed', async ({ request, actor }) =>
+  refundServices.executeCloseConfirmed(request, actor),
+);
+
 const router = Router();
 const staffOf = (req: Request) => ({
   userId: (req.user as { userId: string }).userId,
@@ -127,6 +132,49 @@ router.post(
   catchAsync(async (req, res) =>
     ok(res, 'Refund marked as paid', await refundServices.markPaid(String(req.params.id), req.body.providerReference, staffOf(req))),
   ),
+);
+
+/**
+ * Maker: asks to close a refund Hubtel answered "nothing left to refund" for,
+ * with a Hubtel evidence reference. A second person approves it in /approvals.
+ */
+router.post(
+  '/:id/close-confirmed',
+  requirePermission('refunds:prepare'),
+  validateRequest(refundValidations.closeConfirmedZodSchema),
+  catchAsync(async (req, res) => {
+    const actor = staffOf(req);
+    // The key carries the refund id: one key can never stand for two refunds.
+    const key = `refund-close:${String(req.params.id)}:${req.body.idempotencyKey}`;
+    const refund = await refundServices.prepareCloseConfirmed(String(req.params.id), actor, key);
+    const { request } = await approvalServices.createRequest(
+      {
+        type: 'refund.close_confirmed',
+        payload: {
+          refundId: refund.id,
+          bookingId: refund.bookingId,
+          providerEvidence: req.body.providerEvidence,
+          note: req.body.note,
+        },
+        amountPesewas: refund.amountPesewas,
+        entityType: 'refund',
+        entityId: refund.id,
+        reason: req.body.note,
+        idempotencyKey: key,
+      },
+      actor as never,
+      getAccess(res),
+    );
+    if (request.entityId !== refund.id) {
+      throw new AppError(httpStatus.CONFLICT, 'Idempotency key already used for another refund');
+    }
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Close requested; waiting for approval',
+      data: { refundId: refund.id, approvalRequestId: request.id },
+    });
+  }),
 );
 
 router.post(

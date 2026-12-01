@@ -34,6 +34,17 @@ const markPaidZodSchema = z.object({
   body: z.object({ providerReference: z.string().trim().min(3).max(120) }).strict(),
 });
 
+// P1-MON-HUB4: close of a "nothing left to refund" refund (maker step).
+const closeConfirmedZodSchema = z.object({
+  body: z
+    .object({
+      providerEvidence: z.string().trim().min(3).max(120),
+      note: reason,
+      idempotencyKey: z.string().trim().min(8).max(100),
+    })
+    .strict(),
+});
+
 const rejectZodSchema = z.object({ body: z.object({ reason }).strict() });
 
 export const refundValidations = {
@@ -41,5 +52,6 @@ export const refundValidations = {
   createRefundZodSchema,
   requestApprovalZodSchema,
   markPaidZodSchema,
+  closeConfirmedZodSchema,
   rejectZodSchema,
 };

@@ -18,9 +18,14 @@
 //   for, is paid by Send Money to the customer's account phone number with
 //   one fixed reference per refund (CD-116). `sendMoney` = always Send Money.
 //   The transport never changes which refunds exist or their amounts.
+// - P1-MON-HUB4 (CD-119): a refund the Refund API answered "nothing left to
+//   refund" for and that never reads `Refunded` is closed by two people
+//   (`refund.close_confirmed`) with a Hubtel evidence reference, after a wait
+//   and a fresh status check. See `executeCloseConfirmed`.
 // Refund ids are deterministic ("refund:<bookingId>:<kind>:<paymentId>"), so
 // the same payment is never refunded twice by the same path.
 import crypto from 'crypto';
+import { z } from 'zod';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -43,7 +48,7 @@ import { getSetting } from '../settings/settings.service';
 import { ledgerTransaction, reverseJournal, Tx } from '../ledger/ledger.service';
 import { bookingFundsHeld, bookingPricePesewas, moneyPostings } from '../ledger/ledger.postings';
 import { audit } from '../audit/audit.service';
-import { recordRefundPaidTwice } from '../wallets/payout.incident';
+import { recordRefundCloseRefused, recordRefundPaidTwice } from '../wallets/payout.incident';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
 import { recordJobEvent } from '../jobEvents/jobEvent.service';
 
@@ -58,6 +63,9 @@ export const REFUND_STATUS = {
   failed: 'failed',
   rejected: 'rejected',
 } as const;
+
+/** Text of the stored reason of a "nothing left to refund" answer (4000). */
+export const NOTHING_LEFT_MARKER = 'nothing is left to refund';
 
 const refundId = (bookingId: string, kind: RefundKind, ref: string) => `refund:${bookingId}:${kind}:${ref}`;
 
@@ -963,8 +971,10 @@ const sendRefundByRefundApi = async (r: RefundRow, txn: PaymentRow, orderId: str
       await prisma.refund.updateMany({
         where: { id: r.id, status: REFUND_STATUS.processing, providerReference: orderId },
         data: {
+          // P1-MON-HUB4: start of the wait before a two-person close.
+          nothingLeftAt: new Date(),
           failureReason:
-            `Refund API ${code}: Hubtel says nothing is left to refund on this payment (it may already be refunded). Waiting for the payment status to read Refunded; check the Hubtel statement`.slice(
+            `Refund API ${code}: Hubtel says ${NOTHING_LEFT_MARKER} on this payment (it may already be refunded). Waiting for the payment status to read Refunded; check the Hubtel statement`.slice(
               0,
               300,
             ),
@@ -1307,6 +1317,283 @@ export const confirmProviderRefunds = async (
   return { completed };
 };
 
+// ---- P1-MON-HUB4 (CD-119): two-person close of a "nothing left" refund -----
+
+const CLOSE_TYPE = 'refund.close_confirmed';
+// Payment statuses (lower case) a close may rest on. Hubtel documents `Paid`,
+// `Unpaid` and `Refunded` only; any other word is not understood.
+const CLOSEABLE_PAYMENT_STATUSES = ['unpaid'];
+
+export const closeConfirmedPayloadSchema = z.object({
+  refundId: z.string().min(1).max(200),
+  /** Hubtel support case reference or statement reference. */
+  providerEvidence: z.string().trim().min(3).max(120),
+  note: z.string().trim().min(5).max(500),
+});
+
+type CloseCandidate = {
+  status: string;
+  providerRoute?: string | null;
+  providerReference?: string | null;
+  failureReason?: string | null;
+  nothingLeftAt?: Date | null;
+  providerSentAt?: Date | null;
+};
+
+/**
+ * When Hubtel answered "nothing left to refund" for this refund, or null when
+ * the refund is not waiting on that answer. A row written before
+ * `nothingLeftAt` existed is recognised by its stored reason and counts from
+ * the send (the answer came back in the same call).
+ */
+export const nothingLeftSince = (r: CloseCandidate): Date | null => {
+  if (r.status !== REFUND_STATUS.processing || r.providerRoute !== 'refundApi') return null;
+  if (isRefundPayoutReference(r.providerReference)) return null;
+  const marked = typeof r.failureReason === 'string' && r.failureReason.includes(NOTHING_LEFT_MARKER);
+  if (!marked) return null;
+  const at = r.nothingLeftAt ?? r.providerSentAt ?? null;
+  return at ? new Date(at) : null;
+};
+
+const closeMinWaitHours = async () => {
+  const hours = await hubtelSetting('refund.closeConfirmed.minWaitHours', isCount, 24);
+  return hours >= 1 ? hours : 24;
+};
+
+/** 409 unless the refund waits on "nothing left" and the wait has passed. */
+const assertCloseEligible = async (r: CloseCandidate, now = new Date()) => {
+  const since = nothingLeftSince(r);
+  if (!since) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Only a refund still in progress that Hubtel answered "nothing left to refund" for can be closed this way',
+      '',
+      'REFUND_CLOSE_NOT_ELIGIBLE',
+    );
+  }
+  const hours = await closeMinWaitHours();
+  const allowedAt = new Date(since.getTime() + hours * 3_600_000);
+  if (now.getTime() < allowedAt.getTime()) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `This refund can be closed only ${hours} hours after the Hubtel answer (from ${allowedAt.toISOString()})`,
+      '',
+      'REFUND_CLOSE_WAIT',
+    );
+  }
+};
+
+/**
+ * Maker step: checks the refund may be closed now and that no other close
+ * request is open for it. Returns the refund for the approval request.
+ */
+const prepareCloseConfirmed = async (id: string, maker: { userId: string }, idempotencyKey: string) => {
+  const r = await prisma.refund.findUnique({ where: { id } });
+  if (!r) throw new AppError(httpStatus.NOT_FOUND, 'Refund not found');
+  await assertCloseEligible(r);
+  const open = await prisma.approvalRequest.findFirst({
+    where: { type: CLOSE_TYPE, entityType: 'refund', entityId: id, status: { in: ['PENDING', 'APPROVED'] } },
+  });
+  if (open && !(open.makerId === maker.userId && open.idempotencyKey === idempotencyKey)) {
+    throw new AppError(httpStatus.CONFLICT, 'A close request is already open for this refund', '', 'REFUND_CLOSE_REQUEST_OPEN');
+  }
+  return r;
+};
+
+/**
+ * Executor of an approved `refund.close_confirmed` request. Idempotent on the
+ * request id; the refund is claimed at most once (processing -> succeeded,
+ * no close stored yet) in the transaction that posts the ledger entry.
+ * Hubtel's status of the original payment is read first, every time:
+ * - `Refunded`: completed the normal way (the amount must match).
+ * - `Paid`: refused. Hubtel says the customer still has not been refunded,
+ *   which contradicts "nothing left"; closing could hide a refund that is
+ *   still owed, and a hand payment could pay twice. A Finance case is opened.
+ * - No answer, an answer without a status, or a word Hubtel does not
+ *   document: refused (try again); the close never rests on a check that was
+ *   not made or not understood.
+ * - `Unpaid` (the only other documented status): closed as refunded by the
+ *   provider, with the same ledger entry a completed refund posts, and the
+ *   evidence stored on the row.
+ * Status words are compared without case and outer spaces. The request must
+ * be the one the checker saw: its entity and amount must be this refund's.
+ */
+const executeCloseConfirmed = async (
+  request: {
+    id: string;
+    payload: unknown;
+    makerId: string;
+    entityType?: string | null;
+    entityId?: string | null;
+    amountPesewas?: number | null;
+  },
+  actor: { userId: string; role: string },
+) => {
+  const parsed = closeConfirmedPayloadSchema.safeParse(request.payload);
+  if (!parsed.success) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'payload needs refundId, providerEvidence (3-120 characters) and note');
+  }
+  const { refundId: id, providerEvidence, note } = parsed.data;
+  if (request.makerId === actor.userId) {
+    // Also refused by the approvals module; kept here so the money step never
+    // depends on one guard only.
+    throw new AppError(httpStatus.FORBIDDEN, 'You cannot approve your own request');
+  }
+  const r = await prisma.refund.findUnique({ where: { id } });
+  if (!r) throw new AppError(httpStatus.NOT_FOUND, 'Refund not found');
+  if (r.status === REFUND_STATUS.succeeded) {
+    // Re-run of this request, or completed meanwhile (status check): nothing more.
+    return {
+      refundId: id,
+      status: r.status,
+      outcome: r.closeApprovalId === request.id ? 'closed_by_provider_evidence' : 'already_completed',
+    };
+  }
+  if (request.entityType !== 'refund' || request.entityId !== id || request.amountPesewas !== r.amountPesewas) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This request does not name this refund and its amount; prepare a new close request from the refund',
+      '',
+      'REFUND_CLOSE_REQUEST_MISMATCH',
+    );
+  }
+  await assertCloseEligible(r);
+  const txn = r.transactionId
+    ? await prisma.transaction.findUnique({ where: { id: r.transactionId }, select: { id: true } })
+    : null;
+  if (!txn) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This refund has no payment whose status can be checked',
+      '',
+      'REFUND_CLOSE_NOT_ELIGIBLE',
+    );
+  }
+  let payment: Awaited<ReturnType<typeof readPaymentStatus>>;
+  try {
+    payment = await readPaymentStatus(r.transactionId);
+  } catch (error) {
+    console.error('Payment status check before a refund close failed:', describeError(error));
+    throw new AppError(
+      httpStatus.BAD_GATEWAY,
+      'Hubtel did not answer the status check of this payment; the refund was not closed. Try again.',
+      '',
+      'PROVIDER_ERROR',
+    );
+  }
+  const word = payment.status.trim().toLowerCase();
+  if (word === 'refunded') {
+    const done = await completeRefundApiRefund(r, payment.amountPesewas, [REFUND_STATUS.processing]);
+    if (!done) {
+      const now = await prisma.refund.findUnique({ where: { id }, select: { status: true } });
+      if (now?.status === REFUND_STATUS.succeeded) return { refundId: id, status: now.status, outcome: 'already_completed' };
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'Hubtel reads Refunded with an amount that is not the refund amount; the refund was not closed. Check the Hubtel statement.',
+        '',
+        'REFUND_CLOSE_AMOUNT_MISMATCH',
+      );
+    }
+    await audit.record({
+      actorId: actor.userId,
+      actorRole: actor.role,
+      action: 'refund.close_confirmed.refunded_at_provider',
+      entityType: 'refund',
+      entityId: id,
+      after: { approvalId: request.id, makerId: request.makerId, providerEvidence, paymentStatus: 'Refunded' },
+      reason: note,
+    });
+    return { refundId: id, status: REFUND_STATUS.succeeded, outcome: 'refunded_at_provider' };
+  }
+  if (word === 'paid') {
+    const recorded = await recordRefundCloseRefused({
+      actor,
+      refundId: id,
+      bookingId: r.bookingId,
+      customerId: r.customerId,
+      amountPesewas: r.amountPesewas,
+      approvalId: request.id,
+      providerEvidence,
+    });
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `Hubtel still reads this payment as Paid (not refunded); the refund was not closed.${
+        recorded.caseId ? ' A Finance case was opened.' : ''
+      } Do not pay it by hand before Hubtel explains the difference.`,
+      '',
+      'REFUND_CLOSE_CONTRADICTION',
+    );
+  }
+  if (!CLOSEABLE_PAYMENT_STATUSES.includes(word)) {
+    throw new AppError(
+      httpStatus.BAD_GATEWAY,
+      word
+        ? 'Hubtel gave a payment status that is not understood; the refund was not closed. Check the Hubtel statement and try again.'
+        : 'Hubtel gave no status for this payment; the refund was not closed. Try again.',
+      '',
+      'PROVIDER_ERROR',
+    );
+  }
+  const paymentStatus = payment.status.trim().slice(0, 40);
+  const closed = await ledgerTransaction(async tx => {
+    const moved = await tx.refund.updateMany({
+      // Claimed once: still processing on the Refund API order, no close stored.
+      where: {
+        id,
+        status: REFUND_STATUS.processing,
+        providerRoute: 'refundApi',
+        ...unset('closeApprovalId'),
+      },
+      data: {
+        status: REFUND_STATUS.succeeded,
+        completedAt: new Date(),
+        closeEvidence: providerEvidence,
+        closeNote: note,
+        closeApprovalId: request.id,
+      },
+    });
+    if (moved.count !== 1) return false;
+    await moneyPostings.postRefundPaid(tx, {
+      refundId: id,
+      bookingId: r.bookingId,
+      customerId: r.customerId,
+      amountPesewas: r.amountPesewas,
+      actor: { type: 'staff', id: actor.userId },
+    });
+    await tx.booking.updateMany({ where: { id: r.bookingId }, data: { isRefunded: true, refundedAt: new Date() } });
+    await audit.record(
+      {
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: 'refund.closed_confirmed',
+        entityType: 'refund',
+        entityId: id,
+        before: { status: REFUND_STATUS.processing },
+        after: {
+          status: REFUND_STATUS.succeeded,
+          approvalId: request.id,
+          makerId: request.makerId,
+          providerEvidence,
+          paymentStatus,
+          amountPesewas: r.amountPesewas,
+        },
+        reason: note,
+      },
+      tx,
+    );
+    return true;
+  });
+  const after = await prisma.refund.findUnique({ where: { id }, select: { status: true, closeApprovalId: true } });
+  if (!closed && after?.status !== REFUND_STATUS.succeeded) {
+    throw new AppError(httpStatus.CONFLICT, 'Refund changed a moment ago; check it again', '', 'REFUND_STATE_CHANGED');
+  }
+  return {
+    refundId: id,
+    status: REFUND_STATUS.succeeded,
+    outcome: after?.closeApprovalId === request.id ? 'closed_by_provider_evidence' : 'already_completed',
+  };
+};
+
 const list = async (q: { status?: string; kind?: string; bookingId?: string; page: number; limit: number }) => {
   const where = {
     ...(q.status ? { status: q.status } : {}),
@@ -1335,6 +1622,8 @@ export const refundServices = {
   executeApprovedRefund,
   rejectRefund,
   markPaid,
+  prepareCloseConfirmed,
+  executeCloseConfirmed,
   processProviderQueue,
   confirmProviderRefunds,
   list,

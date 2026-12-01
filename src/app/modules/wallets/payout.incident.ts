@@ -231,3 +231,86 @@ export const recordRefundPaidTwice = async (p: RefundPaidTwice) => {
     return { caseId: null, created: false };
   }
 };
+
+export type RefundCloseRefused = {
+  refundId: string;
+  bookingId: string;
+  customerId: string;
+  amountPesewas: number;
+  approvalId: string;
+  providerEvidence: string;
+  /** The approver whose execution was refused. */
+  actor: { userId: string; role: string };
+};
+
+export const refundCloseRefusedSubject = (refundId: string) =>
+  `Refund close refused, Hubtel still reads Paid: ${refundId}`;
+
+/**
+ * P1-MON-HUB4: an approved close of a "nothing left to refund" refund was
+ * refused because Hubtel's status check still reads the payment as `Paid`.
+ * The two answers contradict each other, so Finance takes it up with Hubtel.
+ * One case per refund, an audit row and a Founder alert; nothing is posted
+ * and the refund does not change. Never throws.
+ */
+export const recordRefundCloseRefused = async (p: RefundCloseRefused) => {
+  const subject = refundCloseRefusedSubject(p.refundId);
+  try {
+    const existing = await prisma.supportCase.findFirst({
+      where: { subject, category: 'payment' },
+      select: { id: true },
+    });
+    if (existing) return { caseId: existing.id, created: false };
+    const { addEvent, initialDue, newCaseNumber } = await import('../supportCases/supportCase.service');
+    const { actor, ...rest } = p;
+    const data = { source: 'refund_close_refused_paid', ...rest };
+    let created: { id: string; caseNumber: string } | null = null;
+    for (let attempt = 1; !created; attempt++) {
+      try {
+        created = await prisma.supportCase.create({
+          data: {
+            ...(await initialDue(new Date(), 'high')),
+            caseNumber: newCaseNumber(),
+            // Internal Finance case: not shown in the customer's own list.
+            requesterId: null,
+            requesterRole: 'user',
+            channel: 'in_app',
+            category: 'payment',
+            priority: 'high',
+            subject,
+            bookingId: p.bookingId,
+          },
+          select: { id: true, caseNumber: true },
+        });
+      } catch (error) {
+        // Case number collision only.
+        if ((error as { code?: string })?.code === 'P2002' && attempt < 3) continue;
+        throw error;
+      }
+    }
+    await addEvent(
+      created.id,
+      'created',
+      null,
+      'The Hubtel Refund API answered that nothing is left to refund on this payment, but the payment status check still reads Paid. An approved close of the refund was refused and nothing was posted. Finance: ask Hubtel which answer is right before the refund is closed or paid by hand (paying by hand now could pay the customer twice).',
+      data,
+    );
+    await audit.record({
+      actorId: actor.userId,
+      actorRole: actor.role,
+      action: 'refund.close_refused',
+      entityType: 'refund',
+      entityId: p.refundId,
+      after: { ...data, caseId: created.id },
+    });
+    await alertPayoutException('REFUND_CLOSE_CONTRADICTION', `refund-close:${p.refundId}`, {
+      title: 'A refund close was refused',
+      message: `Hubtel says nothing is left to refund but still reads the payment as Paid. Case ${created.caseNumber} was opened for Finance.`,
+      data: { refundId: p.refundId, amountPesewas: p.amountPesewas, caseId: created.id },
+    });
+    return { caseId: created.id, created: true };
+  } catch (error) {
+    console.error('ALERT REFUND_CLOSE_REFUSED_NOT_RECORDED', { refundId: p.refundId, error: describeError(error) });
+    return { caseId: null, created: false };
+  }
+};

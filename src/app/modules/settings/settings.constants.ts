@@ -444,6 +444,16 @@ export const SETTINGS = {
     default: 'refundApi',
     source: 'CD-117',
   },
+  // P1-MON-HUB4 (CD-119): two-person close of a "nothing left" refund.
+  'refund.closeConfirmed.minWaitHours': {
+    description:
+      'Hours that must pass after the Hubtel Refund API answered "nothing left to refund" before Finance may ask to close that refund with Hubtel evidence (refund.close_confirmed approval)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(720),
+    default: 24,
+    source: 'CD-119 (owner decision 2026-12-01)',
+  },
   'refund.api.maxAgeDays': {
     description:
       'A payment older than this many days is not sent to the Hubtel Refund API (Hubtel limit: 45 days); its refund is paid by Send Money',

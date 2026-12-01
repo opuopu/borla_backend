@@ -1550,6 +1550,14 @@ model Refund {
   // `Refunded` (a second payment: Finance case), false once the case exists.
   refundApiOrderId  String?
   refundApiRecheck  Boolean?
+  // P1-MON-HUB4: when the Refund API answered "nothing left to refund" (start
+  // of the wait before a two-person close), and the close itself: the Hubtel
+  // support case or statement reference, the note and the approval request
+  // (`refund.close_confirmed`) that closed it. Written once.
+  nothingLeftAt     DateTime?
+  closeEvidence     String?
+  closeNote         String?
+  closeApprovalId   String?
 
   @@index([status, createdAt])
   @@index([bookingId])

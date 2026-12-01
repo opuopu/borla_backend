@@ -32,6 +32,12 @@ const t = (
 
 export const APPROVAL_TYPES = {
   'refund.manual': t('Manual refund', 'refunds', { amountRequired: true, thresholdApplies: true }),
+  // P1-MON-HUB4 (CD-119): close a refund the Hubtel Refund API answered
+  // "nothing left to refund" for and that never reads Refunded. payload:
+  // { refundId, providerEvidence, note }; amountPesewas = the refund amount.
+  'refund.close_confirmed': t('Close of a refund Hubtel has nothing left to refund on', 'refunds', {
+    amountRequired: true,
+  }),
   'ledger.correction': t('Ledger correction (reversal + replacement)', 'ledger.correction', {
     amountRequired: true,
     thresholdApplies: true,
