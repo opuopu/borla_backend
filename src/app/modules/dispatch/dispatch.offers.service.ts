@@ -13,6 +13,7 @@ import {
 } from '../jobEvents/jobEvent.service';
 import { evaluateRidersForJob, TJobForDispatch } from './dispatch.service';
 import { scheduleOfferTimeout } from './offerTimers';
+import { unset } from '../../utils/unset';
 import {
   afterJobExpiredUnassigned,
   announceReassignmentPaused,
@@ -53,6 +54,36 @@ const liveOfferWhere = (now: Date) => ({
   status: OFFER_STATUS.pending,
   expiresAt: { gt: new Date(now.getTime() - OFFER_ACCEPT_GRACE_MS) },
 });
+
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+/** E2E-70: candidates walked inside one offer transaction, at most. */
+const OFFER_WALK_LIMIT = 6;
+/** E2E-70: every candidate is busy and no end time is known: look again. */
+export const BUSY_RIDER_RETRY_MS = 5_000;
+
+/**
+ * E2E-70 (provisional rule): a rider holds at most
+ * `dispatch.maxLiveOffersPerRider` live offers. Called inside the offer
+ * transaction before the offer row is written. The write to the rider
+ * document makes two searches that pick the same rider conflict; the loser
+ * is retried and then counts the winner's offer. Also serialises against an
+ * accept by the same rider (which touches the same field).
+ */
+export const claimRiderOfferSlot = async (
+  tx: Tx,
+  riderId: string,
+  maxLive: number,
+) => {
+  await tx.user.updateMany({
+    where: { id: riderId },
+    data: { riderStateChangedAt: new Date() },
+  });
+  const live = await tx.jobOffer.count({
+    where: { riderId, ...liveOfferWhere(new Date()) },
+  });
+  return live < maxLive;
+};
 
 export type TDispatchJob = TJobForDispatch & {
   jobNumber?: string | null;
@@ -163,10 +194,12 @@ export const createOffersForJob = async (
   const eligible = evaluation.riders.filter(r => r.eligible);
   const zoneId =
     eligible[0]?.zoneId ?? evaluation.riders[0]?.zoneId ?? undefined;
-  const [waveSize, timeoutSeconds] = await Promise.all([
+  const [waveSize, timeoutSeconds, maxLiveSetting] = await Promise.all([
     getSetting('dispatch.offersPerWave', zoneId ?? undefined),
     getSetting('dispatch.offerTimeoutSeconds', zoneId ?? undefined),
+    getSetting('dispatch.maxLiveOffersPerRider'),
   ]);
+  const maxLive = Math.max(1, Number(maxLiveSetting) || 1);
 
   const slots = Number(waveSize) - live.length;
   if (slots <= 0) {
@@ -202,13 +235,38 @@ export const createOffersForJob = async (
         now.getTime() - lastExpired.get(r.riderId)! >= RE_OFFER_COOLDOWN_MS,
     )
     .sort((a, b) => lastExpired.get(a.riderId)! - lastExpired.get(b.riderId)!);
-  const picked = [...fresh, ...retry].slice(0, slots);
+  const wanted = [...fresh, ...retry];
+
+  // E2E-70: riders already holding their limit of live offers (any job) are
+  // passed over, so the job goes to the next eligible rider. This read only
+  // orders the candidates; the guard inside the transaction decides.
+  const heldElsewhere = wanted.length
+    ? await prisma.jobOffer.findMany({
+        where: { riderId: { in: wanted.map(r => r.riderId) }, ...liveOfferWhere(now) },
+        select: { riderId: true, expiresAt: true },
+      })
+    : [];
+  const heldCount = new Map<string, number>();
+  for (const o of heldElsewhere) {
+    heldCount.set(o.riderId, (heldCount.get(o.riderId) ?? 0) + 1);
+  }
+  const candidates = wanted.filter(r => (heldCount.get(r.riderId) ?? 0) < maxLive);
+  const picked = candidates.slice(0, slots);
+  /** Every remaining candidate is busy with another job's offer. */
+  const waitForBusyRider = (): TOfferOutcome => {
+    const ends = [...live, ...heldElsewhere].map(o => o.expiresAt.getTime());
+    return {
+      status: 'waiting',
+      nextCheckAt: new Date(
+        ends.length
+          ? Math.min(...ends) + OFFER_ACCEPT_GRACE_MS
+          : Date.now() + BUSY_RIDER_RETRY_MS,
+      ),
+    };
+  };
 
   if (picked.length === 0) {
-    if (live.length > 0) {
-      const earliest = Math.min(...live.map(o => o.expiresAt.getTime()));
-      return { status: 'waiting', nextCheckAt: new Date(earliest + OFFER_ACCEPT_GRACE_MS) };
-    }
+    if (live.length > 0 || heldElsewhere.length > 0) return waitForBusyRider();
     return {
       status: 'no_candidates',
       nextCheckAt: new Date(now.getTime() + NO_CANDIDATE_RETRY_MS),
@@ -240,7 +298,7 @@ export const createOffersForJob = async (
         id: job.id,
         status: 'pending',
         riderSearchStatus: 'active',
-        OR: [{ riderId: null }, { riderId: { isSet: false } }],
+        AND: [unset('riderId')],
       },
       data: {
         lastRiderSearchAt: now,
@@ -254,8 +312,12 @@ export const createOffersForJob = async (
       },
     });
     if (count !== 1) return null;
-    const offers = [];
-    for (const [i, r] of picked.entries()) {
+    const offers: { id: string; riderId: string; expiresAt: Date }[] = [];
+    for (const r of candidates.slice(0, OFFER_WALK_LIMIT)) {
+      if (offers.length >= slots) break;
+      // E2E-70: atomic per-rider limit; a busy rider is passed over.
+      if (!(await claimRiderOfferSlot(tx, r.riderId, maxLive))) continue;
+      const i = offers.length;
       const offer = await tx.jobOffer.create({
         data: {
           bookingId: job.id,
@@ -291,9 +353,34 @@ export const createOffersForJob = async (
       });
       offers.push(offer);
     }
+    // The first write listed the planned riders; if the guard passed over
+    // one of them, store the riders who were really offered the job.
+    const offered = offers.map(o => o.riderId);
+    if (
+      offered.length !== picked.length ||
+      offered.some((riderId, i) => riderId !== picked[i].riderId)
+    ) {
+      await tx.booking.updateMany({
+        where: { id: job.id, status: 'pending', AND: [unset('riderId')] },
+        data: {
+          notifiedRiderIds: [
+            ...job.notifiedRiderIds,
+            ...offered.filter(riderId => !job.notifiedRiderIds.includes(riderId)),
+          ],
+        },
+      });
+    }
     return offers;
   });
   if (!created) return { status: 'aborted' };
+  // E2E-70: another search offered these riders a job first; this job waits
+  // for the next pass (the caller stores the re-check time and frees the lock).
+  if (created.length === 0) {
+    return {
+      status: 'waiting',
+      nextCheckAt: new Date(Date.now() + BUSY_RIDER_RETRY_MS),
+    };
+  }
 
   // E2E-36: the 30 s (zone setting) count from the send, not from the start
   // of this step. The stamp is taken here, the riders are told at once, and
@@ -400,7 +487,7 @@ export const createOffersForJob = async (
  * the riders whose offers were cancelled (to notify after commit).
  */
 export const acceptOfferInTransaction = async (
-  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  tx: Tx,
   bookingId: string,
   riderId: string,
   now = new Date(),

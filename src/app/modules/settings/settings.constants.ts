@@ -190,6 +190,14 @@ export const SETTINGS = {
     default: 30,
     source: 'MA-5e2 (provisional)',
   },
+  'dispatch.maxLiveOffersPerRider': {
+    description: 'Live offers one rider may hold at the same time (1 = one offer at a time)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(10),
+    default: 1,
+    source: 'E2E-70 (provisional)',
+  },
   'dispatch.offersPerWave': {
     description: 'Riders offered the job at the same time (1 = sequential)',
     unit: 'count',
