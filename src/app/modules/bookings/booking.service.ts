@@ -74,6 +74,7 @@ import {
   releaseRider,
 } from '../dispatch/dispatch.offers.service';
 import { registerOfferTimeoutHandler } from '../dispatch/offerTimers';
+import { searchWaitingJobsAfterResponse } from '../dispatch/dispatch.waiting';
 import { assertLegacyDisposalStepAllowed } from '../disposal/disposal.guard';
 import { registerLateRiderHandler } from '../dispatch/lateRiderTimers';
 import {
@@ -353,7 +354,17 @@ const processRiderSearch = async (bookingId: string) => {
 /** Offer timer (BullMQ or in-process): expire it, then offer to the next rider. */
 const handleOfferTimeout = async (offerId: string) => {
   const bookingId = await expireOffer(offerId);
-  if (bookingId) await processRiderSearch(bookingId);
+  if (!bookingId) return;
+  try {
+    await processRiderSearch(bookingId);
+  } finally {
+    // E2E-70: the rider is free again; jobs that waited for a busy rider are
+    // searched now, not at the next minute pass.
+    const offer = await prisma.jobOffer
+      .findUnique({ where: { id: offerId }, select: { riderId: true } })
+      .catch(() => null);
+    if (offer) searchWaitingJobsAfterResponse([offer.riderId], processRiderSearch);
+  }
 };
 registerOfferTimeoutHandler(handleOfferTimeout);
 
@@ -1776,6 +1787,11 @@ const acceptBooking = async (bookingId: string, riderId: string) => {
       reason: 'taken',
     }),
   );
+  // E2E-70: those riders are free again for jobs that waited for a busy rider.
+  searchWaitingJobsAfterResponse(
+    cancelledOffers.map(o => o.riderId),
+    processRiderSearch,
+  );
 
   // E2E-54: what the rider's answer does not need (the customer's events and
   // the stored notices) no longer holds the response.
@@ -2067,6 +2083,8 @@ const declineBooking = async (
     await processRiderSearch(bookingId).catch(error =>
       console.error('Dispatch after decline failed:', describeError(error)),
     );
+    // E2E-70: this rider can take a job that waited for a busy rider.
+    searchWaitingJobsAfterResponse([callerId], processRiderSearch);
     return { message: 'Offer declined' };
   }
 
