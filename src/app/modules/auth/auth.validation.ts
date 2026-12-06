@@ -151,6 +151,19 @@ const changePasswordZodSchema = z.object({
     }),
 });
 
+const changeTemporaryPasswordZodSchema = z.object({
+  body: z
+    .object({
+      changeToken: z.string().nonempty('Change token is required'),
+      newPassword: newPasswordSchema('New password is required'),
+      confirmPassword: z.string().nonempty('Confirm password is required'),
+    })
+    .refine(data => data.newPassword === data.confirmPassword, {
+      message: "Passwords don't match",
+      path: ['confirmPassword'],
+    }),
+});
+
 const forgotPasswordZodSchema = z.object({
   body: z.object({
     // K32: normalised so the per-email reset limit cannot be dodged by case.
@@ -207,6 +220,7 @@ export const authValidations = {
   signupZodSchema,
   loginZodSchema,
   changePasswordZodSchema,
+  changeTemporaryPasswordZodSchema,
   forgotPasswordZodSchema,
   resetPasswordZodSchema,
   googleAuthZodSchema,

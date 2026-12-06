@@ -16,6 +16,7 @@ import { supportSafetyServices } from './supportCase.safety';
 import { supportQualityServices } from './supportCase.quality';
 import { supportCaseServices } from './supportCase.service';
 import { supportTaskServices } from './supportCase.tasks.service';
+import { supportDepartmentServices } from './supportCase.department.service';
 import { TEAM_PERMISSION } from './supportCase.tasks';
 import { supportTemplateServices } from './supportTemplate.service';
 import { supportCaseValidations as v } from './supportCase.validation';
@@ -296,6 +297,75 @@ router.post(
   }),
 );
 
+// AP-15f (CD-124): department SLA. Fixed paths first so they are not read as a case id.
+router.get(
+  '/department-sla/report',
+  // Report readers (the support report screen) see it too.
+  requirePermission('support.cases:view', 'reports.kpi:view'),
+  validateRequest(v.departmentReportZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, string>;
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Department SLA report retrieved successfully',
+      data: await supportDepartmentServices.report(
+        { from: q.from, to: q.to, department: q.department },
+        getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.get(
+  '/handoffs',
+  requirePermission('support.cases:view'),
+  validateRequest(v.handoffQueueZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, string>;
+    const r = await supportDepartmentServices.queue(
+      {
+        department: q.department,
+        departmentSla: q.departmentSla,
+        page: q.page ? Number(q.page) : undefined,
+        limit: q.limit ? Number(q.limit) : undefined,
+      },
+      getAccess(res),
+    );
+    paged(res, 'Handoffs retrieved successfully', r as never);
+  }),
+);
+
+(['accept', 'resolve', 'cancel'] as const).forEach(action => {
+  router.post(
+    `/handoffs/:handoffId/${action}`,
+    requirePermission('support.cases:do'),
+    validateRequest(v.handoffIdZodSchema),
+    catchAsync(async (req: Request, res: Response) => {
+      sendResponse(res, {
+        statusCode: httpStatus.OK,
+        success: true,
+        message: `Handoff ${action === 'accept' ? 'accepted' : action === 'resolve' ? 'resolved' : 'cancelled'}`,
+        data: await supportDepartmentServices[action](String(req.params.handoffId), actorOf(req), getAccess(res)),
+      });
+    }),
+  );
+});
+
+router.post(
+  '/:id/handoffs',
+  requirePermission('support.cases:do', ...teamPermissions),
+  validateRequest(v.handoffCreateZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: 'Case handed to the department',
+      data: await supportDepartmentServices.handOff(idOf(req), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
 router.get(
   '/:id/tasks',
   requirePermission('support.cases:view'),
@@ -538,6 +608,22 @@ router.post(
       data: await supportAssignServices.manualAssign(
         idOf(req), req.body.assigneeId, req.body.reason, actorOf(req), getAccess(res),
       ),
+    });
+  }),
+);
+
+// CD-93: acknowledge the reopen review. Same people as reassignment (CX Supervisor,
+// Operations Manager); the service checks the profile (403 otherwise).
+router.post(
+  '/:id/reopen-review/ack',
+  requirePermission('support.cases:view'),
+  validateRequest(v.reopenReviewAckZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Reopen review acknowledged',
+      data: await supportCaseServices.acknowledgeReopenReview(idOf(req), req.body?.note, actorOf(req), getAccess(res)),
     });
   }),
 );

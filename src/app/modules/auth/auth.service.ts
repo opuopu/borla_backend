@@ -477,6 +477,74 @@ export const pickPhoneAccount = <T extends { phoneNumber: string | null }>(
   rows[0] ??
   null;
 
+// AP-15e: short-lived token for the forced password change. Its own secret
+// and purpose keep it from working as an access token; `sv` ties it to the
+// temporary password, so it dies the moment the password changes.
+const PASSWORD_CHANGE_TTL_SECONDS = 600;
+const passwordChangeSecret = () =>
+  `${config.jwt_access_secret as string}:pwd-change`;
+const issuePasswordChangeToken = (user: { id: string; password?: string | null }) =>
+  jwt.sign(
+    { userId: user.id, purpose: 'pwd_change', sv: sessionVersionOf(user.password) },
+    passwordChangeSecret(),
+    { expiresIn: PASSWORD_CHANGE_TTL_SECONDS },
+  );
+
+const changeTemporaryPassword = async (
+  payload: { changeToken: string; newPassword: string; confirmPassword: string },
+  req: Request,
+) => {
+  const invalid = () =>
+    new AppError(
+      httpStatus.UNAUTHORIZED,
+      'The password change link expired. Sign in again.',
+      '',
+      'PASSWORD_CHANGE_TOKEN_INVALID',
+    );
+  let decoded: JwtPayload;
+  try {
+    decoded = jwt.verify(payload.changeToken, passwordChangeSecret()) as JwtPayload;
+  } catch {
+    throw invalid();
+  }
+  if (decoded.purpose !== 'pwd_change' || typeof decoded.userId !== 'string') {
+    throw invalid();
+  }
+  const user = await prisma.user.findFirst({
+    where: { id: decoded.userId, isDeleted: false },
+    include: { verification: { select: { status: true } } },
+  });
+  if (!user || !user.mustChangePassword) throw invalid();
+  if (decoded.sv !== sessionVersionOf(user.password)) throw invalid();
+  assertCanSignIn(user);
+  if (payload.newPassword !== payload.confirmPassword) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'New password and confirm password do not match',
+    );
+  }
+  if (await isPasswordMatched(payload.newPassword, user.password as string)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Choose a password different from the temporary one',
+    );
+  }
+  const hashed = await bcrypt.hash(
+    payload.newPassword,
+    Number(config.bcrypt_salt_rounds),
+  );
+  // Guarded on the flag, so a replayed token changes nothing.
+  const done = await prisma.user.updateMany({
+    where: { id: user.id, mustChangePassword: true },
+    data: { password: hashed, mustChangePassword: false, refreshFamilies: [] },
+  });
+  if (done.count !== 1) throw invalid();
+  const fresh = await prisma.user.findUnique({ where: { id: user.id } });
+  if (!fresh) throw invalid();
+  // No 2FA claim: the staff still enrols (or confirms) 2FA after this step.
+  return issueSession(fresh, req, false);
+};
+
 const login = async (payload: ILogin, req: Request) => {
   // Trim input
   if (payload.phoneNumber) {
@@ -545,6 +613,14 @@ const login = async (payload: ILogin, req: Request) => {
 
   assertCanSignIn(user);
 
+  // AP-15e: a temporary password opens no session; only the change step.
+  if (user.mustChangePassword) {
+    return {
+      passwordChangeRequired: true as const,
+      changeToken: issuePasswordChangeToken(user),
+    };
+  }
+
   // P2-SEC-1: a staff user with 2FA on gets a challenge, not tokens.
   if (
     (ADMIN_ROLES as string[]).includes(user.role as string) &&
@@ -578,6 +654,15 @@ export const issueSession = async (
   req: Request,
   mfa: boolean,
 ) => {
+  // AP-15e: no way of signing in skips the forced password change.
+  if ((user as { mustChangePassword?: boolean | null }).mustChangePassword) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Change your temporary password first',
+      '',
+      'PASSWORD_CHANGE_REQUIRED',
+    );
+  }
   // MA-3u: `sv` ties the session to the current password (callers that omit
   // the hash, such as OTP sign-up, get it read here).
   const passwordHash =
@@ -701,6 +786,7 @@ const changePassword = async (
     where: { id },
     data: {
       password: hashedPassword,
+      mustChangePassword: false,
       refreshFamilies: [],
     },
   });
@@ -858,6 +944,7 @@ const resetPassword = async (token: string, payload: IResetPassword) => {
     where: { id: decode?.userId },
     data: {
       password: hashedPassword,
+      mustChangePassword: false, // AP-15e
       refreshFamilies: [], // SEC-FIX-11
       verification: {
         update: {
@@ -1080,6 +1167,7 @@ const registerWithApple = async (payload: IAppleAuth, req: Request) => {
 export const authServices = {
   signup,
   login,
+  changeTemporaryPassword,
   verifyTwoFactorLogin,
   changePassword,
   forgotPassword,

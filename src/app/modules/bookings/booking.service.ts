@@ -67,6 +67,7 @@ import {
 import {
   acceptOfferInTransaction,
   createOffersForJob,
+  TManualOffer,
   declineOffer,
   expireOffer,
   expireOverdueOffers,
@@ -173,7 +174,7 @@ const buildBookingNotificationData = (booking: any) => ({
 
 /** Run one durable rider-search pass. A short database lock prevents two app
  * instances from processing the same booking at the same time. */
-const processRiderSearch = async (bookingId: string) => {
+const processRiderSearch = async (bookingId: string, manual?: TManualOffer) => {
   const now = new Date();
   const lockUntil = new Date(now.getTime() + RIDER_SEARCH_LOCK_MS);
   const lock = await prisma.booking.updateMany({
@@ -294,9 +295,17 @@ const processRiderSearch = async (bookingId: string) => {
       // MA-1z2: before assignment the rider sees the customer's name and photo only.
       user: toCustomerViewForOffer(booking.user),
     };
-    const outcome = await createOffersForJob(booking, riderPayload, now);
+    const outcome = await createOffersForJob(booking, riderPayload, now, manual);
 
     if (outcome.status === 'aborted') return null;
+    if (outcome.status === 'refused') {
+      // AP-15d: a manual offer that was not allowed; the search schedule is untouched.
+      await prisma.booking.updateMany({
+        where: { id: booking.id, status: 'pending', AND: [unset('riderId')] },
+        data: { riderSearchLockUntil: null },
+      });
+      return { offered: 0, status: 'refused' as const, reasons: outcome.reasons };
+    }
     if (outcome.status !== 'offered') {
       // Nobody to offer now (or offers still running): look again later,
       // never beyond the job's expiry.

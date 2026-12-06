@@ -98,6 +98,7 @@ export const AUTH_LIMITED_PATHS = [
   '/api/v1/auth/signup',
   '/api/v1/auth/google',
   '/api/v1/auth/apple',
+  '/api/v1/auth/change-temporary-password',
   '/api/v1/auth/forgot-password',
   '/api/v1/auth/reset-password',
   '/api/v1/otp/verify-otp',

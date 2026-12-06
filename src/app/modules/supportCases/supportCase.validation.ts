@@ -8,6 +8,7 @@ import {
 } from './supportCase.constants';
 import { SLA_STATES } from './supportCase.sla';
 import { TASK_STATUSES, TASK_TYPES, TEAMS } from './supportCase.tasks';
+import { DEPARTMENTS, DEPARTMENT_SLA_STATES } from './supportCase.department';
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id');
 const idParam = z.object({ id: objectId });
@@ -44,6 +45,9 @@ const listCasesZodSchema = z.object({
       channel: z.enum(CASE_CHANNELS).optional(),
       // P2-SUP-14: follow-up lists (late, due soon) and repeat contacts only.
       followUpState: z.enum(['late', 'due_soon']).optional(),
+      // AP-15f (CD-124): department handoff filters.
+      department: z.enum(DEPARTMENTS).optional(),
+      departmentSla: z.enum(DEPARTMENT_SLA_STATES).optional(),
       repeat: z.enum(['true', 'false']).optional(),
       ...listPaging,
     })
@@ -188,6 +192,26 @@ const inboxZodSchema = z.object({
     .passthrough(),
 });
 
+// AP-15f (CD-124)
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
+const handoffCreateZodSchema = z.object({
+  params: idParam,
+  body: z.object({ department: z.enum(DEPARTMENTS), note: z.string().trim().min(3).max(2000).optional() }).strict(),
+});
+const handoffIdZodSchema = z.object({ params: z.object({ handoffId: objectId }) });
+const handoffQueueZodSchema = z.object({
+  query: z
+    .object({
+      department: z.enum(DEPARTMENTS).optional(),
+      departmentSla: z.enum(DEPARTMENT_SLA_STATES).optional(),
+      ...listPaging,
+    })
+    .passthrough(),
+});
+const departmentReportZodSchema = z.object({
+  query: z.object({ from: day.optional(), to: day.optional(), department: z.enum(DEPARTMENTS).optional() }).passthrough(),
+});
+
 // P2-SUP-5
 const taskIdParam = z.object({ taskId: objectId });
 const taskCreateZodSchema = z.object({
@@ -271,6 +295,10 @@ const followUpCancelZodSchema = z.object({
   params: idParam,
   body: z.object({ note: z.string().trim().min(1).max(500).optional() }).strict().optional(),
 });
+const reopenReviewAckZodSchema = z.object({
+  params: idParam,
+  body: z.object({ note: z.string().trim().min(1).max(500).optional() }).strict().optional(),
+});
 const revealPhoneZodSchema = z.object({
   params: idParam,
   body: z.object({ reason: z.string().trim().min(5).max(500), userId: objectId.optional() }).strict(),
@@ -301,6 +329,7 @@ export const supportCaseValidations = {
   revealPhoneZodSchema,
   followUpZodSchema,
   followUpCancelZodSchema,
+  reopenReviewAckZodSchema,
   safetyQueueZodSchema,
   safetyReviewZodSchema,
   safetySeriousZodSchema,
@@ -309,6 +338,10 @@ export const supportCaseValidations = {
   taskCompleteZodSchema,
   taskCancelZodSchema,
   taskQueueZodSchema,
+  handoffCreateZodSchema,
+  handoffIdZodSchema,
+  handoffQueueZodSchema,
+  departmentReportZodSchema,
   emailOutZodSchema,
   callZodSchema,
   inboundEmailZodSchema,

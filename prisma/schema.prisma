@@ -74,6 +74,8 @@ model User {
   name                String
   email               String? // Unique supplied values enforced by partial MongoDB index
   password            String?
+  // AP-15e: set on a staff account created with a temporary password; cleared when the owner sets a new one. Missing = false.
+  mustChangePassword  Boolean?
   status              status             @default(active)
   onlineStatus        onlineStatus       @default(offline)
   role                Role               @default(user)
@@ -1153,6 +1155,9 @@ model SupportCase {
   // breaches kept across reopens, and what an `awaiting` case waits on.
   reopenCount               Int        @default(0)
   reopenReviewAt            DateTime? // flagged for CX Supervisor review (reopenCount reached the threshold)
+  reopenReviewAckAt         DateTime? // last acknowledgement of the reopen review (the flag is cleared then)
+  reopenReviewAckById       String?   @db.ObjectId
+  reopenReviewAckNote       String?
   pastResolutionBreaches    DateTime[] @default([]) // resolution breach times of earlier resolution windows
   waitingOn                 String?   // customer | rider | provider (last awaiting reason; only customer pauses)
   // P2-SUP-11 (CD-90): controlled merge. The secondary is closed with mergedIntoId set;
@@ -1281,6 +1286,40 @@ model SupportCaseTask {
   @@index([caseId, status])
   @@index([status, team])
   @@map("support_case_tasks")
+}
+
+// AP-15f (CD-124): one department handoff of a case. Opened by a team task
+// (taskId set; the task's acknowledge / complete / cancel drive it) or directly
+// for the Support department. Targets are support-hour minutes copied from
+// `sla.department.<dept>.*` at handoff; met / breached is fixed when each step is done.
+model SupportCaseHandoff {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  caseId         String    @db.ObjectId
+  department     String // support | operations | finance | risk | compliance
+  taskId         String?   @db.ObjectId
+  status         String    @default("open") // open | accepted | resolved | cancelled
+  note           String?
+  handedAt       DateTime
+  handedById     String?   @db.ObjectId
+  acceptMinutes  Int
+  resolveMinutes Int
+  acceptDueAt    DateTime
+  resolveDueAt   DateTime
+  acceptedAt     DateTime?
+  acceptedById   String?   @db.ObjectId
+  resolvedAt     DateTime?
+  resolvedById   String?   @db.ObjectId
+  cancelledAt    DateTime?
+  acceptMet      Boolean? // set when accepted
+  resolveMet     Boolean? // set when resolved
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([caseId, status])
+  @@index([department, status, resolveDueAt])
+  @@index([department, handedAt])
+  @@index([taskId])
+  @@map("support_case_handoffs")
 }
 
 // P2-SUP-2: canned replies with {customerName} and {jobNumber} placeholders.

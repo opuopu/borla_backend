@@ -65,6 +65,18 @@ const appealZodSchema = z.object({
 
 const idParamZodSchema = z.object({ params: idParam });
 
+const esgSummaryZodSchema = z.object({
+  query: z
+    .object({
+      from: z.string().datetime({ offset: true }).or(z.string().date()).optional(),
+      to: z.string().datetime({ offset: true }).or(z.string().date()).optional(),
+      zoneId: objectId.optional(),
+      stationId: objectId.optional(),
+      groupBy: z.enum(['day', 'week', 'month']).optional(),
+    })
+    .passthrough(),
+});
+
 const listTripsZodSchema = z.object({
   query: z
     .object({
@@ -113,6 +125,7 @@ export const disposalValidations = {
   appealZodSchema,
   idParamZodSchema,
   listTripsZodSchema,
+  esgSummaryZodSchema,
   verifyZodSchema,
   flagZodSchema,
 };

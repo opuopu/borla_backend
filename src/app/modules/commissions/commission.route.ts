@@ -11,25 +11,25 @@ const upload = multer();
 
 router.get(
   '/',
-  auth(USER_ROLE.admin),
+  auth(USER_ROLE.admin, USER_ROLE.super_admin),
   commissionControllers.getCurrentCommissionRate,
 );
 router.post(
   '/',
-  auth(USER_ROLE.admin),
+  auth(USER_ROLE.admin, USER_ROLE.super_admin),
   upload.none(),
   validateRequest(commissionValidations.commissionRateZodSchema),
   commissionControllers.setCommissionRate,
 );
 router.patch(
   '/',
-  auth(USER_ROLE.admin),
+  auth(USER_ROLE.admin, USER_ROLE.super_admin),
   validateRequest(commissionValidations.commissionRateZodSchema),
   commissionControllers.updateCommissionRate,
 );
 router.delete(
   '/',
-  auth(USER_ROLE.admin),
+  auth(USER_ROLE.admin, USER_ROLE.super_admin),
   commissionControllers.deleteCommissionRate,
 );
 

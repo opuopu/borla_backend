@@ -67,6 +67,25 @@ const followUpMinutes = (label: string, minutes: number) => ({
   source: 'CD-90 (value provisional)',
 });
 
+// AP-15f (CD-124): department SLA. Time a department has to accept and to resolve a case
+// handed to it (support-hour minutes). 30 min / 8 h for every department until the client gives values.
+const departmentAccept = (label: string) => ({
+  description: `Department SLA, ${label}: accept a case handed to the department within this many support-hour minutes (provisional)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(1440),
+  default: 30,
+  source: 'CD-124 (value provisional)',
+});
+const departmentResolve = (label: string) => ({
+  description: `Department SLA, ${label}: resolve a case handed to the department within this many support-hour minutes (provisional)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(43_200),
+  default: 480,
+  source: 'CD-124 (value provisional)',
+});
+
 // P2-SUP-5 (CD-80): internal team task deadlines (support-hour minutes) and who is notified.
 const taskAck = (label: string, minutes: number) => ({
   description: `Support team task, ${label}: acknowledge within this many support-hour minutes`,
@@ -1042,6 +1061,16 @@ export const SETTINGS = {
   'support.followUp.highMinutes': followUpMinutes('a high', 240),
   'support.followUp.normalMinutes': followUpMinutes('a normal', 1440),
   'support.followUp.lowMinutes': followUpMinutes('a low', 2880),
+  'sla.department.support.acceptMinutes': departmentAccept('Support'),
+  'sla.department.support.resolveMinutes': departmentResolve('Support'),
+  'sla.department.operations.acceptMinutes': departmentAccept('Operations'),
+  'sla.department.operations.resolveMinutes': departmentResolve('Operations'),
+  'sla.department.finance.acceptMinutes': departmentAccept('Finance'),
+  'sla.department.finance.resolveMinutes': departmentResolve('Finance'),
+  'sla.department.risk.acceptMinutes': departmentAccept('Risk'),
+  'sla.department.risk.resolveMinutes': departmentResolve('Risk'),
+  'sla.department.compliance.acceptMinutes': departmentAccept('Compliance'),
+  'sla.department.compliance.resolveMinutes': departmentResolve('Compliance'),
   'support.repeatContact.windowDays': {
     description:
       'Repeat contact window (days): a new case or reopen by the same customer within this many days of an earlier contact on the same category or a linked job is a repeat contact (provisional)',
@@ -1366,6 +1395,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   if (key.startsWith('security.')) return 'security';
   if (
     key.startsWith('support.') ||
+    // AP-15f (CD-124): department SLA minutes are operational targets, no money effect.
+    key.startsWith('sla.department.') ||
     key.startsWith('app.') ||
     // P1-MON-HUB: log-only callback source list, no money effect.
     key.startsWith('hubtel.') ||

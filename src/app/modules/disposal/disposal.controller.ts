@@ -3,6 +3,8 @@ import httpStatus from 'http-status';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { disposalServices } from './disposal.service';
+import { esgSummary } from './disposal.esg';
+import type { Access } from '../access/access.service';
 import { addExtraEvidence, submitAppeal } from './disposal.appeal';
 
 const startTrip = catchAsync(async (req: Request, res: Response) => {
@@ -130,6 +132,16 @@ const listTrips = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const getEsgSummary = catchAsync(async (req: Request, res: Response) => {
+  const result = await esgSummary(req.query as never, res.locals.access as Access);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'ESG summary retrieved successfully',
+    data: result,
+  });
+});
+
 const getTrip = catchAsync(async (req: Request, res: Response) => {
   const result = await disposalServices.getTrip(String(req.params.id));
   sendResponse(res, {
@@ -178,6 +190,7 @@ export const disposalControllers = {
   appeal,
   resumePickup,
   listTrips,
+  getEsgSummary,
   getTrip,
   verifyTrip,
   flagTrip,

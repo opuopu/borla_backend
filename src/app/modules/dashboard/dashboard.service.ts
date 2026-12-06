@@ -15,15 +15,31 @@ import {
 import { bookingStatus } from '@prisma/client';
 
 // Get dashboard statistics (all 8 cards)
-const getDashboardStats = async (): Promise<IDashboardStats> => {
+// Optional from/to select the period for the period cards (revenue, waste,
+// completed rides, completion rate, active riders); the previous period is the same length right before it.
+// Without them the period is "today" as before.
+const getDashboardStats = async (
+  range: { from?: string; to?: string } = {},
+): Promise<IDashboardStats> => {
   const now = new Date();
-  const startOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  );
-  const startOfYesterday = new Date(startOfToday);
-  startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+  const rangeFrom = range.from ? new Date(range.from) : null;
+  const rangeTo = range.to ? new Date(range.to) : now;
+  const hasRange =
+    !!rangeFrom &&
+    !isNaN(rangeFrom.getTime()) &&
+    !isNaN(rangeTo.getTime()) &&
+    rangeFrom < rangeTo;
+  const startOfToday = hasRange
+    ? (rangeFrom as Date)
+    : new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const endOfPeriod = hasRange ? rangeTo : null;
+  const startOfYesterday = hasRange
+    ? new Date(
+        startOfToday.getTime() - (rangeTo.getTime() - startOfToday.getTime()),
+      )
+    : new Date(startOfToday);
+  if (!hasRange) startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+  const periodEnd = endOfPeriod ? { lt: endOfPeriod } : {};
 
   // Total Users
   const totalUsers = await prisma.user.count({
@@ -71,32 +87,47 @@ const getDashboardStats = async (): Promise<IDashboardStats> => {
   const totalRevenueYesterday = revenueYesterday._sum.price || 0;
 
   // Completion Rate
-  const totalBookings = await prisma.booking.count();
-  const completedBookings = await prisma.booking.count({
-    where: { status: bookingStatus.completed },
-  });
-  const completionRate =
-    totalBookings > 0 ? (completedBookings / totalBookings) * 100 : 0;
-
-  const totalBookingsYesterday = await prisma.booking.count({
-    where: { createdAt: { lt: startOfToday } },
-  });
-  const completedBookingsYesterday = await prisma.booking.count({
-    where: {
-      status: bookingStatus.completed,
-      createdAt: { lt: startOfToday },
-    },
-  });
-  const completionRateYesterday =
-    totalBookingsYesterday > 0
-      ? (completedBookingsYesterday / totalBookingsYesterday) * 100
-      : 0;
+  // With from/to: the KPI definition (CD-66/CD-71, kpi.service
+  // `completionRate`): of the bookings created in the period, the share that
+  // reached completed; the change compares the equal period before.
+  // Without them: all-time, as before.
+  const completionPct = async (createdAt?: { gte: Date; lt: Date }) => {
+    const where = createdAt ? { createdAt } : {};
+    const [all, done] = await Promise.all([
+      prisma.booking.count({ where }),
+      prisma.booking.count({ where: { ...where, status: bookingStatus.completed } }),
+    ]);
+    return all > 0 ? (done / all) * 100 : 0;
+  };
+  let completionRate: number;
+  let completionRateYesterday: number;
+  if (hasRange) {
+    [completionRate, completionRateYesterday] = await Promise.all([
+      completionPct({ gte: startOfToday, lt: rangeTo }),
+      completionPct({ gte: startOfYesterday, lt: startOfToday }),
+    ]);
+  } else {
+    completionRate = await completionPct();
+    const totalBookingsYesterday = await prisma.booking.count({
+      where: { createdAt: { lt: startOfToday } },
+    });
+    const completedBookingsYesterday = await prisma.booking.count({
+      where: {
+        status: bookingStatus.completed,
+        createdAt: { lt: startOfToday },
+      },
+    });
+    completionRateYesterday =
+      totalBookingsYesterday > 0
+        ? (completedBookingsYesterday / totalBookingsYesterday) * 100
+        : 0;
+  }
 
   // Today's Revenue
   const todayRevenueResult = await prisma.booking.aggregate({
     where: {
       status: bookingStatus.completed,
-      completedAt: { gte: startOfToday },
+      completedAt: { gte: startOfToday, ...periodEnd },
     },
     _sum: { price: true },
   });
@@ -115,7 +146,7 @@ const getDashboardStats = async (): Promise<IDashboardStats> => {
   const todayWasteResult = await prisma.booking.aggregate({
     where: {
       status: bookingStatus.completed,
-      completedAt: { gte: startOfToday },
+      completedAt: { gte: startOfToday, ...periodEnd },
     },
     _sum: { wasteSize: true },
   });
@@ -131,30 +162,49 @@ const getDashboardStats = async (): Promise<IDashboardStats> => {
   const yesterdayWasteCollections = yesterdayWasteResult._sum.wasteSize || 0;
 
   // Active Riders
-  const activeRiders = await prisma.user.count({
-    where: {
-      role: 'rider',
-      riderVerified: true,
-      onlineStatus: 'online',
-      isDeleted: false,
-    },
-  });
-
-  const activeRidersYesterday = await prisma.user.count({
-    where: {
-      role: 'rider',
-      riderVerified: true,
-      onlineStatus: 'online',
-      isDeleted: false,
-      updatedAt: { lt: startOfToday },
-    },
-  });
+  // With from/to (provisional, no KPI definition in the docs): distinct
+  // riders who accepted a job in the period; the growth compares the equal
+  // period before. Without them: verified riders online now, as before.
+  const ridersAccepting = async (acceptedAt: { gte: Date; lt: Date }) =>
+    (
+      await prisma.booking.findMany({
+        where: { acceptedAt, riderId: { not: null } },
+        select: { riderId: true },
+        distinct: ['riderId'],
+      })
+    ).length;
+  let activeRiders: number;
+  let activeRidersYesterday: number;
+  if (hasRange) {
+    [activeRiders, activeRidersYesterday] = await Promise.all([
+      ridersAccepting({ gte: startOfToday, lt: rangeTo }),
+      ridersAccepting({ gte: startOfYesterday, lt: startOfToday }),
+    ]);
+  } else {
+    activeRiders = await prisma.user.count({
+      where: {
+        role: 'rider',
+        riderVerified: true,
+        onlineStatus: 'online',
+        isDeleted: false,
+      },
+    });
+    activeRidersYesterday = await prisma.user.count({
+      where: {
+        role: 'rider',
+        riderVerified: true,
+        onlineStatus: 'online',
+        isDeleted: false,
+        updatedAt: { lt: startOfToday },
+      },
+    });
+  }
 
   // Complete Rides Today
   const completedRidesToday = await prisma.booking.count({
     where: {
       status: bookingStatus.completed,
-      completedAt: { gte: startOfToday },
+      completedAt: { gte: startOfToday, ...periodEnd },
     },
   });
 

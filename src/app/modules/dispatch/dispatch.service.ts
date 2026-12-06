@@ -28,6 +28,7 @@ import {
   TRiderAvailability,
   TRiderState,
 } from './dispatch.constants';
+import { candidateChecks, etaMinutesOf } from './dispatch.checks';
 
 // P1-DSP-1: rider state (derived) and the eligibility pipeline
 // (jobs-and-dispatch.md "Dispatch" section 1). Checks, in the doc's order:
@@ -935,12 +936,43 @@ export const explainJobEligibility = async (bookingId: string) => {
   });
   if (!booking) throw new AppError(httpStatus.NOT_FOUND, 'Booking not found');
   const result = await evaluateRidersForJob(booking);
+  const pickupPoint = coordinatesOf(booking.pickupLocation);
+  const pickupZones = pickupPoint
+    ? (
+        await prisma.zone.findMany({
+          where: { isDeleted: false },
+          select: { id: true, name: true, boundary: true },
+        })
+      )
+        .filter(z => z.boundary && isPointInsideBoundary(pickupPoint, z.boundary))
+        .map(z => ({ id: z.id, name: z.name }))
+    : [];
+  const liveOffers = result.riders.length
+    ? await prisma.jobOffer.findMany({
+        where: {
+          riderId: { in: result.riders.map(r => r.riderId) },
+          status: 'pending',
+          expiresAt: { gt: new Date() },
+        },
+        select: { riderId: true, bookingId: true },
+      })
+    : [];
   return {
     bookingId: booking.id,
     jobNumber: booking.jobNumber,
     status: booking.status,
     assignedRiderId: booking.riderId,
+    pickupZones,
     ...result,
+    riders: result.riders.map(r => ({
+      ...r,
+      ...candidateChecks(r.reasons),
+      etaMinutes: etaMinutesOf(r.distanceKm),
+      hasLiveOffer: liveOffers.some(o => o.riderId === r.riderId),
+      liveOfferForThisJob: liveOffers.some(
+        o => o.riderId === r.riderId && o.bookingId === booking.id,
+      ),
+    })),
   };
 };
 

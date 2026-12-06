@@ -18,6 +18,9 @@ const listJobsZodSchema = z.object({
       search: z.string().max(100).optional(),
       zoneId: objectId.optional(),
       riderSearchStatus: z.string().max(40).optional(),
+      state: z
+        .enum(['cancelled', 'disputed', 'failed', 'expired', 'reassigned'])
+        .optional(),
       from: z.string().max(40).optional(),
       to: z.string().max(40).optional(),
       page: z.coerce.number().int().min(1).optional(),
@@ -29,6 +32,13 @@ const listJobsZodSchema = z.object({
 const releaseRiderZodSchema = z.object({
   params: z.object({ id: objectId }),
   body: z.object({ reason: z.string().trim().min(5).max(500) }).strict(),
+});
+
+const manualOfferZodSchema = z.object({
+  params: z.object({ id: objectId }),
+  body: z
+    .object({ riderId: objectId, reason: z.string().trim().min(5).max(500) })
+    .strict(),
 });
 
 const proposeEtaZodSchema = z.object({
@@ -87,6 +97,7 @@ export const dispatchValidations = {
   vehicleTypeZodSchema,
   vehicleFullZodSchema,
   releaseRiderZodSchema,
+  manualOfferZodSchema,
   listJobsZodSchema,
   setAvailabilityZodSchema,
   idParamZodSchema,

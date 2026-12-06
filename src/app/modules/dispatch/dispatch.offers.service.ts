@@ -100,7 +100,12 @@ export type TOfferOutcome =
     }
   | { status: 'waiting'; nextCheckAt: Date }
   | { status: 'no_candidates'; nextCheckAt: Date }
-  | { status: 'aborted' };
+  | { status: 'aborted' }
+  /** AP-15d: a manual offer that was not allowed; `reasons` are codes. */
+  | { status: 'refused'; reasons: string[] };
+
+/** AP-15d: Operations picks one rider for this job (CD-127, provisional). */
+export type TManualOffer = { riderId: string; staffId: string; reason: string };
 
 /**
  * Expires one pending offer whose time is up. Idempotent: returns the
@@ -162,6 +167,7 @@ export const createOffersForJob = async (
   job: TDispatchJob,
   riderPayload: Record<string, unknown>,
   now = new Date(),
+  manual?: TManualOffer,
 ): Promise<TOfferOutcome> => {
   // E2E-36: the rider evaluation does not depend on the offer rows, so both
   // run together (a timed-out offer chains to the next rider sooner).
@@ -192,6 +198,16 @@ export const createOffersForJob = async (
   );
 
   const eligible = evaluation.riders.filter(r => r.eligible);
+  // AP-15d: a manual offer goes to the chosen rider only, and only when the
+  // same pipeline that matching uses says the rider is eligible.
+  const target = manual
+    ? evaluation.riders.find(r => r.riderId === manual.riderId)
+    : undefined;
+  if (manual) {
+    if (!target) return { status: 'refused', reasons: ['OUT_OF_POOL'] };
+    if (!target.eligible) return { status: 'refused', reasons: target.reasons };
+    if (live.length > 0) return { status: 'refused', reasons: ['LIVE_OFFER_EXISTS'] };
+  }
   const zoneId =
     eligible[0]?.zoneId ?? evaluation.riders[0]?.zoneId ?? undefined;
   const [waveSize, timeoutSeconds, maxLiveSetting] = await Promise.all([
@@ -201,7 +217,7 @@ export const createOffersForJob = async (
   ]);
   const maxLive = Math.max(1, Number(maxLiveSetting) || 1);
 
-  const slots = Number(waveSize) - live.length;
+  const slots = manual ? 1 : Number(waveSize) - live.length;
   if (slots <= 0) {
     const earliest = Math.min(...live.map(o => o.expiresAt.getTime()));
     return {
@@ -235,7 +251,7 @@ export const createOffersForJob = async (
         now.getTime() - lastExpired.get(r.riderId)! >= RE_OFFER_COOLDOWN_MS,
     )
     .sort((a, b) => lastExpired.get(a.riderId)! - lastExpired.get(b.riderId)!);
-  const wanted = [...fresh, ...retry];
+  const wanted = target ? [target] : [...fresh, ...retry];
 
   // E2E-70: riders already holding their limit of live offers (any job) are
   // passed over, so the job goes to the next eligible rider. This read only
@@ -266,6 +282,7 @@ export const createOffersForJob = async (
   };
 
   if (picked.length === 0) {
+    if (manual) return { status: 'refused', reasons: ['RIDER_BUSY'] };
     if (live.length > 0 || heldElsewhere.length > 0) return waitForBusyRider();
     return {
       status: 'no_candidates',
@@ -312,6 +329,16 @@ export const createOffersForJob = async (
       },
     });
     if (count !== 1) return null;
+    if (manual) {
+      // Same transaction as the offer: the job is still open and unassigned.
+      await recordJobEvent(tx, {
+        bookingId: job.id,
+        type: JOB_EVENT.manualOfferSent,
+        actor: { type: 'staff', id: manual.staffId },
+        reason: manual.reason,
+        data: { riderId: manual.riderId },
+      });
+    }
     const offers: { id: string; riderId: string; expiresAt: Date }[] = [];
     for (const r of candidates.slice(0, OFFER_WALK_LIMIT)) {
       if (offers.length >= slots) break;
@@ -333,7 +360,9 @@ export const createOffersForJob = async (
           timeoutSeconds: Number(timeoutSeconds),
           offeredAt: savedAt,
           expiresAt: provisionalExpiresAt,
-          eligibility,
+          eligibility: manual
+            ? { ...eligibility, manual: { staffId: manual.staffId, reason: manual.reason } }
+            : eligibility,
         },
         select: { id: true, riderId: true, expiresAt: true },
       });
@@ -373,6 +402,9 @@ export const createOffersForJob = async (
     return offers;
   });
   if (!created) return { status: 'aborted' };
+  if (manual && created.length === 0) {
+    return { status: 'refused', reasons: ['RIDER_BUSY'] };
+  }
   // E2E-70: another search offered these riders a job first; this job waits
   // for the next pass (the caller stores the re-check time and frees the lock).
   if (created.length === 0) {

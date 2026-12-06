@@ -12,6 +12,7 @@ import { audit } from '../audit/audit.service';
 import { notificationService } from '../notifications/notification.service';
 import { getSetting } from '../settings/settings.service';
 import { CASE_EVENT, SLA_PROFILE } from './supportCase.constants';
+import { moveHandoffOfTaskSafe, openHandoffForTaskSafe } from './supportCase.department.service';
 import { addEvent, loadCase, moveStatus, zoneWhere } from './supportCase.service';
 import { loadHours } from './supportCase.slaConfig';
 import {
@@ -223,6 +224,8 @@ const createTask = async (
     await addEvent(caseId, CASE_EVENT.status, actor, undefined, { from: c.status, to: 'awaiting_internal' });
   }
   await auditTask(actor, access, 'support.task_created', task.id, null, { caseId, team, type: input.type });
+  // AP-15f (CD-124): the department SLA clocks start with the task.
+  await openHandoffForTaskSafe({ id: task.id, caseId, team, note: input.note, createdAt: now }, actor.userId);
 
   const [members, leads] = await Promise.all([teamMembers(team), teamLeads(team)]);
   const data = { taskId: task.id, caseId, caseNumber: c.caseNumber, team, type: input.type };
@@ -273,6 +276,7 @@ const acknowledgeTask = async (taskId: string, actor: Actor, access: Access) => 
     late: now.getTime() > task.ackDueAt.getTime(),
   });
   await auditTask(actor, access, 'support.task_acknowledged', taskId, { status: 'open' }, { status: 'acknowledged' });
+  await moveHandoffOfTaskSafe(taskId, 'accept', actor.userId, now);
   return loadTask(taskId);
 };
 
@@ -298,6 +302,7 @@ const completeTask = async (taskId: string, resultNote: string, actor: Actor, ac
     late: now.getTime() > task.actionDueAt.getTime(),
   });
   await auditTask(actor, access, 'support.task_completed', taskId, { status: task.status }, { status: 'completed' });
+  await moveHandoffOfTaskSafe(taskId, 'resolve', actor.userId, now);
   await restoreCaseStatus(c.id, access, task.caseStatusBefore);
   // The agent owns the case: tell them the team answered.
   await notify([c.assigneeId], 'support_task_done', 'Team task completed', `Case ${c.caseNumber}: the ${task.team.replace('_', ' ')} team finished its task.`, {
@@ -318,6 +323,7 @@ const cancelTask = async (taskId: string, reason: string | undefined, actor: Act
   if (res.count !== 1) throw new AppError(httpStatus.CONFLICT, 'Task is already finished');
   await addEvent(c.id, TASK_EVENT.cancelled, actor, reason, { taskId, team: task.team });
   await auditTask(actor, access, 'support.task_cancelled', taskId, { status: task.status }, { status: 'cancelled' });
+  await moveHandoffOfTaskSafe(taskId, 'cancel', actor.userId);
   await restoreCaseStatus(c.id, access, task.caseStatusBefore);
   return loadTask(taskId);
 };

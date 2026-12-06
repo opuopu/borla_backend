@@ -77,8 +77,14 @@ export const CASE_EVENT = {
   caseLinked: 'case_linked',
   caseUnlinked: 'case_unlinked',
   phoneRevealed: 'phone_revealed', // who and why; never the number
+  // AP-15f (CD-124): department handoff opened and worked directly (Support department)
+  handoffOpened: 'handoff_opened',
+  handoffAccepted: 'handoff_accepted',
+  handoffResolved: 'handoff_resolved',
+  handoffCancelled: 'handoff_cancelled',
   // P2-SUP-10 (CD-93)
   reopenReview: 'reopen_review',
+  reopenReviewAck: 'reopen_review_ack', // supervisor acknowledged the reopen review; data: reopenCount, flaggedAt
   // P2-SUP-11 (CD-90): duplicate detection and controlled merge
   duplicateSuggested: 'duplicate_suggested',
   duplicateDismissed: 'duplicate_dismissed',

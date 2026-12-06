@@ -6,6 +6,8 @@ import { dispatchServices } from './dispatch.service';
 import { dispatchJobServices } from './dispatch.jobs.service';
 import { listOffers, releaseRider } from './dispatch.offers.service';
 import { bookingServices } from '../bookings/booking.service';
+import { getAccess } from '../access/access.middleware';
+import { sendManualOffer as sendManualOfferService } from './dispatch.manual';
 import {
   cancelPausedJob,
   decideEta,
@@ -55,6 +57,29 @@ const explainJobEligibility = catchAsync(async (req: Request, res: Response) => 
     statusCode: httpStatus.OK,
     success: true,
     message: 'Rider eligibility retrieved successfully',
+    data: result,
+  });
+});
+
+// AP-15d: Operations offers the job to one chosen, eligible rider.
+const sendManualOffer = catchAsync(async (req: Request, res: Response) => {
+  const access = getAccess(res);
+  const result = await sendManualOfferService(
+    {
+      bookingId: String(req.params.id),
+      riderId: req.body.riderId,
+      reason: req.body.reason,
+      actor: { userId: req.user.userId, role: String(req.user.role) },
+      access,
+    },
+    (id, manual) => bookingServices.processRiderSearch(id, manual) as never,
+  );
+  sendResponse(res, {
+    statusCode: result.duplicate ? httpStatus.OK : httpStatus.CREATED,
+    success: true,
+    message: result.duplicate
+      ? 'This rider already holds a live offer for the job'
+      : 'Offer sent to the rider',
     data: result,
   });
 });
@@ -231,4 +256,5 @@ export const dispatchControllers = {
   setMyState,
   getRiderState,
   explainJobEligibility,
+  sendManualOffer,
 };

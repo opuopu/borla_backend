@@ -52,6 +52,8 @@ const getPendingRiders = async (query: IRiderVerificationQuery) => {
         sanitationPermit: true,
         wasteCapacity: true,
         riderVerified: true,
+        zoneId: true,
+        zone: { select: { id: true, name: true } },
         createdAt: true,
         documents: {
           where: {
