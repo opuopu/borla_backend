@@ -24,6 +24,7 @@ import { audit } from '../audit/audit.service';
 import { notificationService } from '../notifications/notification.service';
 import { getSetting } from '../settings/settings.service';
 import { EVENT } from './risk.constants';
+import { OFFER_WITHDRAWN_REASON, withdrawOffersOfBlockedRider } from '../dispatch/dispatch.withdraw';
 import {
   APPEAL_STATUS,
   AppealOutcome,
@@ -292,6 +293,11 @@ const placeRestriction = async (
       throw new AppError(httpStatus.CONFLICT, 'The account already has an active restriction');
     }
     throw e;
+  }
+  if (subject.subjectType === 'rider') {
+    // After the commit: live offers end now and their jobs are searched again.
+    // Never throws, so the restriction stays whatever happens here.
+    await withdrawOffersOfBlockedRider(subject.id, OFFER_WITHDRAWN_REASON.riskRestricted);
   }
   await tell(
     subject.id,
@@ -809,6 +815,9 @@ export const executeFreeze: Parameters<typeof registerApprovalExecutor>[1] = asy
   } catch (e) {
     if (isUniqueViolation(e)) return { skipped: 'already_frozen' };
     throw e;
+  }
+  if (subject.role === 'rider') {
+    await withdrawOffersOfBlockedRider(subject.id, OFFER_WITHDRAWN_REASON.riskFrozen);
   }
   await tell(created.subjectId, 'risk_measure', 'Your account is frozen',
     `${reasonText(created.reasonCode)} You can still sign in, contact support and appeal.`,

@@ -14,7 +14,11 @@ export const JOB_EVENT = {
   offerDeclined: 'job.offer_declined',
   // P1-DSP-2 sequential offers and re-matching (same Job ID).
   offerCreated: 'job.offer_created',
+  // AP-15d: Operations chose the rider for an offer.
+  manualOfferSent: 'job.manual_offer_sent',
   offerExpired: 'job.offer_expired',
+  // P2-RSK-2: a pending offer ended because the rider was restricted or frozen.
+  offerWithdrawn: 'job.offer_withdrawn',
   riderReleased: 'job.rider_released',
   accepted: 'job.accepted',
   arrivedPickup: 'job.arrived_pickup',
