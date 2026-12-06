@@ -5,7 +5,7 @@ import { Prisma, bookingStatus } from '../../../generated/prisma';
 import { JOB_NUMBER_PATTERN } from '../jobEvents/jobEvent.service';
 import { bookingIdsInZones } from '../kpi/kpi.zone';
 import { bookingPriceBreakdown } from '../pricing/pricing.service';
-import { momoCustomerFeeBasisPoints, momoCustomerFeePesewas } from '../payments/payment.fee';
+import { momoCustomerFeePesewas } from '../payments/payment.fee';
 
 // P1-DSP-1 (for AP-2 Live Jobs): staff read-only views of jobs. No writes.
 
@@ -105,10 +105,99 @@ export type TListJobsQuery = {
   zoneId?: string;
   /** Rider search state, e.g. paused_review, expired, active. */
   riderSearchStatus?: string;
+  /** AP-15c state filter: cancelled, disputed, failed, expired, reassigned. */
+  state?: string;
   from?: string;
   to?: string;
   page?: string | number;
   limit?: string | number;
+};
+
+export const JOB_LIST_STATES = [
+  'cancelled',
+  'disputed',
+  'failed',
+  'expired',
+  'reassigned',
+] as const;
+
+const REASSIGN_EVENTS = [
+  'job.rider_released',
+  'job.rider_late_reassigned',
+  'job.reassignment_paused',
+  'job.reassignment_resumed',
+];
+const STATE_SCAN = 5000;
+
+const distinctIds = (ids: string[]) => Array.from(new Set(ids));
+
+/** Read-only `where` fragment for one AP-15c state. */
+const stateWhere = async (state: string): Promise<Prisma.BookingWhereInput> => {
+  switch (state) {
+    case 'cancelled':
+      return { status: 'cancelled' };
+    case 'expired':
+      // EXPIRED_UNASSIGNED
+      return { status: 'pending', riderSearchStatus: 'expired' };
+    case 'reassigned': {
+      const events = await prisma.jobEvent.findMany({
+        where: { type: { in: REASSIGN_EVENTS } },
+        select: { bookingId: true },
+        orderBy: { createdAt: 'desc' },
+        take: STATE_SCAN,
+      });
+      return {
+        OR: [
+          { id: { in: distinctIds(events.map(e => e.bookingId)) } },
+          { resumeCount: { gt: 0 } },
+          { reassignmentPausedAt: { not: null } },
+        ],
+      };
+    }
+    case 'disputed': {
+      // A flagged disposal trip carrying the job, or a disputed commission allocation.
+      const [trips, allocations] = await Promise.all([
+        prisma.disposalTrip.findMany({
+          where: { status: 'flagged' },
+          select: { bookingIds: true },
+          take: STATE_SCAN,
+        }),
+        prisma.paymentAllocation.findMany({
+          where: { disputed: true },
+          select: { bookingId: true },
+          take: STATE_SCAN,
+        }),
+      ]);
+      return {
+        id: {
+          in: distinctIds([
+            ...trips.flatMap(t => t.bookingIds),
+            ...allocations.map(a => a.bookingId),
+          ]),
+        },
+      };
+    }
+    case 'failed': {
+      // A failed payment attempt on a job still unpaid, or a MoMo failure after pickup.
+      const failed = await prisma.transaction.findMany({
+        where: { status: 'failed', bookingId: { not: null } },
+        select: { bookingId: true },
+        orderBy: { createdAt: 'desc' },
+        take: STATE_SCAN,
+      });
+      const ids = distinctIds(
+        failed.map(t => t.bookingId).filter((id): id is string => !!id),
+      );
+      return {
+        OR: [
+          { paymentReceivable: true },
+          { id: { in: ids }, isPaid: false, status: { not: 'cancelled' } },
+        ],
+      };
+    }
+    default:
+      throw new AppError(httpStatus.BAD_REQUEST, `Unknown state "${state}"`);
+  }
 };
 
 /** Staff job list: status or group filter, search, date range, paging. */
@@ -132,6 +221,9 @@ export const listJobs = async (query: TListJobsQuery) => {
 
   const searchStatus = query.riderSearchStatus?.trim();
   if (searchStatus) where.riderSearchStatus = searchStatus;
+
+  const state = query.state?.trim();
+  if (state) where.AND = [await stateWhere(state)];
 
   const from = parseDate(query.from, 'from');
   const to = parseDate(query.to, 'to');
@@ -245,28 +337,41 @@ export const getJob = async (ref: string) => {
       nhilPesewas: true,
       getFundPesewas: true,
       taxPesewas: true,
+      paymentReceivable: true,
     },
   });
   if (!booking) throw new AppError(httpStatus.NOT_FOUND, 'Job not found');
+
+  // AP-15c follow-up (read-only): the job's latest booking payment failed on a
+  // still-unpaid, live job, or a customer receivable exists after a MoMo
+  // failure (CD-49). Same rule as the list's `failed` state.
+  const latestPayment = await prisma.transaction.findFirst({
+    where: { bookingId: booking.id, type: 'RIDE_PAYMENT' },
+    select: { status: true },
+    orderBy: { createdAt: 'desc' },
+  });
+  const paymentReceivable = booking.paymentReceivable === true;
+  const paymentFailed =
+    paymentReceivable ||
+    (latestPayment?.status === 'failed' && !booking.isPaid && booking.status !== 'cancelled');
 
   const quote = booking.quoteId
     ? await prisma.jobQuote.findUnique({ where: { id: booking.quoteId } })
     : null;
   const { notifiedRiderIds, ...rest } = booking;
-  // P1-TAX-1: receipt lines (+ quote rates) and, for a MoMo job, the
-  // provisional MoMo fee estimate on the total (CD-50; never charged by us).
+  // P1-TAX-1: receipt lines (+ quote rates) and, for a MoMo job, the MoMo
+  // fee estimate on the total (CD-50; never charged by us). P1-MON-HUB5: from
+  // Hubtel's published consumer-pays table (channel unknown = MTN table).
   const breakdown = bookingPriceBreakdown(rest, quote);
-  const feeBps =
-    breakdown && rest.paymentMethod !== 'cash'
-      ? await momoCustomerFeeBasisPoints().catch(() => null)
-      : null;
   const momoFeePesewas =
-    breakdown && typeof feeBps === 'number' ? momoCustomerFeePesewas(breakdown.totalPesewas, feeBps) : null;
+    breakdown && rest.paymentMethod !== 'cash' ? momoCustomerFeePesewas(breakdown.totalPesewas) : null;
 
   return {
     ...toListItem(booking, quote?.totalPesewas ?? null),
     ...(breakdown ?? {}),
     momoFeePesewas,
+    paymentFailed,
+    paymentReceivable,
     wasteCategory: rest.wasteCategory,
     wasteImages: rest.wasteImages,
     wasteSize: rest.wasteSize,

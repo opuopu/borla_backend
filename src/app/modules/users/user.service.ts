@@ -1,3 +1,4 @@
+import { canonicalPhone, phoneLookupValues, samePhone } from '../../utils/phone';
 import AppError from '../../error/AppError';
 import httpStatus from 'http-status';
 import HashPassword from '../../shared/hashPassword';
@@ -19,6 +20,7 @@ import { disconnectUser } from '../../utils/socket';
 import { getRiderVehicleLimits } from '../dispatch/dispatch.service';
 import { softDeleteIfClear } from './user.deletion';
 import { deviceService } from '../devices/device.service';
+import { SAFE_USER_OMIT, SAFE_VERIFICATION_OMIT } from '../../utils/safeUser';
 
 // Fields whose change ends the user's live sockets (K23).
 const SESSION_FIELDS = [
@@ -29,8 +31,17 @@ const SESSION_FIELDS = [
   'accountType',
 ] as const;
 
+// E2E-42 (provisional): an account made by staff through `POST /users` is
+// verified at creation. Staff set the password and hand it over, so there is
+// no OTP step the new user could complete.
+const STAFF_VERIFIED = { otp: 0, status: true, attempts: 0 } as const;
+
 const create = async (payload: User) => {
   try {
+    // E2E-13: one stored form for the phone; the check also matches older spellings.
+    if (payload.phoneNumber) {
+      payload.phoneNumber = canonicalPhone(payload.phoneNumber) || null;
+    }
     if (!payload.email && !payload.phoneNumber) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
@@ -42,7 +53,7 @@ const create = async (payload: User) => {
         OR: [
           ...(payload.email ? [{ email: payload.email }] : []),
           ...(payload.phoneNumber
-            ? [{ phoneNumber: payload.phoneNumber }]
+            ? [{ phoneNumber: { in: phoneLookupValues(payload.phoneNumber) } }]
             : []),
         ],
       },
@@ -69,19 +80,49 @@ const create = async (payload: User) => {
       if (!isExist.verification?.status) {
         return await prisma.user.update({
           where: { id: isExist.id },
-          data: payload,
+          data: {
+            ...payload,
+            expireAt: null,
+            verification: {
+              upsert: {
+                create: STAFF_VERIFIED,
+                update: { ...STAFF_VERIFIED, expiredAt: null },
+              },
+            },
+          },
+          omit: SAFE_USER_OMIT,
+          include: { verification: { select: { status: true } } },
         });
       }
 
       throw new AppError(
         httpStatus.CONFLICT,
-        'User already exists and is verified',
+        samePhone(isExist.phoneNumber, payload.phoneNumber)
+          ? 'A user with this phone number already exists'
+          : 'A user with this email already exists',
       );
     }
-    const result = await prisma.user.create({ data: payload });
+    const result = await prisma.user.create({
+      data: {
+        ...payload,
+        expireAt: null,
+        verification: { create: STAFF_VERIFIED },
+      },
+      omit: SAFE_USER_OMIT,
+      include: { verification: { select: { status: true } } },
+    });
 
     return result;
   } catch (error: any) {
+    // E2E-52: a refusal made above keeps its own status (409, 403, 400).
+    if (error instanceof AppError) throw error;
+    // Two creates at the same moment: the unique index refuses the second.
+    if (error?.code === 'P2002') {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'A user with this email or phone number already exists',
+      );
+    }
     throw new AppError(httpStatus?.BAD_GATEWAY, error?.message);
   }
 };
@@ -289,9 +330,9 @@ const update = async (id: string, payload: Partial<User>) => {
     where: { id },
     data: payload,
     // Never return the password hash or the live OTP (security review).
-    omit: { password: true },
+    omit: SAFE_USER_OMIT,
     include: {
-      verification: { omit: { otp: true } },
+      verification: { omit: SAFE_VERIFICATION_OMIT },
       deviceHistory: true,
     },
   });
@@ -343,6 +384,7 @@ const deleteUser = async (id: string) => {
       id,
     },
     data: { isDeleted: true },
+    omit: SAFE_USER_OMIT,
   });
   disconnectUser(id, 'deleted');
 

@@ -155,7 +155,10 @@ export const postMomoReceived = async (
     transactionId: string;
     amountPesewas: number;
     actor?: Actor;
-    /** Hubtel fee deducted from what Borla receives (provider fee expense). */
+    /**
+     * Hubtel fee kept out of what Borla receives (provider fee expense). Zero
+     * when the customer paid the fee on top (P1-MON-HUB6, `collectionActuals`).
+     */
     feePesewas?: number;
   },
 ) => {
@@ -202,21 +205,28 @@ export const postMomoReceived = async (
 /** Rider top-up confirmed: operating wallet, then arrears first (CD-54, Q34). */
 export const postTopUp = async (
   tx: Tx,
-  p: { riderId: string; transactionId: string; amountPesewas: number },
+  // P1-MON-HUB6: `feePesewas` = a fee Hubtel kept out of what Borla received
+  // for this top-up (Borla's expense; the rider is credited in full). Zero
+  // legs are dropped by postJournal.
+  p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },
 ) => {
+  const fee = Math.max(0, Math.min(p.feePesewas ?? 0, p.amountPesewas));
   const r = await postJournal(tx, {
     id: `topup:${p.transactionId}`,
     kind: LEDGER_KIND.topUp,
     legs: [
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerCollection), side: 'DEBIT', amountPesewas: p.amountPesewas - fee },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: fee },
       { account: riderAccount(ACCOUNT.operatingAvailable, p.riderId), side: 'CREDIT', amountPesewas: p.amountPesewas },
     ],
     transactionId: p.transactionId,
     riderId: p.riderId,
     actor: { type: 'webhook' },
   });
-  if (r.created) await recoverRiderDebt(tx, p.riderId);
-  return r;
+  // E2E-63: how much of the wallet went straight to commission owed, so the
+  // rider can be told (reporting only; the postings are unchanged).
+  const debt = r.created ? await recoverRiderDebt(tx, p.riderId) : null;
+  return { ...r, commissionSettledPesewas: debt?.fromOperatingPesewas ?? 0 };
 };
 
 // ---- allocation per job --------------------------------------------------
@@ -479,25 +489,54 @@ const settleCashFromReservation = async (tx: Tx, bookingId: string, riderId: str
 // ---- debt recovery (CD-54) ------------------------------------------------
 
 /**
+ * The part of a job's outstanding commission that is not under dispute
+ * (E2E-40, CD-62). A flag suspends only the disputed amount: the rest is still
+ * owed, recovered and counted for the CD-55 block. A disputed row without a
+ * figure (`disputedCommissionPesewas` null) is wholly under dispute.
+ */
+export const undisputedOutstandingOf = (a: {
+  disputed: boolean;
+  commissionOutstandingPesewas: number;
+  disputedCommissionPesewas?: number | null;
+}) => {
+  const outstanding = Math.max(0, a.commissionOutstandingPesewas);
+  if (!a.disputed) return outstanding;
+  if (typeof a.disputedCommissionPesewas !== 'number') return 0;
+  return Math.max(0, outstanding - Math.max(0, a.disputedCommissionPesewas));
+};
+
+const DEBT_ROW = {
+  riderId: true,
+  disputed: true,
+  commissionOutstandingPesewas: true,
+  disputedCommissionPesewas: true,
+} as const;
+
+/**
  * Recovers undisputed commission owed by the rider, oldest job first, from
  * withdrawable earnings first and then the operating wallet. One itemised
- * journal per job and source. Disputed jobs are skipped.
+ * journal per job and source. The disputed part of a job is left alone.
  */
 export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
-  const owed = await tx.paymentAllocation.findMany({
-    where: { riderId, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-    orderBy: { allocatedAt: 'asc' },
-    take: 200,
-  });
-  if (!owed.length) return { recoveredPesewas: 0 };
+  const owed = (
+    await tx.paymentAllocation.findMany({
+      where: { riderId, commissionOutstandingPesewas: { gt: 0 } },
+      orderBy: { allocatedAt: 'asc' },
+      take: 200,
+    })
+  ).filter(a => undisputedOutstandingOf(a) > 0);
+  if (!owed.length) return { recoveredPesewas: 0, fromOperatingPesewas: 0 };
   let withdrawable = await balanceOf(riderAccount(ACCOUNT.withdrawable, riderId), tx);
   let operating = await balanceOf(riderAccount(ACCOUNT.operatingAvailable, riderId), tx);
   let recovered = 0;
+  let fromOperating = 0;
   for (const a of owed) {
     let outstanding = a.commissionOutstandingPesewas;
+    // Never below the disputed part (E2E-40).
+    const floor = outstanding - undisputedOutstandingOf(a);
     for (const source of ['earnings', 'operating'] as const) {
       const pool = source === 'earnings' ? withdrawable : operating;
-      const take = Math.min(pool, outstanding);
+      const take = Math.min(pool, outstanding - floor);
       if (take <= 0) continue;
       const def = source === 'earnings' ? ACCOUNT.withdrawable : ACCOUNT.operatingAvailable;
       await postJournal(tx, {
@@ -514,18 +553,30 @@ export const recoverRiderDebt = async (tx: Tx, riderId: string) => {
         actor: SYSTEM,
       });
       const moved = await tx.paymentAllocation.updateMany({
-        where: { id: a.id, commissionOutstandingPesewas: outstanding },
+        // Also on the dispute state that was read: a flag raised meanwhile
+        // must not lose its disputed part to this recovery (retry instead).
+        where: {
+          id: a.id,
+          commissionOutstandingPesewas: outstanding,
+          disputed: a.disputed,
+          ...(a.disputed && typeof a.disputedCommissionPesewas === 'number'
+            ? { disputedCommissionPesewas: a.disputedCommissionPesewas }
+            : {}),
+        },
         data: { commissionOutstandingPesewas: outstanding - take },
       });
       if (moved.count !== 1) throw Object.assign(new Error('allocation changed'), { code: 'P2034' });
       outstanding -= take;
       recovered += take;
       if (source === 'earnings') withdrawable -= take;
-      else operating -= take;
+      else {
+        operating -= take;
+        fromOperating += take;
+      }
     }
     if (withdrawable <= 0 && operating <= 0) break;
   }
-  return { recoveredPesewas: recovered };
+  return { recoveredPesewas: recovered, fromOperatingPesewas: fromOperating };
 };
 
 // ---- disposal flag holds only the disputed amount (CD-62) ------------------
@@ -549,11 +600,32 @@ export const holdDisputedAmount = async (
       : fullShare;
   const withdrawable = await balanceOf(riderAccount(ACCOUNT.withdrawable, a.riderId), tx);
   const hold = Math.min(share, withdrawable);
+  // E2E-40: the commission this job still owes is suspended only up to the
+  // disputed amount (what is left of the figure after the rider share; on a
+  // cash job the whole figure). The rest stays owed. No figure: all of it.
+  const figure =
+    typeof disputedAmountPesewas === 'number' && disputedAmountPesewas >= 0
+      ? Math.floor(disputedAmountPesewas)
+      : null;
+  const disputedCommissionPesewas =
+    figure === null
+      ? null
+      : Math.min(Math.max(0, figure - share), Math.max(0, a.commissionOutstandingPesewas));
   const { count } = await tx.paymentAllocation.updateMany({
-    where: { id: a.id, disputed: false },
-    data: { disputed: true, heldPesewas: hold },
+    where: {
+      id: a.id,
+      disputed: false,
+      commissionOutstandingPesewas: a.commissionOutstandingPesewas,
+    },
+    data: { disputed: true, heldPesewas: hold, disputedCommissionPesewas },
   });
-  if (count !== 1) return { heldPesewas: a.heldPesewas };
+  if (count !== 1) {
+    // Already flagged by a concurrent call: done. Otherwise the outstanding
+    // amount moved under us: retry on a fresh read, never skip the hold.
+    const again = await tx.paymentAllocation.findUnique({ where: { id: a.id } });
+    if (again?.disputed) return { heldPesewas: again.heldPesewas };
+    throw Object.assign(new Error('allocation changed'), { code: 'P2034' });
+  }
   const n = await tx.ledgerJournal.count({ where: { bookingId, kind: LEDGER_KIND.earningsHold } });
   await postJournal(tx, {
     id: `hold:${bookingId}:${n + 1}`,
@@ -577,7 +649,7 @@ export const releaseDisputedAmount = async (tx: Tx, bookingId: string, reason: s
   if (!a || !a.riderId || !a.disputed) return { releasedPesewas: 0 };
   const { count } = await tx.paymentAllocation.updateMany({
     where: { id: a.id, disputed: true, heldPesewas: a.heldPesewas },
-    data: { disputed: false, heldPesewas: 0 },
+    data: { disputed: false, heldPesewas: 0, disputedCommissionPesewas: null },
   });
   if (count !== 1) return { releasedPesewas: 0 };
   const n = await tx.ledgerJournal.count({ where: { bookingId, kind: LEDGER_KIND.earningsHoldRelease } });
@@ -612,8 +684,11 @@ export const holdWithdrawal = (tx: Tx, p: { riderId: string; transactionId: stri
     actor: { type: 'rider', id: p.riderId },
   });
 
-// Hubtel takes the send-money fee from the disbursement balance on top of
-// the amount (AmountDebited = Amount + Charges); the rider gets the full amount.
+// The rider gets the full amount; Borla bears Hubtel's Send Money fee
+// (CD-118). `feePesewas` is what Hubtel took from the Disbursement balance
+// above the payout (actuals, `payoutActuals`): the charges when the fee is on
+// top of the amount, or the grossed-up part of the request when Hubtel takes
+// the fee out of the amount sent (P1-MON-HUB6, payout.feeMode).
 export const completeWithdrawal = (
   tx: Tx,
   p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },
@@ -635,7 +710,12 @@ export const completeWithdrawal = (
     actor: { type: 'webhook' },
   });
 
-export const failWithdrawal = (tx: Tx, p: { riderId: string; transactionId: string; amountPesewas: number }) =>
+// `actor`: the approving admin when Finance releases a stuck hold
+// (`payout.release`); the status check otherwise.
+export const failWithdrawal = (
+  tx: Tx,
+  p: { riderId: string; transactionId: string; amountPesewas: number; actor?: { type: 'staff'; id: string } },
+) =>
   postJournal(tx, {
     id: `wd:${p.transactionId}:failed`,
     kind: LEDGER_KIND.withdrawalFailed,
@@ -645,24 +725,30 @@ export const failWithdrawal = (tx: Tx, p: { riderId: string; transactionId: stri
     ],
     transactionId: p.transactionId,
     riderId: p.riderId,
-    actor: { type: 'webhook' },
+    actor: p.actor ?? { type: 'webhook' },
   });
 
 /**
  * A payout reported failed (and reversed) that the provider later confirms
  * paid: the money left, so the earnings are taken again (may fail if already
- * withdrawn; then Finance resolves it).
+ * withdrawn; then Finance resolves it). The provider fee is an expense, as on
+ * the normal success path (`completeWithdrawal`).
  */
 export const lateWithdrawalSuccess = (
   tx: Tx,
-  p: { riderId: string; transactionId: string; amountPesewas: number },
+  p: { riderId: string; transactionId: string; amountPesewas: number; feePesewas?: number },
 ) =>
   postJournal(tx, {
     id: `wd:${p.transactionId}:paid-after-failure`,
     kind: LEDGER_KIND.withdrawalPaid,
     legs: [
       { account: riderAccount(ACCOUNT.withdrawable, p.riderId), side: 'DEBIT', amountPesewas: p.amountPesewas },
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: Math.max(0, p.feePesewas ?? 0) },
+      {
+        account: platformAccount(ACCOUNT.providerCollection),
+        side: 'CREDIT',
+        amountPesewas: p.amountPesewas + Math.max(0, p.feePesewas ?? 0),
+      },
     ],
     transactionId: p.transactionId,
     riderId: p.riderId,
@@ -689,14 +775,21 @@ export const postRefundApproved = (
 
 export const postRefundPaid = (
   tx: Tx,
-  p: { refundId: string; bookingId: string; customerId: string; amountPesewas: number; actor: Actor },
+  // P1-MON-HUB: `feePesewas` is Hubtel's Send Money fee when the refund is
+  // paid by Send Money (Borla bears it; zero legs are dropped by postJournal).
+  p: { refundId: string; bookingId: string; customerId: string; amountPesewas: number; actor: Actor; feePesewas?: number },
 ) =>
   postJournal(tx, {
     id: `${p.refundId}:paid`,
     kind: LEDGER_KIND.refundPaid,
     legs: [
       { account: customerAccount(ACCOUNT.refundPayable, p.customerId), side: 'DEBIT', amountPesewas: p.amountPesewas },
-      { account: platformAccount(ACCOUNT.providerCollection), side: 'CREDIT', amountPesewas: p.amountPesewas },
+      { account: platformAccount(ACCOUNT.providerFeesExpense), side: 'DEBIT', amountPesewas: Math.max(0, p.feePesewas ?? 0) },
+      {
+        account: platformAccount(ACCOUNT.providerCollection),
+        side: 'CREDIT',
+        amountPesewas: p.amountPesewas + Math.max(0, p.feePesewas ?? 0),
+      },
     ],
     bookingId: p.bookingId,
     customerId: p.customerId,
@@ -768,11 +861,12 @@ export const postRiderCommissionWriteOff = async (
 
 /** Undisputed commission the rider still owes (CD-55). */
 export const undisputedDebtPesewas = async (riderId: string, db: Tx | typeof prisma = prisma) => {
-  const agg = await db.paymentAllocation.aggregate({
-    where: { riderId, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-    _sum: { commissionOutstandingPesewas: true },
+  // Summed per row: a disputed job still owes its undisputed part (E2E-40).
+  const rows = await db.paymentAllocation.findMany({
+    where: { riderId, commissionOutstandingPesewas: { gt: 0 } },
+    select: DEBT_ROW,
   });
-  return agg._sum.commissionOutstandingPesewas ?? 0;
+  return rows.reduce((sum, a) => sum + undisputedOutstandingOf(a), 0);
 };
 
 export type MoneyBlock = 'LOW_WALLET' | 'CASH_EXPOSURE' | 'DEBT_LIMIT';
@@ -839,14 +933,17 @@ export const loadRiderMoney = async (riderIds: string[]) => {
   const ids = riderIds.map(id => `rider:${id}:${ACCOUNT.operatingAvailable.code}:${DEFAULT_CURRENCY}`);
   const [accounts, debts] = await Promise.all([
     prisma.ledgerAccount.findMany({ where: { id: { in: ids } }, select: { ownerId: true, balancePesewas: true } }),
-    prisma.paymentAllocation.groupBy({
-      by: ['riderId'],
-      where: { riderId: { in: riderIds }, disputed: false, commissionOutstandingPesewas: { gt: 0 } },
-      _sum: { commissionOutstandingPesewas: true },
+    prisma.paymentAllocation.findMany({
+      where: { riderId: { in: riderIds }, commissionOutstandingPesewas: { gt: 0 } },
+      select: DEBT_ROW,
     }),
   ]);
   const available = new Map(accounts.map(a => [a.ownerId, a.balancePesewas]));
-  const debt = new Map(debts.map(d => [d.riderId as string, d._sum.commissionOutstandingPesewas ?? 0]));
+  const debt = new Map<string, number>();
+  for (const d of debts) {
+    if (!d.riderId) continue;
+    debt.set(d.riderId, (debt.get(d.riderId) ?? 0) + undisputedOutstandingOf(d));
+  }
   return riderIds.map(id => ({
     riderId: id,
     availablePesewas: available.get(id) ?? 0,
@@ -888,6 +985,7 @@ export const moneyPostings = {
   postCustomerWriteOff,
   postRiderCommissionWriteOff,
   undisputedDebtPesewas,
+  undisputedOutstandingOf,
   riderMoneyBlock,
   assertRiderMoneyInTx,
   loadRiderMoney,

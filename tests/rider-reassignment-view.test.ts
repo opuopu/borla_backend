@@ -54,6 +54,7 @@ jest.mock('@app/modules/dispatch/offerTimers', () => ({
   scheduleOfferTimeout: jest.fn(),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { recordJobEvent } from '@app/modules/jobEvents/jobEvent.service';
 import { onJobExpiredUnassigned } from '@app/modules/dispatch/dispatch.hooks';
@@ -197,12 +198,12 @@ describe('MA-6c0: customer cancels a paid job paused for review', () => {
     expect(db.booking.findFirst.mock.calls[0][0].where).toMatchObject({
       id: 'b1',
       status: 'pending',
-      riderId: null,
+      AND: [unset('riderId')],
       userId: 'cust1',
       riderSearchStatus: { in: ['scheduled', 'paused_review'] },
     });
     const write = db.booking.updateMany.mock.calls[0][0];
-    expect(write.where).toMatchObject({ riderSearchStatus: 'paused_review', riderId: null });
+    expect(write.where).toMatchObject({ riderSearchStatus: 'paused_review', AND: [unset('riderId')] });
     expect(write.data).toMatchObject({ status: 'cancelled', riderSearchStatus: 'cancelled' });
     expect(write.data.pauseHistory.set[0]).toMatchObject({ cancelledById: 'cust1' });
     expect(write.data.cancellationFee).toBeUndefined();

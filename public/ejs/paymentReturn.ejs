@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title><%= title %> | Borla Borla</title>
+    <style>
+      :root { --ink: #16241c; --muted: #5b6b62; --line: #dfe7e1; --bg: #f4f7f4; --card: #ffffff; --ok: #1f8a4c; --wait: #b7791f; --bad: #c0392b; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; line-height: 1.5; }
+      main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 32px 24px; text-align: center; }
+      .mark { width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 50%; }
+      .ok { background: var(--ok); } .wait { background: var(--wait); } .bad { background: var(--bad); }
+      h1 { margin: 0 0 8px; font-size: 22px; }
+      p { margin: 0 0 12px; color: var(--muted); font-size: 15px; }
+      .ref { font-size: 13px; word-break: break-all; }
+      a.button { display: block; margin-top: 20px; padding: 14px 16px; border-radius: 12px; background: var(--ok); color: #fff; font-weight: 600; text-decoration: none; }
+      .hint { margin-top: 14px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="mark <%= tone %>" aria-hidden="true"></div>
+      <h1><%= heading %></h1>
+      <p><%= body %></p>
+      <% if (reference) { %><p class="ref">Reference: <%= reference %></p><% } %>
+      <% if (appLink) { %><a class="button" href="<%= appLink %>">Return to the Borla Borla app</a><% } %>
+      <p class="hint">You can close this page. The app shows the final result of your payment.</p>
+    </main>
+  </body>
+</html>

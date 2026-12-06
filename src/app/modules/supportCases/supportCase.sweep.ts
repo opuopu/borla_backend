@@ -1,6 +1,7 @@
 // P2-SUP-2: minute sweep that marks SLA breaches once per case and kind. Every
 // mark is a conditional update (`...BreachedAt` still null), so it is safe on
 // every pod without a scheduled_runs claim.
+import { unset } from '../../utils/unset';
 import prisma from '../../shared/prisma';
 import { notificationService } from '../notifications/notification.service';
 import { CASE_EVENT, OPEN_STATUSES, SLA_PROFILE } from './supportCase.constants';
@@ -36,11 +37,13 @@ const markBreach = async (c: { id: string; caseNumber: string; priority: string 
   const res = await prisma.supportCase.updateMany({
     where: {
       id: c.id,
-      [field]: null,
       status: { in: OPEN_STATUSES },
-      // The pause stops the resolution clock only (CD-82).
-      ...(kind === 'resolution' ? { pausedAt: null } : {}),
-      ...(kind === 'first_response' ? { firstResponseAt: null } : { resolvedAt: null }),
+      AND: [
+        unset(field),
+        // The pause stops the resolution clock only (CD-82).
+        ...(kind === 'resolution' ? [unset('pausedAt')] : []),
+        kind === 'first_response' ? unset('firstResponseAt') : unset('resolvedAt'),
+      ],
     },
     data: { [field]: now, priority: next },
   });
@@ -67,8 +70,7 @@ export const runSlaSweep = async (now = new Date()) => {
   const first = await prisma.supportCase.findMany({
     where: {
       ...base,
-      firstResponseAt: null,
-      firstResponseBreachedAt: null,
+      AND: [unset('firstResponseAt'), unset('firstResponseBreachedAt')],
       firstResponseDueAt: { lte: now },
     },
     select: { id: true, caseNumber: true, priority: true },
@@ -79,9 +81,7 @@ export const runSlaSweep = async (now = new Date()) => {
   const resolution = await prisma.supportCase.findMany({
     where: {
       ...base,
-      pausedAt: null,
-      resolvedAt: null,
-      resolutionBreachedAt: null,
+      AND: [unset('pausedAt'), unset('resolvedAt'), unset('resolutionBreachedAt')],
       resolutionDueAt: { lte: now },
     },
     select: { id: true, caseNumber: true, priority: true },

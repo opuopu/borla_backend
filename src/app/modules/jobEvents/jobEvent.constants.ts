@@ -7,12 +7,18 @@ export const JOB_EVENT = {
   searchExpired: 'job.search_expired',
   searchRestarted: 'job.search_restarted',
   searchStopped: 'job.search_stopped',
+  // E2E-4: the customer started a stopped search again (same job).
+  searchResumed: 'job.search_resumed',
   // MA-5e2: a scheduled job's rider search starts before its slot.
   scheduledDispatchStarted: 'job.scheduled_dispatch_started',
   offerDeclined: 'job.offer_declined',
   // P1-DSP-2 sequential offers and re-matching (same Job ID).
   offerCreated: 'job.offer_created',
+  // AP-15d: Operations chose the rider for an offer.
+  manualOfferSent: 'job.manual_offer_sent',
   offerExpired: 'job.offer_expired',
+  // P2-RSK-2: a pending offer ended because the rider was restricted or frozen.
+  offerWithdrawn: 'job.offer_withdrawn',
   riderReleased: 'job.rider_released',
   accepted: 'job.accepted',
   arrivedPickup: 'job.arrived_pickup',

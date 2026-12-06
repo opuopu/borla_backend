@@ -5,6 +5,7 @@
 // conditional update (`assigneeId` still null / still the same agent), so two
 // assigners can never both win a case. The owner stays until closure or a
 // documented (reasoned) reassignment. Every change is a case event and an audit row.
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -161,7 +162,7 @@ const claimAuto = async (
   now: Date,
 ) => {
   const res = await prisma.supportCase.updateMany({
-    where: { id: c.id, assigneeId: null, status: { in: QUEUE_STATUSES } },
+    where: { id: c.id, AND: [unset('assigneeId')], status: { in: QUEUE_STATUSES } },
     data: {
       assigneeId: agent.userId,
       status: 'assigned',
@@ -179,7 +180,7 @@ const claimAuto = async (
   const held = await loadOf(agent.userId);
   if (held.active > caps.maxActive || held.urgent > caps.maxUrgent) {
     await prisma.supportCase.updateMany({
-      where: { id: c.id, assigneeId: agent.userId, acceptedAt: null, assignMode: 'auto' },
+      where: { id: c.id, assigneeId: agent.userId, AND: [unset('acceptedAt')], assignMode: 'auto' },
       data: {
         assigneeId: null,
         status: c.status,
@@ -236,7 +237,7 @@ export const assignQueued = async (now = new Date(), onlyIds?: string[]): Promis
   if (!(await getSetting('support.assignment.autoEnabled'))) return 0;
   const queued = await prisma.supportCase.findMany({
     where: {
-      assigneeId: null,
+      AND: [unset('assigneeId')],
       status: { in: QUEUE_STATUSES },
       ...(onlyIds ? { id: { in: onlyIds } } : {}),
     },
@@ -316,7 +317,7 @@ const returnToQueue = async (
     where: {
       id: c.id,
       assigneeId: c.assigneeId,
-      acceptedAt: null,
+      AND: [unset('acceptedAt')],
       status: c.status,
       ...(dueBefore ? { acceptDueAt: { lte: dueBefore } } : {}),
     },
@@ -351,7 +352,7 @@ const accept = async (id: string, actor: Actor, access: Access) => {
   }
   if (c.acceptedAt) return c;
   const res = await prisma.supportCase.updateMany({
-    where: { id, assigneeId: actor.userId, acceptedAt: null, status: { in: OPEN_STATUSES } },
+    where: { id, assigneeId: actor.userId, AND: [unset('acceptedAt')], status: { in: OPEN_STATUSES } },
     data: { acceptedAt: new Date(), acceptDueAt: null },
   });
   if (res.count !== 1) {
@@ -372,7 +373,7 @@ const accept = async (id: string, actor: Actor, access: Access) => {
 export const runAssignmentSweep = async (now = new Date()) => {
   const due = await prisma.supportCase.findMany({
     where: {
-      acceptedAt: null,
+      AND: [unset('acceptedAt')],
       acceptDueAt: { lte: now },
       assigneeId: { not: null },
       status: { in: OPEN_STATUSES },
@@ -388,7 +389,7 @@ export const runAssignmentSweep = async (now = new Date()) => {
     // A human reply since the assignment counts as taking the case.
     if (c.firstResponseAt && c.assignedAt && c.firstResponseAt >= c.assignedAt) {
       const res = await prisma.supportCase.updateMany({
-        where: { id: c.id, assigneeId: c.assigneeId, acceptedAt: null },
+        where: { id: c.id, assigneeId: c.assigneeId, AND: [unset('acceptedAt')] },
         data: { acceptedAt: now, acceptDueAt: null },
       });
       if (res.count === 1) {
@@ -408,7 +409,7 @@ export const runAssignmentSweep = async (now = new Date()) => {
 /** An agent who goes unavailable gives back what they have not accepted. */
 const returnPendingOf = async (userId: string) => {
   const pending = await prisma.supportCase.findMany({
-    where: { assigneeId: userId, acceptedAt: null, status: { in: OPEN_STATUSES } },
+    where: { assigneeId: userId, AND: [unset('acceptedAt')], status: { in: OPEN_STATUSES } },
     select: { id: true, assigneeId: true, status: true },
     take: 100,
   });
@@ -572,10 +573,10 @@ const updateAgent = async (
 
 /** Queue, caps and agent load for the assignment screen (the queue is zone scoped). */
 const overview = async (access: Access) => {
-  const where = { ...zoneWhere(access), assigneeId: null, status: { in: QUEUE_STATUSES } };
+  const where = { ...zoneWhere(access), AND: [unset('assigneeId')], status: { in: QUEUE_STATUSES } };
   const pendingWhere = {
     ...zoneWhere(access),
-    acceptedAt: null,
+    AND: [unset('acceptedAt')],
     assigneeId: { not: null },
     status: { in: OPEN_STATUSES },
   };

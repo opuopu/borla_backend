@@ -13,6 +13,7 @@ import {
 } from '../jobEvents/jobEvent.service';
 import { evaluateRidersForJob, TJobForDispatch } from './dispatch.service';
 import { scheduleOfferTimeout } from './offerTimers';
+import { unset } from '../../utils/unset';
 import {
   afterJobExpiredUnassigned,
   announceReassignmentPaused,
@@ -54,6 +55,36 @@ const liveOfferWhere = (now: Date) => ({
   expiresAt: { gt: new Date(now.getTime() - OFFER_ACCEPT_GRACE_MS) },
 });
 
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+/** E2E-70: candidates walked inside one offer transaction, at most. */
+const OFFER_WALK_LIMIT = 6;
+/** E2E-70: every candidate is busy and no end time is known: look again. */
+export const BUSY_RIDER_RETRY_MS = 5_000;
+
+/**
+ * E2E-70 (provisional rule): a rider holds at most
+ * `dispatch.maxLiveOffersPerRider` live offers. Called inside the offer
+ * transaction before the offer row is written. The write to the rider
+ * document makes two searches that pick the same rider conflict; the loser
+ * is retried and then counts the winner's offer. Also serialises against an
+ * accept by the same rider (which touches the same field).
+ */
+export const claimRiderOfferSlot = async (
+  tx: Tx,
+  riderId: string,
+  maxLive: number,
+) => {
+  await tx.user.updateMany({
+    where: { id: riderId },
+    data: { riderStateChangedAt: new Date() },
+  });
+  const live = await tx.jobOffer.count({
+    where: { riderId, ...liveOfferWhere(new Date()) },
+  });
+  return live < maxLive;
+};
+
 export type TDispatchJob = TJobForDispatch & {
   jobNumber?: string | null;
   riderSearchCycle: number;
@@ -61,10 +92,20 @@ export type TDispatchJob = TJobForDispatch & {
 };
 
 export type TOfferOutcome =
-  | { status: 'offered'; offers: { id: string; riderId: string; expiresAt: Date }[] }
+  | {
+      status: 'offered';
+      offers: { id: string; riderId: string; expiresAt: Date }[];
+      /** E2E-49: the search lock was released with the offer send. */
+      lockReleased: boolean;
+    }
   | { status: 'waiting'; nextCheckAt: Date }
   | { status: 'no_candidates'; nextCheckAt: Date }
-  | { status: 'aborted' };
+  | { status: 'aborted' }
+  /** AP-15d: a manual offer that was not allowed; `reasons` are codes. */
+  | { status: 'refused'; reasons: string[] };
+
+/** AP-15d: Operations picks one rider for this job (CD-127, provisional). */
+export type TManualOffer = { riderId: string; staffId: string; reason: string };
 
 /**
  * Expires one pending offer whose time is up. Idempotent: returns the
@@ -126,38 +167,57 @@ export const createOffersForJob = async (
   job: TDispatchJob,
   riderPayload: Record<string, unknown>,
   now = new Date(),
+  manual?: TManualOffer,
 ): Promise<TOfferOutcome> => {
-  const overdue = await prisma.jobOffer.findMany({
-    where: {
-      bookingId: job.id,
-      status: OFFER_STATUS.pending,
-      expiresAt: { lte: new Date(now.getTime() - OFFER_ACCEPT_GRACE_MS) },
-    },
-    select: { id: true },
-  });
-  for (const { id } of overdue) await expireOffer(id, now);
-
-  const prior = await prisma.jobOffer.findMany({
-    where: { bookingId: job.id, searchCycle: job.riderSearchCycle },
-    select: { riderId: true, status: true, offeredAt: true, expiresAt: true, wave: true },
-    orderBy: { offeredAt: 'desc' },
-  });
+  // E2E-36: the rider evaluation does not depend on the offer rows, so both
+  // run together (a timed-out offer chains to the next rider sooner).
+  const readPrior = async () => {
+    const overdue = await prisma.jobOffer.findMany({
+      where: {
+        bookingId: job.id,
+        status: OFFER_STATUS.pending,
+        expiresAt: { lte: new Date(now.getTime() - OFFER_ACCEPT_GRACE_MS) },
+      },
+      select: { id: true },
+    });
+    for (const { id } of overdue) await expireOffer(id, now);
+    return prisma.jobOffer.findMany({
+      where: { bookingId: job.id, searchCycle: job.riderSearchCycle },
+      select: { riderId: true, status: true, offeredAt: true, expiresAt: true, wave: true },
+      orderBy: { offeredAt: 'desc' },
+    });
+  };
+  const [prior, evaluation] = await Promise.all([
+    readPrior(),
+    evaluateRidersForJob(job),
+  ]);
   const live = prior.filter(
     o =>
       o.status === OFFER_STATUS.pending &&
       o.expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS > now.getTime(),
   );
 
-  const evaluation = await evaluateRidersForJob(job);
   const eligible = evaluation.riders.filter(r => r.eligible);
+  // AP-15d: a manual offer goes to the chosen rider only, and only when the
+  // same pipeline that matching uses says the rider is eligible.
+  const target = manual
+    ? evaluation.riders.find(r => r.riderId === manual.riderId)
+    : undefined;
+  if (manual) {
+    if (!target) return { status: 'refused', reasons: ['OUT_OF_POOL'] };
+    if (!target.eligible) return { status: 'refused', reasons: target.reasons };
+    if (live.length > 0) return { status: 'refused', reasons: ['LIVE_OFFER_EXISTS'] };
+  }
   const zoneId =
     eligible[0]?.zoneId ?? evaluation.riders[0]?.zoneId ?? undefined;
-  const [waveSize, timeoutSeconds] = await Promise.all([
+  const [waveSize, timeoutSeconds, maxLiveSetting] = await Promise.all([
     getSetting('dispatch.offersPerWave', zoneId ?? undefined),
     getSetting('dispatch.offerTimeoutSeconds', zoneId ?? undefined),
+    getSetting('dispatch.maxLiveOffersPerRider'),
   ]);
+  const maxLive = Math.max(1, Number(maxLiveSetting) || 1);
 
-  const slots = Number(waveSize) - live.length;
+  const slots = manual ? 1 : Number(waveSize) - live.length;
   if (slots <= 0) {
     const earliest = Math.min(...live.map(o => o.expiresAt.getTime()));
     return {
@@ -191,13 +251,39 @@ export const createOffersForJob = async (
         now.getTime() - lastExpired.get(r.riderId)! >= RE_OFFER_COOLDOWN_MS,
     )
     .sort((a, b) => lastExpired.get(a.riderId)! - lastExpired.get(b.riderId)!);
-  const picked = [...fresh, ...retry].slice(0, slots);
+  const wanted = target ? [target] : [...fresh, ...retry];
+
+  // E2E-70: riders already holding their limit of live offers (any job) are
+  // passed over, so the job goes to the next eligible rider. This read only
+  // orders the candidates; the guard inside the transaction decides.
+  const heldElsewhere = wanted.length
+    ? await prisma.jobOffer.findMany({
+        where: { riderId: { in: wanted.map(r => r.riderId) }, ...liveOfferWhere(now) },
+        select: { riderId: true, expiresAt: true },
+      })
+    : [];
+  const heldCount = new Map<string, number>();
+  for (const o of heldElsewhere) {
+    heldCount.set(o.riderId, (heldCount.get(o.riderId) ?? 0) + 1);
+  }
+  const candidates = wanted.filter(r => (heldCount.get(r.riderId) ?? 0) < maxLive);
+  const picked = candidates.slice(0, slots);
+  /** Every remaining candidate is busy with another job's offer. */
+  const waitForBusyRider = (): TOfferOutcome => {
+    const ends = [...live, ...heldElsewhere].map(o => o.expiresAt.getTime());
+    return {
+      status: 'waiting',
+      nextCheckAt: new Date(
+        ends.length
+          ? Math.min(...ends) + OFFER_ACCEPT_GRACE_MS
+          : Date.now() + BUSY_RIDER_RETRY_MS,
+      ),
+    };
+  };
 
   if (picked.length === 0) {
-    if (live.length > 0) {
-      const earliest = Math.min(...live.map(o => o.expiresAt.getTime()));
-      return { status: 'waiting', nextCheckAt: new Date(earliest + OFFER_ACCEPT_GRACE_MS) };
-    }
+    if (manual) return { status: 'refused', reasons: ['RIDER_BUSY'] };
+    if (live.length > 0 || heldElsewhere.length > 0) return waitForBusyRider();
     return {
       status: 'no_candidates',
       nextCheckAt: new Date(now.getTime() + NO_CANDIDATE_RETRY_MS),
@@ -205,7 +291,12 @@ export const createOffersForJob = async (
   }
 
   const wave = (prior[0]?.wave ?? 0) + 1;
-  const expiresAt = new Date(now.getTime() + Number(timeoutSeconds) * 1000);
+  // E2E-36: `now` was read before the rider evaluation (seconds ago), so the
+  // window is not counted from it. The rows are saved with a provisional
+  // window from the clock here and re-stamped at the moment of sending below.
+  const timeoutMs = Number(timeoutSeconds) * 1000;
+  const savedAt = new Date();
+  const provisionalExpiresAt = new Date(savedAt.getTime() + timeoutMs);
   const eligibility = {
     considered: evaluation.riders.length,
     eligible: eligible.length,
@@ -224,11 +315,13 @@ export const createOffersForJob = async (
         id: job.id,
         status: 'pending',
         riderSearchStatus: 'active',
-        OR: [{ riderId: null }, { riderId: { isSet: false } }],
+        AND: [unset('riderId')],
       },
       data: {
         lastRiderSearchAt: now,
-        nextRiderSearchAt: new Date(expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS),
+        nextRiderSearchAt: new Date(
+          provisionalExpiresAt.getTime() + OFFER_ACCEPT_GRACE_MS,
+        ),
         notifiedRiderIds: [
           ...job.notifiedRiderIds,
           ...picked.map(r => r.riderId).filter(id => !job.notifiedRiderIds.includes(id)),
@@ -236,8 +329,22 @@ export const createOffersForJob = async (
       },
     });
     if (count !== 1) return null;
-    const offers = [];
-    for (const [i, r] of picked.entries()) {
+    if (manual) {
+      // Same transaction as the offer: the job is still open and unassigned.
+      await recordJobEvent(tx, {
+        bookingId: job.id,
+        type: JOB_EVENT.manualOfferSent,
+        actor: { type: 'staff', id: manual.staffId },
+        reason: manual.reason,
+        data: { riderId: manual.riderId },
+      });
+    }
+    const offers: { id: string; riderId: string; expiresAt: Date }[] = [];
+    for (const r of candidates.slice(0, OFFER_WALK_LIMIT)) {
+      if (offers.length >= slots) break;
+      // E2E-70: atomic per-rider limit; a busy rider is passed over.
+      if (!(await claimRiderOfferSlot(tx, r.riderId, maxLive))) continue;
+      const i = offers.length;
       const offer = await tx.jobOffer.create({
         data: {
           bookingId: job.id,
@@ -251,9 +358,11 @@ export const createOffersForJob = async (
           distanceKm: r.distanceKm,
           loadBags: r.loadBags,
           timeoutSeconds: Number(timeoutSeconds),
-          offeredAt: now,
-          expiresAt,
-          eligibility,
+          offeredAt: savedAt,
+          expiresAt: provisionalExpiresAt,
+          eligibility: manual
+            ? { ...eligibility, manual: { staffId: manual.staffId, reason: manual.reason } }
+            : eligibility,
         },
         select: { id: true, riderId: true, expiresAt: true },
       });
@@ -267,28 +376,89 @@ export const createOffersForJob = async (
           wave,
           rank: i + 1,
           distanceKm: r.distanceKm,
-          expiresAt: expiresAt.toISOString(),
+          expiresAt: provisionalExpiresAt.toISOString(),
           eligibleRiders: eligible.length,
         },
       });
       offers.push(offer);
     }
+    // The first write listed the planned riders; if the guard passed over
+    // one of them, store the riders who were really offered the job.
+    const offered = offers.map(o => o.riderId);
+    if (
+      offered.length !== picked.length ||
+      offered.some((riderId, i) => riderId !== picked[i].riderId)
+    ) {
+      await tx.booking.updateMany({
+        where: { id: job.id, status: 'pending', AND: [unset('riderId')] },
+        data: {
+          notifiedRiderIds: [
+            ...job.notifiedRiderIds,
+            ...offered.filter(riderId => !job.notifiedRiderIds.includes(riderId)),
+          ],
+        },
+      });
+    }
     return offers;
   });
   if (!created) return { status: 'aborted' };
+  if (manual && created.length === 0) {
+    return { status: 'refused', reasons: ['RIDER_BUSY'] };
+  }
+  // E2E-70: another search offered these riders a job first; this job waits
+  // for the next pass (the caller stores the re-check time and frees the lock).
+  if (created.length === 0) {
+    return {
+      status: 'waiting',
+      nextCheckAt: new Date(Date.now() + BUSY_RIDER_RETRY_MS),
+    };
+  }
+
+  // E2E-36: the 30 s (zone setting) count from the send, not from the start
+  // of this step. The stamp is taken here, the riders are told at once, and
+  // the rows are moved to the same window; an accept is judged against the row.
+  // If that write fails the rows keep the provisional window, which ends a
+  // moment earlier (inside the accept grace).
+  const sentAt = new Date();
+  const expiresAt = new Date(sentAt.getTime() + timeoutMs);
+  const createdIds = created.map(o => o.id);
+  const restamp = Promise.all([
+    prisma.jobOffer.updateMany({
+      where: { id: { in: createdIds }, status: OFFER_STATUS.pending },
+      data: { offeredAt: sentAt, expiresAt },
+    }),
+    prisma.booking.updateMany({
+      where: {
+        id: job.id,
+        status: 'pending',
+        riderSearchStatus: 'active',
+        OR: [{ riderId: null }, { riderId: { isSet: false } }],
+      },
+      data: {
+        nextRiderSearchAt: new Date(expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS),
+        // E2E-49: the search step's lock ends here, at the send. Nothing
+        // after this point writes the booking, so an accept that arrives
+        // while the timers and notices below are still being stored does not
+        // meet a write conflict on it.
+        riderSearchLockUntil: null,
+      },
+    }),
+  ]).then(
+    () => true,
+    error => {
+      console.error('Offer window not re-stamped:', (error as Error)?.name);
+      return false;
+    },
+  );
 
   for (const offer of created) {
-    await scheduleOfferTimeout(
-      offer.id,
-      offer.expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS - Date.now(),
-    ).catch(error =>
-      // The minute sweep still expires it.
-      console.error('Offer timer not scheduled:', (error as Error)?.name),
-    );
     const offerData = {
       offerId: offer.id,
-      offerExpiresAt: offer.expiresAt.toISOString(),
+      offerExpiresAt: expiresAt.toISOString(),
       offerTimeoutSeconds: Number(timeoutSeconds),
+      // E2E-62: every offer names its job, a repeated one too (the caller's
+      // payload did not always carry it).
+      jobNumber: job.jobNumber ?? null,
     };
     emitToUser(offer.riderId, 'offer.created', {
       ...riderPayload,
@@ -310,9 +480,21 @@ export const createOffersForJob = async (
       data: {
         offerId: offer.id,
         jobId: job.id,
+        ...(job.jobNumber ? { jobNumber: job.jobNumber } : {}),
         deepLink: `borla://job/${job.id}`,
       },
     });
+  }
+  const restamped = await restamp;
+  const offers = restamped ? created.map(o => ({ ...o, expiresAt })) : created;
+  for (const offer of offers) {
+    await scheduleOfferTimeout(
+      offer.id,
+      offer.expiresAt.getTime() + OFFER_ACCEPT_GRACE_MS - Date.now(),
+    ).catch(error =>
+      // The minute sweep still expires it.
+      console.error('Offer timer not scheduled:', (error as Error)?.name),
+    );
   }
   await notificationService
     .createNotificationForUsers(
@@ -328,7 +510,7 @@ export const createOffersForJob = async (
       console.error('Offer notification failed:', (error as Error)?.name),
     );
 
-  return { status: 'offered', offers: created };
+  return { status: 'offered', offers, lockReleased: restamped };
 };
 
 /**
@@ -337,7 +519,7 @@ export const createOffersForJob = async (
  * the riders whose offers were cancelled (to notify after commit).
  */
 export const acceptOfferInTransaction = async (
-  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  tx: Tx,
   bookingId: string,
   riderId: string,
   now = new Date(),
@@ -540,10 +722,30 @@ export const releaseRider = async (input: {
       : 'Your rider is no longer available and the search time has ended. You can request again.',
   });
   if (input.actor.type === 'staff') {
+    // E2E-35 (R18): the rider is told on the socket and in the notification
+    // list (which also sends the push), never silently dropped from the job.
+    const riderMessage =
+      'Operations removed you from this job. It is being given to another rider.';
     emitToUser(riderId, 'booking:released', {
       bookingId: booking.id,
-      message: 'Operations removed you from this job.',
+      jobNumber: booking.jobNumber ?? null,
+      reason: releaseCode,
+      message: riderMessage,
     });
+    await notificationService
+      .createNotificationForUsers([riderId], {
+        type: 'booking_released',
+        title: 'Job Reassigned',
+        message: riderMessage,
+        data: {
+          bookingId: booking.id,
+          jobNumber: booking.jobNumber ?? null,
+          reason: releaseCode,
+        },
+      } as never)
+      .catch(error =>
+        console.error('Release notification failed:', (error as Error)?.name),
+      );
   }
   if (pause) await announceReassignmentPaused(booking.id, droppers.size);
   if (!stillValid) await afterJobExpiredUnassigned(booking.id);

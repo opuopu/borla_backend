@@ -5,6 +5,20 @@ import auth from '../../middleware/auth';
 import { MONEY_ADMIN_ROLES, USER_ROLE } from '../users/user.constants';
 import validateRequest from '../../middleware/validateRequest';
 import { walletValidations } from './wallet.validation';
+import { noteHubtelCallbackSource } from '../payments/hubtel.callbackSource';
+import { registerApprovalExecutor } from '../approvals/approval.registry';
+import { executePayoutRelease } from './payout.sweep';
+import { executePayoutNameReview } from './payout.verification';
+
+// P1-MON-HUB (review): Finance release of a stuck withdrawal hold. Prepared
+// with POST /approvals (type `payout.release`, payload { clientReference },
+// amountPesewas = the withdrawal amount); maker-checker, no self-approval.
+registerApprovalExecutor('payout.release', executePayoutRelease);
+// P1-MON-HUB2: Finance accepts a payout wallet whose name does not match the
+// rider (only needed when `payout.verification.mode` is `enforce`). Prepared
+// with POST /approvals (type `payout.name_review`, payload { riderId, msisdn,
+// channel }); the approval covers that number + network only.
+registerApprovalExecutor('payout.name_review', executePayoutNameReview);
 
 const router = Router();
 const upload = multer();
@@ -26,6 +40,7 @@ router.post(
  */
 router.post(
   '/receive-callback',
+  noteHubtelCallbackSource('wallets/receive-callback'),
   upload.none(),
   walletControllers.handleTopUpCallback,
 );
@@ -55,9 +70,13 @@ router.post(
 );
 
 // 2. HUBTEL CALLBACKS (Public: Hubtel hits these)
-// These MUST match the PrimaryCallbackURL sent in your Hubtel request
-// router.post('/receive-callback', walletControllers.handleReceiveCallback);
-router.post('/send-callback', walletControllers.handleSendCallback);
+// These MUST match the PrimaryCallbackURL sent in the Hubtel request.
+// (`/receive-callback` for top-ups is registered above.)
+router.post(
+  '/send-callback',
+  noteHubtelCallbackSource('wallets/send-callback'),
+  walletControllers.handleSendCallback,
+);
 
 // Route for assigning bonuses to Riders
 router.post(
@@ -71,6 +90,7 @@ router.post(
 
 router.post(
   '/bonus-callback',
+  noteHubtelCallbackSource('wallets/bonus-callback'),
   upload.none(),
   walletControllers.handleBonusCallback,
 );

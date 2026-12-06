@@ -29,6 +29,15 @@ const login = catchAsync(async (req: Request, res: Response) => {
       data: result,
     });
   }
+  // AP-15e: a temporary password gets a change step, no tokens and no cookies.
+  if ('passwordChangeRequired' in result) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Password change required',
+      data: result,
+    });
+  }
   const { refreshToken } = result;
   const cookieOptions: any = {
     // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
@@ -50,6 +59,27 @@ const login = catchAsync(async (req: Request, res: Response) => {
     data: result,
   });
 });
+// AP-15e: forced change of a temporary password; same response as a login.
+const changeTemporaryPassword = catchAsync(async (req: Request, res: Response) => {
+  const result = await authServices.changeTemporaryPassword(req.body, req);
+  const cookieOptions: any = {
+    secure: config.NODE_ENV === 'production',
+    httpOnly: true,
+    maxAge: 31536000000,
+  };
+  if (config.NODE_ENV === 'production') {
+    cookieOptions.sameSite = 'none';
+  }
+  res.cookie('refreshToken', result.refreshToken, cookieOptions);
+  res.cookie('token', result.refreshToken, cookieOptions);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Password changed successfully',
+    data: result,
+  });
+});
+
 // P2-SEC-1: second step of a staff login; same response as a normal login.
 const verifyTwoFactor = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.verifyTwoFactorLogin(req.body, req);
@@ -244,6 +274,7 @@ export const authControllers = {
   logout,
   signup,
   login,
+  changeTemporaryPassword,
   verifyTwoFactor,
   changePassword,
   forgotPassword,

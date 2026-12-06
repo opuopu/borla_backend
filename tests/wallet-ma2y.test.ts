@@ -1,5 +1,11 @@
 // MA-2y: withdraw channel check, validated + idempotent top-up, rider payout
 // options, account code on wallet entries. Prisma is the in-memory fake.
+// P1-MON-HUB6: this file pins payout.feeMode = on_top (the request Amount is
+// the payout itself). The from_principal mode is in hubtel-fee-mode.test.ts.
+jest.mock('../src/app/modules/payments/hubtel.payoutFee', () => ({
+  ...jest.requireActual('../src/app/modules/payments/hubtel.payoutFee'),
+  payoutSendPesewas: async (netPesewas: number) => netPesewas,
+}));
 jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
 jest.mock('@app/shared/prisma', () => {
   const { createFakePrisma } = require('./helpers/fakePrisma');

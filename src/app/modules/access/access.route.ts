@@ -11,6 +11,7 @@ import {
 } from './access.middleware';
 import { twoFactorResetServices } from './access.twoFactorReset';
 import { accessServices } from './access.service';
+import { createStaffServices } from './access.createStaff';
 import { accessValidations } from './access.validation';
 
 const router = Router();
@@ -59,6 +60,30 @@ router.get(
       success: true,
       message: 'Staff retrieved successfully',
       data: await accessServices.listStaff(),
+    });
+  }),
+);
+
+// AP-15e (CD-125): create a staff user with a one-time temporary password.
+router.post(
+  '/staff',
+  requirePermission('admin.staff:do'),
+  validateRequest(accessValidations.createStaffZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    const result = await createStaffServices.createStaff(
+      req.body,
+      actorOf(req),
+      getAccess(res),
+    );
+    // The password is in this one response only.
+    res.setHeader('Cache-Control', 'no-store');
+    sendResponse(res, {
+      statusCode: httpStatus.CREATED,
+      success: true,
+      message: result.approval
+        ? 'Staff user created; privileged profiles wait for approval'
+        : 'Staff user created',
+      data: result,
     });
   }),
 );

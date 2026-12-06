@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -412,7 +413,7 @@ export const runScheduledSnapshots = async (now: Date = new Date()) => {
     if (!existing || existing.finishedAt) return { ran: false, reason: 'already_ran' };
     if (now.getTime() - existing.startedAt.getTime() < RESUME_AFTER_MS) return { ran: false, reason: 'running' };
     const claimed = await prisma.scheduledRun.updateMany({
-      where: { id: runId, finishedAt: null, startedAt: existing.startedAt },
+      where: { id: runId, AND: [unset('finishedAt')], startedAt: existing.startedAt },
       data: { startedAt: now },
     });
     if (claimed.count !== 1) return { ran: false, reason: 'running' };

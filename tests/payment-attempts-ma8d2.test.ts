@@ -20,7 +20,7 @@ jest.mock('@app/shared/prisma', () => ({
 }));
 jest.mock('../src/app/modules/payments/payment.fee', () => ({
   ...jest.requireActual('../src/app/modules/payments/payment.fee'),
-  momoCustomerFeeBasisPoints: jest.fn().mockResolvedValue(0),
+
 }));
 jest.mock('@app/utils/socket', () => ({
   emitToUser: jest.fn(),

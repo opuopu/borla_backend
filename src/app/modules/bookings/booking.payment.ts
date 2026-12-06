@@ -10,7 +10,7 @@ import { pesewasToGhs } from '../../utils/money';
 import { describeError } from '../../utils/safeLog';
 import { emitToUser } from '../../utils/socket';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
-import { recordJobEvent } from '../jobEvents/jobEvent.service';
+import { JobEventInput, recordNumberedJobEvents } from '../jobEvents/jobEvent.service';
 import { ledgerTransaction } from '../ledger/ledger.service';
 import { AllocationMethod, moneyPostings } from '../ledger/ledger.postings';
 import { hasPendingQuote } from '../pricing/pricing.service';
@@ -127,24 +127,27 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
         ...(method === 'cash' ? { paidAt: now } : {}),
         ...(method === 'receivable' ? { paymentReceivable: true } : {}),
         paymentCollectedAt: now,
+        // E2E-54: this write also numbers the two events below (one
+        // createMany at the end instead of two writes per event).
+        eventSeq: { increment: 2 },
       },
     });
     if (count !== 1) throw new AppError(httpStatus.CONFLICT, 'Booking changed; payment was not confirmed');
-    await recordJobEvent(tx, {
+    const confirmed: JobEventInput = {
       bookingId: booking.id,
       type: JOB_EVENT.paymentConfirmed,
       fromStatus: 'garbage_collected',
       toStatus: 'payment_collected',
       actor: actor.type === 'rider' ? { type: 'rider', id: actor.id } : { type: 'system' },
       data: { method: method === 'momo' ? 'online' : method },
-    });
+    };
     const { allocation } = await moneyPostings.allocateJob(tx, {
       booking,
       method,
       transactionId: onlineTxn?.id ?? (method === 'cash' ? cashTxn!.id : null),
       actor: actor.type === 'rider' ? { type: 'rider', id: actor.id } : { type: 'system' },
     });
-    await recordJobEvent(tx, {
+    const allocated: JobEventInput = {
       bookingId: booking.id,
       type: method === 'receivable' ? JOB_EVENT.customerReceivableOpened : JOB_EVENT.paymentAllocated,
       actor: { type: 'system' },
@@ -156,8 +159,10 @@ export const confirmJobPayment = async (booking: BookingRow, actor: Actor) => {
         riderSharePesewas: allocation.riderSharePesewas,
         commissionBps: allocation.commissionBps,
       },
-    });
-    return tx.booking.findUniqueOrThrow({ where: { id: booking.id } });
+    };
+    const row = await tx.booking.findUniqueOrThrow({ where: { id: booking.id } });
+    await recordNumberedJobEvents(tx, [row], [confirmed, allocated]);
+    return row;
   });
 };
 

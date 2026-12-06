@@ -48,6 +48,20 @@ const handlePrismaKnownError = (err: any): TGenericErrorResponse => {
       statusCode = 404;
       break;
 
+    // E2E-60: an interactive transaction ran past its time limit (or could
+    // not start in time). It is normally rolled back; the outcome of a limit
+    // reached during the commit is not known, so the user is asked to look first.
+    case 'P2028':
+      message = 'This step took too long and may not have been saved. Refresh, then try again if needed.';
+      statusCode = 503;
+      break;
+
+    // Too many write conflicts with another change to the same record.
+    case 'P2034':
+      message = 'This record was changed at the same time. Please try again.';
+      statusCode = 409;
+      break;
+
     default:
       message = 'Database operation failed. Please check your data.';
   }

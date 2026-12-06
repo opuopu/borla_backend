@@ -6,6 +6,7 @@ import {
   IUpdateStation,
   IStationQuery,
 } from './station.interface';
+import { keepStoredMapsLink, stationView } from './station.view';
 
 const createStation = async (payload: ICreateStation) => {
   // Verify zone exists
@@ -35,7 +36,7 @@ const createStation = async (payload: ICreateStation) => {
     },
   });
 
-  return station;
+  return stationView(station);
 };
 
 // MA-2z: riders read active stations only, a page of up to 100 (the app lists
@@ -83,7 +84,8 @@ const getAllStations = async (query: IStationQuery, role?: string) => {
   ]);
 
   return {
-    data: stations,
+    // E2E-56: clean `address` + separate `mapsUrl`.
+    data: stations.map(stationView),
     meta: {
       page: Number(page),
       limit: Number(limit),
@@ -111,7 +113,7 @@ const getStationById = async (id: string) => {
     throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
   }
 
-  return station;
+  return stationView(station);
 };
 
 const updateStation = async (id: string, payload: IUpdateStation) => {
@@ -125,7 +127,11 @@ const updateStation = async (id: string, payload: IUpdateStation) => {
 
   const updatedStation = await prisma.station.update({
     where: { id },
-    data: payload,
+    // E2E-56: an address edited without a link keeps the stored map link.
+    data:
+      typeof payload.address === 'string'
+        ? { ...payload, address: keepStoredMapsLink(payload.address, station.address) }
+        : payload,
     include: {
       zone: {
         select: {
@@ -136,7 +142,7 @@ const updateStation = async (id: string, payload: IUpdateStation) => {
     },
   });
 
-  return updatedStation;
+  return stationView(updatedStation);
 };
 
 const deleteStation = async (id: string) => {
@@ -183,7 +189,7 @@ const getStationsByRiderZone = async (riderId: string) => {
     },
   });
 
-  return stations;
+  return stations.map(stationView);
 };
 
 export const stationServices = {

@@ -11,6 +11,7 @@ jest.mock('@app/modules/notifications/notification.service', () => ({
   notificationService: { createNotificationForUsers: jest.fn() },
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { notificationService } from '@app/modules/notifications/notification.service';
 import {
@@ -93,8 +94,8 @@ describe('breach sweep', () => {
     db.supportCase.updateMany.mockResolvedValueOnce({ count: 1 });
     expect(await runSlaSweep(at('2026-11-14T10:00:00Z'))).toBe(1);
     const call = db.supportCase.updateMany.mock.calls[0][0];
-    expect(call.where.firstResponseBreachedAt).toBeNull();
-    expect(call.where.pausedAt).toBeUndefined(); // first-reply clock never pauses (CD-82)
+    expect(call.where.AND).toContainEqual(unset('firstResponseBreachedAt'));
+    expect(call.where.AND).not.toContainEqual(unset('pausedAt')); // first-reply clock never pauses (CD-82)
     expect(call.data.priority).toBe('high');
     expect(db.supportCaseEvent.create).toHaveBeenCalledTimes(1);
     expect(notificationService.createNotificationForUsers).toHaveBeenCalledWith(
@@ -114,8 +115,8 @@ describe('breach sweep', () => {
     db.supportCase.findMany.mockResolvedValue([]);
     await runSlaSweep(at('2026-11-14T10:00:00Z'));
     const where = db.supportCase.findMany.mock.calls[0][0].where;
-    expect(where.pausedAt).toBeUndefined();
-    expect(where.firstResponseAt).toBeNull();
+    expect(where.AND).not.toContainEqual(unset('pausedAt'));
+    expect(where.AND).toContainEqual(unset('firstResponseAt'));
     expect(where.firstResponseDueAt).toEqual({ lte: at('2026-11-14T10:00:00Z') });
   });
 });
@@ -125,7 +126,7 @@ describe('first response', () => {
     db.supportCase.findMany.mockResolvedValue([{ id: 'c1' }]);
     db.supportCase.updateMany.mockResolvedValueOnce({ count: 1 });
     expect(await markFirstResponse({ chatId: 'chat1' }, 'chat')).toBe(1);
-    expect(db.supportCase.findMany.mock.calls[0][0].where).toMatchObject({ chatId: 'chat1', firstResponseAt: null });
+    expect(db.supportCase.findMany.mock.calls[0][0].where).toMatchObject({ chatId: 'chat1', AND: [unset('firstResponseAt')] });
     expect(db.supportCaseEvent.create).toHaveBeenCalledTimes(1);
 
     db.supportCaseEvent.create.mockClear();
@@ -150,7 +151,7 @@ describe('CSAT', () => {
     const r = await supportQualityServices.submitCsat('u1', 'c1', { score: 5 }, now);
     expect(r.csatScore).toBe(5);
     expect(db.supportCase.findFirst.mock.calls[0][0].where).toEqual({ id: 'c1', requesterId: 'u1' });
-    expect(db.supportCase.updateMany.mock.calls[0][0].where).toMatchObject({ requesterId: 'u1', csatScore: null });
+    expect(db.supportCase.updateMany.mock.calls[0][0].where).toMatchObject({ requesterId: 'u1', AND: [unset('csatScore')] });
   });
   it('is 404 for someone else, 409 when already rated', async () => {
     db.supportCase.findFirst.mockResolvedValue(null);

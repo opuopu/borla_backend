@@ -14,6 +14,20 @@ const assignZodSchema = z.object({
     .strict(),
 });
 
+const createStaffZodSchema = z.object({
+  body: z
+    .object({
+      name: z.string().trim().min(2).max(100),
+      email: z.string().trim().toLowerCase().email().max(200),
+      phoneNumber: z.string().trim().min(7).max(20).optional(),
+      profiles: z.array(z.string().min(2).max(10)).min(1).max(6),
+      zoneIds: z.array(objectId).max(100).optional(),
+      allZones: z.boolean().optional(),
+      reason: z.string().trim().min(5).max(500),
+    })
+    .strict(),
+});
+
 const deputyZodSchema = z.object({
   params: z.object({ userId: objectId }),
   body: z
@@ -32,6 +46,7 @@ const twoFactorResetZodSchema = z.object({
 
 export const accessValidations = {
   assignZodSchema,
+  createStaffZodSchema,
   deputyZodSchema,
   twoFactorResetZodSchema,
 };

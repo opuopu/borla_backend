@@ -2,15 +2,14 @@ import { Request, Response } from 'express';
 import catchAsync from '../../utils/catchAsync';
 import { UploadedFiles } from '@app/middleware/uploadMulti';
 import {
-  uploadToS3,
   getS3KeyFromUrl,
   deleteFromS3,
   deleteManyFromS3,
 } from '../../utils/s3';
+import { s3Active, storeUpload } from '../../utils/fileStore';
 import { userService } from './user.service';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
-import { otpServices } from '../otp/otp.service';
 import fs from 'fs';
 import prisma from '../../shared/prisma';
 import { toPublicUploadPath } from '../../utils/filePathSanitizer';
@@ -26,15 +25,13 @@ const createUser = catchAsync(async (req: Request, res: Response) => {
     // });
   }
   const result = await userService.create(req.body);
-  const sendOtp = await otpServices.resendOtp({
-    email: result.email,
-    phoneNumber: result.phoneNumber,
-  });
+  // E2E-42: the account is verified at creation, so no OTP is sent
+  // (`otpToken` stays in the answer as null for older clients).
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
     message: 'User created successfully',
-    data: { user: result, otpToken: sendOtp },
+    data: { user: result, otpToken: null },
   });
 });
 
@@ -184,7 +181,7 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
     }
 
     // Delete old one from S3 if it exists
-    if (user?.profilePictureS3) {
+    if (user?.profilePictureS3 && s3Active()) {
       const oldKey = getS3KeyFromUrl(user.profilePictureS3);
       if (oldKey) {
         const deletedFromS3 = await deleteFromS3(oldKey);
@@ -197,11 +194,12 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
 
     const fileName = `images/user/profile/${Date.now()}-${profileFile.originalname}`;
 
-    // Uncomment below to use S3 upload
-    updateBody.profilePictureS3 = await uploadToS3({
+    // E2E-34: S3 copy; in local mode the disk path above is reused.
+    updateBody.profilePictureS3 = await storeUpload({
       file: { ...profileFile, buffer: fileBuffer }, // Pass the buffer manually,
       fileName,
       contentType: profileFile.mimetype,
+      localCopy: updateBody.profilePicture,
     });
 
   }
@@ -218,7 +216,7 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
     }
 
     // Delete old cards from S3
-    if (user?.ghanaCardIdS3 && Array.isArray(user.ghanaCardIdS3)) {
+    if (user?.ghanaCardIdS3 && Array.isArray(user.ghanaCardIdS3) && s3Active()) {
       const oldKeys = user.ghanaCardIdS3
         .map(url => getS3KeyFromUrl(url))
         .filter(Boolean);
@@ -237,10 +235,12 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
     updateBody.ghanaCardIdS3 = await Promise.all(
       files.ghanaCardId.map(file => {
         const fileBuffer = fs.readFileSync(file.path); // Read each file!
-        return uploadToS3({
+        return storeUpload({
           file: { ...file, buffer: fileBuffer }, // Pass the buffer,
           fileName: `images/user/ghana-cards/${Date.now()}-${file.originalname}`,
           contentType: file.mimetype,
+          // Local mode: the protected (signed-link) disk copy, never a second one.
+          localCopy: toPublicUploadPath(file.path),
         });
       }),
     );

@@ -67,6 +67,25 @@ const followUpMinutes = (label: string, minutes: number) => ({
   source: 'CD-90 (value provisional)',
 });
 
+// AP-15f (CD-124): department SLA. Time a department has to accept and to resolve a case
+// handed to it (support-hour minutes). 30 min / 8 h for every department until the client gives values.
+const departmentAccept = (label: string) => ({
+  description: `Department SLA, ${label}: accept a case handed to the department within this many support-hour minutes (provisional)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(1440),
+  default: 30,
+  source: 'CD-124 (value provisional)',
+});
+const departmentResolve = (label: string) => ({
+  description: `Department SLA, ${label}: resolve a case handed to the department within this many support-hour minutes (provisional)`,
+  unit: 'minutes' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(1).max(43_200),
+  default: 480,
+  source: 'CD-124 (value provisional)',
+});
+
 // P2-SUP-5 (CD-80): internal team task deadlines (support-hour minutes) and who is notified.
 const taskAck = (label: string, minutes: number) => ({
   description: `Support team task, ${label}: acknowledge within this many support-hour minutes`,
@@ -189,6 +208,14 @@ export const SETTINGS = {
     schema: z.number().int().min(0).max(720),
     default: 30,
     source: 'MA-5e2 (provisional)',
+  },
+  'dispatch.maxLiveOffersPerRider': {
+    description: 'Live offers one rider may hold at the same time (1 = one offer at a time)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(10),
+    default: 1,
+    source: 'E2E-70 (provisional)',
   },
   'dispatch.offersPerWave': {
     description: 'Riders offered the job at the same time (1 = sequential)',
@@ -385,12 +412,12 @@ export const SETTINGS = {
   },
   'payments.momoCustomerFeeBasisPoints': {
     description:
-      'PROVISIONAL until Hubtel confirms: estimated MoMo checkout fee the customer pays on top of the job price, shown before checkout (display only; Hubtel adds its own fee, the job price, commission and ledger are unchanged)',
+      'DEPRECATED (P1-MON-HUB5), no longer read: the checkout fee estimate now comes from the Hubtel published consumer-pays fee table (utils/hubtelFees.ts). Was: estimated MoMo checkout fee in basis points, display only',
     unit: 'basis_points',
     zoneOverridable: false,
     schema: z.number().int().min(0).max(1_000),
     default: 0,
-    source: 'CD-50 (provisional, MA-1y)',
+    source: 'CD-50 (MA-1y; deprecated by P1-MON-HUB5)',
   },
   'wallet.debtBlockThreshold': {
     description:
@@ -401,6 +428,29 @@ export const SETTINGS = {
     default: 10_000,
     source: 'CD-55',
   },
+  // P1-MON-HUB (review): Send Money payouts. A payout or refund payout that
+  // was marked failed is still re-checked for this many days (Hubtel can pay
+  // late); a withdrawal that stays pending without a usable Hubtel status
+  // raises a Finance alert after this many minutes (and may then be released
+  // by a `payout.release` approval).
+  'payout.failedRecheckDays': {
+    description:
+      'Days a failed withdrawal, bonus or Send Money refund is still re-checked with Hubtel for a late success (0 = never)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(30),
+    default: 3,
+    source: 'P1-MON-HUB money review (provisional)',
+  },
+  'payout.stuckAlertMinutes': {
+    description:
+      'Minutes after which a withdrawal or bonus still pending without a final Hubtel status raises a Finance alert; also the minimum age before Finance may release the hold',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(10).max(10_080),
+    default: 30,
+    source: 'P1-MON-HUB money review (provisional)',
+  },
   'refund.providerCallsEnabled': {
     description:
       'Send approved refunds to Hubtel automatically; off until the owner configures Hubtel (Finance marks them paid by hand meanwhile)',
@@ -409,6 +459,133 @@ export const SETTINGS = {
     schema: z.boolean(),
     default: false,
     source: 'CD-40, CD-70',
+  },
+  // P1-MON-HUB2 (CD-117): Hubtel allows every API Borla needs, so the Refund
+  // API is the default transport; Send Money stays the fallback (CD-116).
+  'refund.provider': {
+    description:
+      'How an approved refund is paid when provider calls are on: refundApi = Hubtel Refund API when it can take the refund (full amount of a mobile money payment, at least GHS 1, inside the age limit), Send Money for every other refund and when the Refund API answers that the order is not eligible; sendMoney = always Hubtel Send Money to the customer account phone number',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['sendMoney', 'refundApi']),
+    default: 'refundApi',
+    source: 'CD-117',
+  },
+  // P1-MON-HUB4 (CD-119): two-person close of a "nothing left" refund.
+  'refund.closeConfirmed.minWaitHours': {
+    description:
+      'Hours that must pass after the Hubtel Refund API answered "nothing left to refund" before Finance may ask to close that refund with Hubtel evidence (refund.close_confirmed approval)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(720),
+    default: 24,
+    source: 'CD-119 (owner decision 2026-12-01)',
+  },
+  'refund.api.maxAgeDays': {
+    description:
+      'A payment older than this many days is not sent to the Hubtel Refund API (Hubtel limit: 45 days); its refund is paid by Send Money',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(45),
+    default: 45,
+    source: 'CD-117 (Hubtel Refund API)',
+  },
+  'refund.api.orderIdSource': {
+    description:
+      'Which stored Hubtel id is sent to the Refund API as the order id: checkoutId (from the checkout response) or transactionId (from the payment status check). The sandbox accepts the transactionId only (2026-12-01); a checkoutId gets 4040',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['checkoutId', 'transactionId']),
+    default: 'transactionId',
+    source: 'CD-117 (sandbox run 2026-12-01)',
+  },
+  // P1-MON-HUB2 (CD-117): Disbursement balance pre-check, top-up and wallet
+  // name lookup. None of these changes an amount or a payout rule.
+  'payout.balanceCheck.enabled': {
+    description:
+      'Read the Hubtel Disbursement balance before a withdrawal, bonus or Send Money refund; when it does not cover the amount plus the fee estimate the send waits (the withdrawal hold is kept) and the Founders are alerted. If the balance cannot be read the send goes ahead',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: true,
+    source: 'CD-117',
+  },
+  'payout.balanceCheck.feeSource': {
+    description:
+      'Where the fee estimate of the balance pre-check comes from: hubtel_table = the Hubtel published Send Money fee table (utils/hubtelFees.ts, read 2026-12-01); basis_points = the older flat percent in payout.balanceCheck.feeBasisPoints. An estimate only: it delays a send, it never changes an amount or the ledger',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['hubtel_table', 'basis_points']),
+    default: 'hubtel_table',
+    source: 'CD-117 (P1-MON-HUB5)',
+  },
+  // P1-MON-HUB6 (CD-118, owner 2026-12-01): Hubtel's fee page is the source of
+  // truth for the Send Money fee. Borla bears it either way.
+  'payout.feeMode': {
+    description:
+      'How Hubtel takes the Send Money fee of a withdrawal, bonus or Send Money refund. from_principal = Hubtel takes the fee out of the amount sent (Hubtel fee page, https://explore.hubtel.com/legal/service-fees/): the request amount is raised by the fee estimate so the rider or customer still receives the full payout. on_top = Hubtel adds the fee to the amount (sandbox behaviour): the request amount is the payout itself. The hold, the refund amount and the ledger payout stay the payout; the fee posted is the one Hubtel reports',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['from_principal', 'on_top']),
+    default: 'from_principal',
+    source: 'CD-118 (P1-MON-HUB6, owner 2026-12-01)',
+  },
+  'payout.balanceCheck.feeBasisPoints': {
+    description:
+      'Used only when payout.balanceCheck.feeSource is basis_points: fee estimate added to the amount in the balance pre-check, in basis points of the amount (100 = 1%), rounded up',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(1000),
+    default: 100,
+    source: 'CD-117 (fallback since P1-MON-HUB5)',
+  },
+  'payout.lowBalanceAlertPesewas': {
+    description:
+      'Alert the Founders when the Hubtel Disbursement balance falls below this amount (0 = no alert)',
+    unit: 'pesewas',
+    zoneOverridable: false,
+    schema: pesewas(100_000_000),
+    default: 20_000,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.autoTopUp': {
+    description:
+      'Provisional, off by default: when queued payouts do not fit the Disbursement balance, the payout sweep may move the shortfall from the Hubtel Collection account without an approval, up to the daily cap. Off = every transfer needs a provider.transfer approval',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: false,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.autoTopUp.dailyCapPesewas': {
+    description:
+      'Most the automatic top-up may move from Collection to Disbursement in one day (0 = nothing)',
+    unit: 'pesewas',
+    zoneOverridable: false,
+    schema: pesewas(1_000_000_000),
+    default: 0,
+    source: 'CD-117 (provisional)',
+  },
+  'payout.verification.mode': {
+    description:
+      'Hubtel wallet name lookup at a rider\'s first payout to a number: off = no lookup; record = store the looked-up name and flag a mismatch for Finance, never stops a payout; enforce = also refuse a number that is not a registered wallet and hold a payout whose wallet name does not match until a payout.name_review approval',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z.enum(['off', 'record', 'enforce']),
+    default: 'record',
+    source: 'CD-117 (provisional name rule)',
+  },
+  'hubtel.callbackAllowedIps': {
+    description:
+      'Hubtel callback source addresses, separated by commas (Checkout 108.129.40.25, Send Money 18.202.122.131). A callback from another address is only logged; it is still verified by a status check. Empty = no check',
+    unit: 'text',
+    zoneOverridable: false,
+    schema: z
+      .string()
+      .max(500)
+      .regex(/^\s*$|^\s*[0-9a-fA-F:.]+(\s*,\s*[0-9a-fA-F:.]+)*\s*$/, 'Use IP addresses separated by commas'),
+    default: '108.129.40.25,18.202.122.131',
+    source: 'CD-116',
   },
   // P1-DSP-3: late rider (CD-38) and repeated drops (CD-57).
   'dispatch.lateWarnAfterMinutes': {
@@ -884,6 +1061,16 @@ export const SETTINGS = {
   'support.followUp.highMinutes': followUpMinutes('a high', 240),
   'support.followUp.normalMinutes': followUpMinutes('a normal', 1440),
   'support.followUp.lowMinutes': followUpMinutes('a low', 2880),
+  'sla.department.support.acceptMinutes': departmentAccept('Support'),
+  'sla.department.support.resolveMinutes': departmentResolve('Support'),
+  'sla.department.operations.acceptMinutes': departmentAccept('Operations'),
+  'sla.department.operations.resolveMinutes': departmentResolve('Operations'),
+  'sla.department.finance.acceptMinutes': departmentAccept('Finance'),
+  'sla.department.finance.resolveMinutes': departmentResolve('Finance'),
+  'sla.department.risk.acceptMinutes': departmentAccept('Risk'),
+  'sla.department.risk.resolveMinutes': departmentResolve('Risk'),
+  'sla.department.compliance.acceptMinutes': departmentAccept('Compliance'),
+  'sla.department.compliance.resolveMinutes': departmentResolve('Compliance'),
   'support.repeatContact.windowDays': {
     description:
       'Repeat contact window (days): a new case or reopen by the same customer within this many days of an earlier contact on the same category or a linked job is a repeat contact (provisional)',
@@ -1208,7 +1395,11 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   if (key.startsWith('security.')) return 'security';
   if (
     key.startsWith('support.') ||
+    // AP-15f (CD-124): department SLA minutes are operational targets, no money effect.
+    key.startsWith('sla.department.') ||
     key.startsWith('app.') ||
+    // P1-MON-HUB: log-only callback source list, no money effect.
+    key.startsWith('hubtel.') ||
     key.startsWith('hazard.')
   ) {
     return 'technical';

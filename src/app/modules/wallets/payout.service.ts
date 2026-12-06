@@ -16,6 +16,7 @@
 //   separate accounts and are never paid out. A suspended rider is still paid
 //   verified, undisputed earnings (CD-59).
 // - Off until the owner configures Hubtel (payout.scheduledEnabled, CD-70).
+import { unset } from '../../utils/unset';
 import config from '../../config';
 import prisma from '../../shared/prisma';
 import { describeError } from '../../utils/safeLog';
@@ -94,7 +95,7 @@ export const runScheduledPayouts = async (now: Date = new Date()) => {
     if (!existing || existing.finishedAt) return { ran: false, reason: 'already_ran' };
     if (now.getTime() - existing.startedAt.getTime() < RESUME_AFTER_MS) return { ran: false, reason: 'running' };
     const claimed = await prisma.scheduledRun.updateMany({
-      where: { id: runId, finishedAt: null, startedAt: existing.startedAt },
+      where: { id: runId, AND: [unset('finishedAt')], startedAt: existing.startedAt },
       data: { startedAt: now },
     });
     if (claimed.count !== 1) return { ran: false, reason: 'running' };

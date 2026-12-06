@@ -212,7 +212,13 @@ router.get(
     z.object({
       query: z
         .object({ accountId: z.string().max(120).optional(), bookingId: objectId.optional(), ownerType: z.enum(['rider', 'customer', 'platform']).optional(), ownerId: z.string().max(40).optional(), ...page })
-        .passthrough(),
+        .passthrough()
+        // E2E-43: an owner filter needs both parts; half of it used to be
+        // dropped and the whole ledger came back.
+        .refine(q => !q.ownerId || !!q.ownerType, {
+          message: 'ownerType is required with ownerId',
+          path: ['ownerType'],
+        }),
     }),
   ),
   catchAsync(async (req: Request, res: Response) => {

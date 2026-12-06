@@ -35,8 +35,8 @@ jest.mock('@app/utils/socket', () => ({
   emitToRooms: jest.fn(),
   REALTIME_MONITOR_ADMINS_ROOM: 'x',
 }));
-jest.mock('@app/utils/s3', () => ({
-  uploadToS3: jest.fn(async () => 'https://s3.test/evidence.jpg'),
+jest.mock('@app/utils/fileStore', () => ({
+  storeUpload: jest.fn(async () => 'https://s3.test/evidence.jpg'),
 }));
 jest.mock('@app/modules/audit/audit.service', () => ({
   audit: { record: jest.fn(async () => ({})) },
@@ -74,6 +74,9 @@ import { buildRiderTrip, reviewStateOf } from '@app/modules/disposal/disposal.ri
 import { disposalValidations } from '@app/modules/disposal/disposal.validation';
 import { supportTaskServices } from '@app/modules/supportCases/supportCase.tasks.service';
 import { clearSettingsCache } from '@app/modules/settings/settings.service';
+import { storeUpload } from '@app/utils/fileStore';
+import { onDisposalCleared } from '@app/modules/dispatch/dispatch.hooks';
+import { recordJobEvent } from '@app/modules/jobEvents/jobEvent.service';
 
 const db = prisma as any;
 const RIDER = '64b7f0c2a1b2c3d4e5f60001';
@@ -283,8 +286,11 @@ describe('appeal rules and ownership', () => {
       expect.anything(),
       expect.anything(),
     );
-    expect(db.disposalTrip.update).toHaveBeenCalledWith({
-      where: { id: TRIP },
+    // Linked only while this claim still stands (same appealedAt as the claim).
+    const [claim, link] = db.disposalTrip.updateMany.mock.calls.map((c: any[]) => c[0]);
+    expect(claim.data).toMatchObject({ appealOutcome: null, appealCaseId: null });
+    expect(link).toEqual({
+      where: { id: TRIP, appealedAt: claim.data.appealedAt },
       data: { appealCaseId: CASE },
     });
     expect(result).toMatchObject({ caseId: CASE, status: 'under_review' });
@@ -355,5 +361,74 @@ describe('independent decider', () => {
     db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ photoUrl: 'https://s3.test/p.jpg' }));
     await disposalServices.verifyTrip(TRIP, STAFF_A, 'cleared on review');
     expect(db.disposalTrip.updateMany.mock.calls[0][0].data).not.toHaveProperty('appealOutcome');
+  });
+});
+
+// E2E-38: a failed photo upload must not use up the rider's one appeal.
+describe('appeal upload failure (E2E-38)', () => {
+  const input = { statement: 'The site attendant asked me to wait outside.' };
+
+  it('does not claim the appeal when the upload fails', async () => {
+    (storeUpload as jest.Mock).mockRejectedValueOnce(new Error('storage down'));
+    await expect(submitAppeal(TRIP, RIDER, input, [photo])).rejects.toThrow('storage down');
+    expect(db.disposalTrip.updateMany).not.toHaveBeenCalled();
+    expect(db.supportCase.create).not.toHaveBeenCalled();
+  });
+
+  it('gives the appeal back with a filter that matches a missing appealCaseId', async () => {
+    db.supportCase.create.mockRejectedValue(new Error('db down'));
+    await expect(submitAppeal(TRIP, RIDER, input, [])).rejects.toThrow('db down');
+    const giveBack = db.disposalTrip.updateMany.mock.calls[1][0];
+    expect(giveBack.where).not.toHaveProperty('appealCaseId');
+    expect(giveBack.where.AND[0].OR).toEqual([
+      { appealCaseId: null },
+      { appealCaseId: { isSet: false } },
+    ]);
+    expect(giveBack.data).toMatchObject({ appealedAt: null, appealDueAt: null });
+  });
+
+  it('lets a stale claim without a case be taken again, but not a fresh one', async () => {
+    const stale = new Date(Date.now() - 10 * 60_000);
+    db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ appealedAt: stale }));
+    await expect(submitAppeal(TRIP, RIDER, input, [])).resolves.toMatchObject({ caseId: CASE });
+    const claim = db.disposalTrip.updateMany.mock.calls[0][0];
+    expect(claim.where.OR).toContainEqual(expect.objectContaining({ appealedAt: stale }));
+
+    db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ appealedAt: new Date() }));
+    await expect(submitAppeal(TRIP, RIDER, input, [])).rejects.toMatchObject({
+      code: 'APPEAL_ALREADY_OPEN',
+    });
+  });
+});
+
+// E2E-39: a flag needs the evidence first; an old flag without a photo is
+// cleared back to at_site, never verified.
+describe('flag before evidence (E2E-39)', () => {
+  it('refuses a staff flag while the trip has no disposal photo', async () => {
+    db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ status: 'at_site', flaggedAt: null }));
+    await expect(
+      disposalServices.flagTrip(TRIP, STAFF_A, { severity: 'serious', reason: 'looks wrong' }),
+    ).rejects.toMatchObject({ statusCode: 409, code: 'EVIDENCE_REQUIRED' });
+    expect(db.disposalTrip.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('clears a photo-less flag back to at_site without verifying or marking payout eligible', async () => {
+    db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ flagSeverity: 'serious' }));
+    await disposalServices.verifyTrip(TRIP, STAFF_B, 'flag raised before the photo');
+    const call = db.disposalTrip.updateMany.mock.calls[0][0];
+    expect(call.where).toMatchObject({ id: TRIP, status: 'flagged' });
+    expect(call.data).toMatchObject({ status: 'at_site', flagSeverity: null, disputedAmountPesewas: null });
+    expect(call.data).not.toHaveProperty('verifiedAt');
+    const types = (recordJobEvent as jest.Mock).mock.calls.map(c => c[1].type);
+    expect(types).toHaveLength(2); // one "cleared" event per job, nothing else
+    expect(new Set(types).size).toBe(1);
+    expect(onDisposalCleared).toHaveBeenCalledTimes(2);
+  });
+
+  it('still refuses to verify an at_site trip with no photo', async () => {
+    db.disposalTrip.findUnique.mockResolvedValue(flaggedTrip({ status: 'at_site' }));
+    await expect(disposalServices.verifyTrip(TRIP, STAFF_B, 'ok')).rejects.toMatchObject({
+      statusCode: 409,
+    });
   });
 });

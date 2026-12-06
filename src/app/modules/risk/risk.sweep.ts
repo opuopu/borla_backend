@@ -6,6 +6,7 @@
 import prisma from '../../shared/prisma';
 import { describeError } from '../../utils/safeLog';
 import { getSetting } from '../settings/settings.service';
+import { undisputedOutstandingOf } from '../ledger/ledger.postings';
 import { isFastCompletion } from './risk.rules';
 import { zoneOfUser } from './risk.hooks';
 import { raiseSignal } from './risk.service';
@@ -146,13 +147,23 @@ const ruleDebt = async (_now: Date, out: Counts) => {
     getSetting('wallet.debtBlockThreshold'),
     getSetting('risk.weight.debtAboveBlock'),
   ]);
-  const groups = await prisma.paymentAllocation.groupBy({
-    by: ['riderId'],
-    where: { disputed: false, commissionOutstandingPesewas: { gt: 0 }, riderId: { not: null } },
-    _sum: { commissionOutstandingPesewas: true },
+  // E2E-40: a disputed job still counts its undisputed part.
+  const rows = await prisma.paymentAllocation.findMany({
+    where: { commissionOutstandingPesewas: { gt: 0 }, riderId: { not: null } },
+    select: {
+      riderId: true,
+      disputed: true,
+      commissionOutstandingPesewas: true,
+      disputedCommissionPesewas: true,
+    },
   });
-  for (const g of groups) {
-    const debt = g._sum.commissionOutstandingPesewas ?? 0;
+  const byRider = new Map<string, number>();
+  for (const a of rows) {
+    if (!a.riderId) continue;
+    byRider.set(a.riderId, (byRider.get(a.riderId) ?? 0) + undisputedOutstandingOf(a));
+  }
+  for (const g of [...byRider].map(([riderId, debt]) => ({ riderId, debt }))) {
+    const debt = g.debt;
     if (!g.riderId || debt <= Number(threshold)) continue;
     await raiseSignal({
       kind: 'payment_anomaly',

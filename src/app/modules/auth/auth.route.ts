@@ -64,6 +64,12 @@ router.post(
 router.use('/2fa', twoFactorRoutes);
 
 router.post(
+  '/change-temporary-password',
+  validateRequest(authValidations.changeTemporaryPasswordZodSchema),
+  authControllers.changeTemporaryPassword,
+);
+
+router.post(
   '/refresh-token',
   validateRequest(authValidations.refreshTokenZodSchema),
   authControllers.refreshToken,

@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
@@ -9,7 +10,9 @@ import { notificationService } from '../notifications/notification.service';
 import { JOB_EVENT, JobEventActorType } from '../jobEvents/jobEvent.constants';
 import { riskHooks } from '../risk/risk.hooks';
 import {
+  LONG_TX_TIMEOUT_MS,
   recordJobEvent,
+  recordNumberedJobEvents,
   transactionWithRetry,
 } from '../jobEvents/jobEvent.service';
 import { bookingServices } from '../bookings/booking.service';
@@ -74,43 +77,43 @@ export const startTrip = async (
   },
 ) => {
   const bookingIds = [...new Set(input.bookingIds)];
-  const rider = await prisma.user.findFirst({
-    where: { id: riderId, role: 'rider', isDeleted: false },
-    select: { id: true },
-  });
+  // E2E-60: the four checks read together (one round trip instead of four).
+  const [rider, open, station, bookings] = await Promise.all([
+    prisma.user.findFirst({
+      where: { id: riderId, role: 'rider', isDeleted: false },
+      select: { id: true },
+    }),
+    prisma.disposalTrip.findFirst({
+      where: { riderId, status: { in: OPEN_TRIP_STATUSES }, AND: [unset('resumedAt')] },
+      select: { id: true },
+    }),
+    prisma.station.findFirst({
+      where: { id: input.stationId, isDeleted: false },
+    }),
+    prisma.booking.findMany({
+      where: { id: { in: bookingIds } },
+      select: {
+        id: true,
+        userId: true,
+        riderId: true,
+        status: true,
+        jobNumber: true,
+        bagCount: true,
+        binQuantity: true,
+        disposalTripId: true,
+      },
+    }),
+  ]);
   if (!rider) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
-
-  const open = await prisma.disposalTrip.findFirst({
-    where: { riderId, status: { in: OPEN_TRIP_STATUSES }, resumedAt: null },
-    select: { id: true },
-  });
   if (open) {
     throw new AppError(
       httpStatus.CONFLICT,
       'You already have an open disposal trip; finish it first',
     );
   }
-
-  const station = await prisma.station.findFirst({
-    where: { id: input.stationId, isDeleted: false },
-  });
   if (!station || !coordsOf(station.location)) {
     throw new AppError(httpStatus.NOT_FOUND, 'Station not found');
   }
-
-  const bookings = await prisma.booking.findMany({
-    where: { id: { in: bookingIds } },
-    select: {
-      id: true,
-      userId: true,
-      riderId: true,
-      status: true,
-      jobNumber: true,
-      bagCount: true,
-      binQuantity: true,
-      disposalTripId: true,
-    },
-  });
   if (bookings.length !== bookingIds.length) {
     throw new AppError(httpStatus.NOT_FOUND, 'A job was not found');
   }
@@ -173,47 +176,59 @@ export const startTrip = async (
           : {}),
       },
     });
-    for (const b of bookings) {
-      // Guarded: the job must still be collected and paid, with this rider.
-      const { count } = await tx.booking.updateMany({
-        where: {
-          id: b.id,
-          riderId,
-          status: 'payment_collected',
-          disposalTripId: null,
-        },
-        data: {
-          status: 'heading_to_station',
-          headingToStationAt: now,
-          stationId: station.id,
-          disposalTripId: created.id,
-        },
-      });
-      if (count !== 1) {
-        throw new AppError(httpStatus.CONFLICT, 'A job changed; refresh and try again');
-      }
-      await recordJobEvent(tx, {
-        bookingId: b.id,
-        type: JOB_EVENT.headingToStation,
-        fromStatus: 'payment_collected',
-        toStatus: 'heading_to_station',
-        actor: actorOf('rider', riderId),
-        data: { stationId: station.id, tripId: created.id },
-      });
-      await recordJobEvent(tx, {
-        bookingId: b.id,
-        type: JOB_EVENT.disposalStarted,
-        actor: actorOf('rider', riderId),
-        data: {
-          tripId: created.id,
-          stationId: station.id,
-          jobsOnTrip: bookingIds.length,
-          geofenceRadiusM: radius,
-        },
-      });
+    // E2E-60: one guarded write for every job (it failed past the time limit
+    // with four jobs at ten round trips each), which also numbers the two
+    // events of each job; then one read back and one insert of the events.
+    // Guarded: each job must still be collected and paid, with this rider.
+    const { count } = await tx.booking.updateMany({
+      where: {
+        id: { in: bookingIds },
+        riderId,
+        status: 'payment_collected',
+        AND: [unset('disposalTripId')],
+      },
+      data: {
+        status: 'heading_to_station',
+        headingToStationAt: now,
+        stationId: station.id,
+        disposalTripId: created.id,
+        eventSeq: { increment: 2 },
+      },
+    });
+    if (count !== bookingIds.length) {
+      throw new AppError(httpStatus.CONFLICT, 'A job changed; refresh and try again');
     }
+    const numbered = await tx.booking.findMany({
+      where: { id: { in: bookingIds } },
+      select: { id: true, eventSeq: true, jobNumber: true },
+    });
+    await recordNumberedJobEvents(
+      tx,
+      numbered,
+      bookings.flatMap(b => [
+        {
+          bookingId: b.id,
+          type: JOB_EVENT.headingToStation,
+          fromStatus: 'payment_collected',
+          toStatus: 'heading_to_station',
+          actor: actorOf('rider', riderId),
+          data: { stationId: station.id, tripId: created.id },
+        },
+        {
+          bookingId: b.id,
+          type: JOB_EVENT.disposalStarted,
+          actor: actorOf('rider', riderId),
+          data: {
+            tripId: created.id,
+            stationId: station.id,
+            jobsOnTrip: bookingIds.length,
+            geofenceRadiusM: radius,
+          },
+        },
+      ]),
+    );
     return created;
-  });
+  }, { timeout: LONG_TX_TIMEOUT_MS });
 
   for (const b of bookings) {
     emitToUser(b.userId, 'booking:heading_to_station', {
@@ -413,8 +428,19 @@ export const submitEvidence = async (
       if (ok) await recordPayoutEligibility(tx, bookingId, tripId, 'disposal_verified');
     }
     return true;
-  });
+  }, { timeout: LONG_TX_TIMEOUT_MS });
   if (!outcome) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+
+  // E2E-39: a trip that carried a flag before (cleared without evidence) is
+  // released again here; the release is idempotent, so a hold that an earlier
+  // failed release left behind cannot outlive the verification.
+  if (ok && trip.flaggedAt) {
+    for (const bookingId of trip.bookingIds) {
+      await runHook('onDisposalCleared', () =>
+        onDisposalCleared(bookingId, tripId, 'verified by automatic checks'),
+      );
+    }
+  }
 
   const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: tripId } });
   await emitTrip(
@@ -469,7 +495,7 @@ export const resumePickup = async (tripId: string, riderId: string) => {
     completed.push(bookingId);
   }
   await prisma.disposalTrip.updateMany({
-    where: { id: tripId, resumedAt: null },
+    where: { id: tripId, AND: [unset('resumedAt')] },
     data: { resumedAt: new Date() },
   });
   // CD-74: emptying the vehicle at the site clears "vehicle full".
@@ -490,7 +516,7 @@ export const getMyActiveTrip = async (riderId: string) => {
     where: {
       riderId,
       status: { in: [...OPEN_TRIP_STATUSES, TRIP_STATUS.verified] },
-      resumedAt: null,
+      AND: [unset('resumedAt')],
     },
     orderBy: { startedAt: 'desc' },
   });
@@ -615,6 +641,59 @@ const recordPayoutEligibility = (
     data: { tripId, basis },
   });
 
+/**
+ * E2E-39: clears a flag raised before any evidence. The trip is NOT verified
+ * (no photo, no disposal.verified event, no payout-eligible event): it goes
+ * back to `at_site` and the rider uploads the evidence, which is then checked
+ * as usual. Holds made by the flag are released through the same hook as any
+ * cleared flag.
+ */
+const clearFlagWithoutEvidence = async (
+  trip: NonNullable<Awaited<ReturnType<typeof prisma.disposalTrip.findUnique>>>,
+  staffId: string,
+  note: string,
+) => {
+  assertIndependentDecider(trip, staffId);
+  const appealOpen = isAppealOpen(trip);
+  const now = new Date();
+  const done = await transactionWithRetry(async tx => {
+    const { count } = await tx.disposalTrip.updateMany({
+      where: { id: trip.id, status: TRIP_STATUS.flagged, AND: [unset('photoUrl')] },
+      data: {
+        status: TRIP_STATUS.atSite,
+        flagSeverity: null,
+        flaggedById: null,
+        disputedAmountPesewas: null,
+        reviewDueAt: null,
+        ...(appealOpen ? { appealOutcome: 'upheld', appealDecidedAt: now } : {}),
+      },
+    });
+    if (count !== 1) return false;
+    for (const bookingId of trip.bookingIds) {
+      await recordJobEvent(tx, {
+        bookingId,
+        type: JOB_EVENT.disposalCleared,
+        actor: actorOf('staff', staffId),
+        reason: note,
+        data: { tripId: trip.id, basis: 'flag_before_evidence' },
+      });
+    }
+    return true;
+  }, { timeout: LONG_TX_TIMEOUT_MS });
+  if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
+  for (const bookingId of trip.bookingIds) {
+    await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, trip.id, note));
+  }
+  if (appealOpen) await closeAppealUpheld(trip, staffId, note);
+  const updated = await prisma.disposalTrip.findUniqueOrThrow({ where: { id: trip.id } });
+  await emitTrip(
+    trip.riderId,
+    updated,
+    'The review was cleared. Take the disposal photo to finish this trip.',
+  );
+  return updated;
+};
+
 /** Compliance accepts the evidence (or clears a flag). */
 export const verifyTrip = async (tripId: string, staffId: string, note: string) => {
   const trip = await prisma.disposalTrip.findUnique({ where: { id: tripId } });
@@ -622,6 +701,11 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
   if (trip.status === TRIP_STATUS.verified) return trip; // idempotent
   if (trip.status !== TRIP_STATUS.flagged && trip.status !== TRIP_STATUS.atSite) {
     throw new AppError(httpStatus.CONFLICT, `The trip is ${trip.status}`);
+  }
+  // E2E-39: a trip flagged before its photo (possible before the flag rule
+  // above) is cleared back to at_site, so the rider can upload the evidence.
+  if (!trip.photoUrl && trip.status === TRIP_STATUS.flagged) {
+    return clearFlagWithoutEvidence(trip, staffId, note);
   }
   if (!trip.photoUrl) {
     throw new AppError(httpStatus.CONFLICT, 'The trip has no disposal photo yet');
@@ -666,9 +750,11 @@ export const verifyTrip = async (tripId: string, staffId: string, note: string) 
       await recordPayoutEligibility(tx, bookingId, tripId, 'disposal_verified');
     }
     return true;
-  });
+  }, { timeout: LONG_TX_TIMEOUT_MS });
   if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
-  if (wasFlagged) {
+  // Also for a trip flagged earlier and cleared without evidence (E2E-39): the
+  // release is idempotent and does nothing when no amount is held.
+  if (wasFlagged || trip.flaggedAt) {
     for (const bookingId of trip.bookingIds) {
       await runHook('onDisposalCleared', () => onDisposalCleared(bookingId, tripId, note));
     }
@@ -699,6 +785,17 @@ export const flagTrip = async (
   if (!trip) throw new AppError(httpStatus.NOT_FOUND, 'Trip not found');
   if (trip.status === TRIP_STATUS.transferBound) {
     throw new AppError(httpStatus.CONFLICT, 'The rider has not arrived at the site yet');
+  }
+  // E2E-39 (disposal-proof.md section 2: evidence, then validation, then the
+  // flag): a trip without its disposal photo cannot be flagged, or the review
+  // could never be cleared.
+  if (!trip.photoUrl) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'The rider has not uploaded the disposal photo yet; a trip can be flagged after the evidence arrives',
+      '',
+      'EVIDENCE_REQUIRED',
+    );
   }
   const disputes = input.disputes ?? [];
   for (const d of disputes) {
@@ -750,7 +847,7 @@ export const flagTrip = async (
       });
     }
     return true;
-  });
+  }, { timeout: LONG_TX_TIMEOUT_MS });
   if (!done) throw new AppError(httpStatus.CONFLICT, 'The trip changed; refresh');
   for (const bookingId of targets) {
     await runHook('onDisposalFlagged', () =>

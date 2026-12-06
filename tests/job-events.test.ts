@@ -118,10 +118,10 @@ describe('transactionWithRetry', () => {
     expect(db.$transaction).toHaveBeenCalledTimes(2);
   });
 
-  it('gives up with 409 after three conflicts', async () => {
+  it('gives up with 409 after five conflicts, waiting between attempts', async () => {
     db.$transaction.mockRejectedValue(conflict());
     await expect(transactionWithRetry(async () => 'x')).rejects.toMatchObject({ statusCode: 409 });
-    expect(db.$transaction).toHaveBeenCalledTimes(3);
+    expect(db.$transaction).toHaveBeenCalledTimes(5);
   });
 
   it('does not retry other errors', async () => {

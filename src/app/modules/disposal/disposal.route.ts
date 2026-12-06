@@ -99,6 +99,12 @@ router.get(
   disposalControllers.listTrips,
 );
 router.get(
+  '/admin/esg-summary',
+  VIEW,
+  validateRequest(disposalValidations.esgSummaryZodSchema),
+  disposalControllers.getEsgSummary,
+);
+router.get(
   '/:id',
   VIEW,
   validateRequest(disposalValidations.idParamZodSchema),

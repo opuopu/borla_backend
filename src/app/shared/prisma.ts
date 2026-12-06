@@ -30,8 +30,11 @@ const loggingExtension = Prisma.defineExtension({
 // SEC-FIX-12: live refresh-token ids (SEC-FIX-11) never leave the database
 // layer by accident. Only auth/refreshFamily.ts opts back in
 // (`omit: { refreshFamilies: false }`).
+// E2E-60: 20 s for every interactive transaction (was 10 s; a step over
+// several jobs ran past it on a slow database link). Steps that need more
+// pass their own limit (jobEvent.service LONG_TX_TIMEOUT_MS).
 const prisma = new PrismaClient({
-  transactionOptions: { maxWait: 10000, timeout: 10000 },
+  transactionOptions: { maxWait: 10000, timeout: 20000 },
   omit: { user: { refreshFamilies: true } },
 }).$extends(loggingExtension);
 

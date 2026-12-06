@@ -24,6 +24,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   dueFor: jest.fn().mockResolvedValue({}),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { audit } from '@app/modules/audit/audit.service';
 import { getSetting } from '@app/modules/settings/settings.service';
@@ -207,7 +208,7 @@ describe('merge result and provenance', () => {
     expect(r.jobsAdded.sort()).toEqual([JOB2, JOB3].sort());
 
     const [claim, primaryUpdate] = db.supportCase.updateMany.mock.calls.map((c: any) => c[0]);
-    expect(claim.where).toMatchObject({ id: B, mergedIntoId: null });
+    expect(claim.where).toMatchObject({ id: B, AND: [unset('mergedIntoId')] });
     expect(claim.data).toMatchObject({
       status: 'closed', mergedIntoId: A, mergedById: SUPERVISOR, mergeReason: 'Same pickup complaint',
     });

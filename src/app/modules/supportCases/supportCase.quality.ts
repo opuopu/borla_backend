@@ -1,4 +1,5 @@
 // P2-SUP-2: CSAT (customer) and QA review (CXS) on a case.
+import { unset } from '../../utils/unset';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
@@ -39,7 +40,7 @@ const submitCsat = async (
     throw new AppError(httpStatus.BAD_REQUEST, `The ${CSAT_WINDOW_DAYS}-day rating window has ended`);
   }
   const res = await prisma.supportCase.updateMany({
-    where: { id, requesterId: userId, csatScore: null },
+    where: { id, requesterId: userId, AND: [unset('csatScore')] },
     data: { csatScore: input.score, csatComment: input.comment ?? null, csatAt: now },
   });
   if (res.count === 0) throw new AppError(httpStatus.CONFLICT, 'You already rated this case');
@@ -71,8 +72,8 @@ const qaSample = async (count: number, access: Access, now = new Date()) => {
     where: {
       status: 'closed',
       closedAt: { gte: new Date(now.getTime() - QA_SAMPLE_DAYS * DAY) },
-      qaAt: null,
-      ...(f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {}),
+      AND: [unset('qaAt')],
+      ...(f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {}),
     },
     select: { id: true },
     take: 500,
@@ -101,7 +102,7 @@ const qaReview = async (
   if (c.qaAt) throw new AppError(httpStatus.CONFLICT, 'This case already has a QA review');
   const now = new Date();
   const res = await prisma.supportCase.updateMany({
-    where: { id, qaAt: null },
+    where: { id, AND: [unset('qaAt')] },
     data: { qaScore: input.score, qaNote: input.note ?? null, qaById: actor.userId, qaAt: now },
   });
   if (res.count === 0) throw new AppError(httpStatus.CONFLICT, 'This case already has a QA review');

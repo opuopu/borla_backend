@@ -133,7 +133,39 @@ const resolveSetting = async (
 
 const cache = new Map<string, { value: SettingValue; expires: number }>();
 
-export const clearSettingsCache = () => cache.clear();
+// E2E-54: a miss loads every key of that zone in one query (a cold accept
+// made 27 single-key reads); concurrent misses share the same load.
+const loading = new Map<string, Promise<void>>();
+
+export const clearSettingsCache = () => {
+  cache.clear();
+  loading.clear();
+};
+
+const fillCache = (zone: string | undefined) => {
+  const zoneKey = zoneKeyOf(zone);
+  let load = loading.get(zoneKey);
+  if (!load) {
+    const started: Promise<void> = loadRows(SETTING_KEYS, zone)
+      .then(rows => {
+        // A cache cleared meanwhile (a publish) must not be refilled with
+        // rows read before it.
+        if (loading.get(zoneKey) !== started) return;
+        const now = new Date();
+        const expires = Date.now() + SETTINGS_CACHE_MS;
+        for (const k of SETTING_KEYS) {
+          if (zone && !SETTINGS[k].zoneOverridable) continue;
+          cache.set(`${k}|${zoneKey}`, { value: resolveFromRows(k, rows, zone, now).value, expires });
+        }
+      })
+      .finally(() => {
+        if (loading.get(zoneKey) === started) loading.delete(zoneKey);
+      });
+    loading.set(zoneKey, started);
+    load = started;
+  }
+  return load;
+};
 
 /**
  * Effective value of a setting (zone override, else global, else default).
@@ -151,8 +183,11 @@ export const getSetting = async <K extends SettingKey>(
   if (hit && hit.expires > Date.now()) {
     return hit.value as (typeof SETTINGS)[K]['default'];
   }
+  await fillCache(zone);
+  const filled = cache.get(cacheKey);
+  if (filled) return filled.value as (typeof SETTINGS)[K]['default'];
+  // The cache was cleared during the load (a publish): read this key itself.
   const { value } = await resolveSetting(key, zone);
-  cache.set(cacheKey, { value, expires: Date.now() + SETTINGS_CACHE_MS });
   return value as (typeof SETTINGS)[K]['default'];
 };
 

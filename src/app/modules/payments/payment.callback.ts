@@ -9,6 +9,24 @@
 
 type Obj = Record<string, unknown>;
 
+// One status check per reference every 10 s on the public callback routes
+// (refund payouts, withdrawals, bonuses): a replayed callback cannot make the
+// server call Hubtel in a loop. Per instance; the status check is idempotent.
+export const CALLBACK_COOLDOWN_MS = 10_000;
+const lastCallbackCheck = new Map<string, number>();
+/** True when this reference was checked less than 10 s ago (else it is noted now). */
+export const callbackRecentlyChecked = (reference: string, now = Date.now()) => {
+  if (lastCallbackCheck.size > 2000) {
+    for (const [ref, at] of lastCallbackCheck) {
+      if (now - at >= CALLBACK_COOLDOWN_MS) lastCallbackCheck.delete(ref);
+    }
+  }
+  const last = lastCallbackCheck.get(reference);
+  if (last !== undefined && now - last < CALLBACK_COOLDOWN_MS) return true;
+  lastCallbackCheck.set(reference, now);
+  return false;
+};
+
 const asObj = (v: unknown): Obj | undefined =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : undefined;
 

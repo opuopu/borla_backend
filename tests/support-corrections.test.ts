@@ -29,6 +29,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   loadTargets: jest.fn(),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { notificationService } from '@app/modules/notifications/notification.service';
 import { getSetting } from '@app/modules/settings/settings.service';
@@ -121,7 +122,7 @@ describe('reopen (CD-93)', () => {
     db.supportCase.findUnique.mockResolvedValue(kase({ reopenCount: 1 }));
     await supportCaseServices.changeStatus(id(50), 'investigating', undefined, actor, access);
     const flag = db.supportCase.updateMany.mock.calls.find((c: any) => 'reopenReviewAt' in c[0].data)[0];
-    expect(flag.where).toEqual({ id: id(50), reopenReviewAt: null });
+    expect(flag.where).toEqual({ id: id(50), AND: [unset('reopenReviewAt')] });
     expect(db.supportCaseEvent.create.mock.calls.map((c: any) => c[0].data.kind)).toContain('reopen_review');
     const alert = notifyMany.mock.calls.find((c: any) => c[1].type === 'support_reopen_review');
     expect(alert[0]).toEqual([SUP]);

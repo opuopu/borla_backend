@@ -1,3 +1,4 @@
+import { canonicalPhone, phoneLookupValues } from '../../utils/phone';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -28,12 +29,18 @@ const createSpecialAccessUser = async (
   payload: ICreateSpecialAccessUserPayload,
 ) => {
   const normalizedEmail = payload.email.trim().toLowerCase();
+  // E2E-13: one stored form for the phone.
+  if (payload.phoneNumber) {
+    payload.phoneNumber = canonicalPhone(payload.phoneNumber) || undefined;
+  }
 
   const existingUser = await prisma.user.findFirst({
     where: {
       OR: [
         { email: normalizedEmail },
-        ...(payload.phoneNumber ? [{ phoneNumber: payload.phoneNumber }] : []),
+        ...(payload.phoneNumber
+          ? [{ phoneNumber: { in: phoneLookupValues(payload.phoneNumber) } }]
+          : []),
       ],
     },
     include: {

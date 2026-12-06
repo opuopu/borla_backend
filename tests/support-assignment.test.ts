@@ -20,6 +20,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   dueFor: jest.fn().mockResolvedValue({}),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { audit } from '@app/modules/audit/audit.service';
 import { notificationService } from '@app/modules/notifications/notification.service';
@@ -172,7 +173,7 @@ describe('automatic assignment', () => {
     expect(await assignQueued(now)).toBe(1);
 
     const claim = db.supportCase.updateMany.mock.calls[0][0];
-    expect(claim.where).toMatchObject({ id: id(50), assigneeId: null });
+    expect(claim.where).toMatchObject({ id: id(50), AND: [unset('assigneeId')] });
     expect(claim.data).toMatchObject({ assigneeId: AGENT, status: 'assigned', assignMode: 'auto', acceptedAt: null });
     expect(claim.data.acceptDueAt.getTime()).toBe(now.getTime() + 10 * 60_000);
     expect(db.supportCaseEvent.create.mock.calls[0][0].data).toMatchObject({ kind: 'assigned', data: { mode: 'auto', to: AGENT } });
@@ -239,7 +240,7 @@ describe('acceptance timeout', () => {
     expect(r.returned).toBe(1);
 
     const upd = db.supportCase.updateMany.mock.calls[0][0];
-    expect(upd.where).toMatchObject({ id: id(50), assigneeId: AGENT, acceptedAt: null, acceptDueAt: { lte: now } });
+    expect(upd.where).toMatchObject({ id: id(50), assigneeId: AGENT, AND: [unset('acceptedAt')], acceptDueAt: { lte: now } });
     expect(upd.data).toMatchObject({ assigneeId: null, status: 'triaged', returnedFromId: AGENT, acceptDueAt: null });
     expect(db.supportCaseEvent.create.mock.calls[0][0].data).toMatchObject({
       kind: 'assignment_returned',

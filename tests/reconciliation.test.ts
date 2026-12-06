@@ -17,6 +17,7 @@ jest.mock('@app/modules/settings/settings.service', () => ({
   getSetting: jest.fn().mockResolvedValue('01:00'),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { getSetting } from '@app/modules/settings/settings.service';
 import { accessServices } from '@app/modules/access/access.service';
@@ -336,7 +337,7 @@ describe('prepare close and exception correction', () => {
     await reconciliationServices.prepareClose('2026-11-13', { idempotencyKey: 'key-12345', note: 'ten chars note' }, actor, access, NOW);
     const call = db.approvalRequest.updateMany.mock.calls[0][0];
     expect(call.where.id.in).toEqual(['stale1']);
-    expect(call.where).toMatchObject({ status: 'APPROVED', executionClaimedAt: null });
+    expect(call.where).toMatchObject({ status: 'APPROVED', AND: [unset('executionClaimedAt')] });
     expect(db.approvalRequest.create.mock.calls[0][0].data.idempotencyKey).toBe('recon-close:recon:2026-11-13:4:key-12345');
   });
 

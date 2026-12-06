@@ -32,6 +32,15 @@ const t = (
 
 export const APPROVAL_TYPES = {
   'refund.manual': t('Manual refund', 'refunds', { amountRequired: true, thresholdApplies: true }),
+  // P1-MON-HUB4 (CD-119): close a refund the Hubtel Refund API answered
+  // "nothing left to refund" for and that never reads Refunded. payload:
+  // { refundId, providerEvidence, note }; amountPesewas = the refund amount.
+  // P1-MON-HUB4b: above the Founder threshold it needs the Founder or a
+  // deputy, as `refund.manual` does.
+  'refund.close_confirmed': t('Close of a refund Hubtel has nothing left to refund on', 'refunds', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
   'ledger.correction': t('Ledger correction (reversal + replacement)', 'ledger.correction', {
     amountRequired: true,
     thresholdApplies: true,
@@ -70,6 +79,22 @@ export const APPROVAL_TYPES = {
   'settings.money': t('Money settings change', 'settings.money'),
   'settings.dispatch': t('Dispatch settings change', 'settings.dispatch'),
   'payout.manual': t('Payout batch / manual payout', 'payouts.manual', { amountRequired: true }),
+  // P1-MON-HUB (review): give a stuck withdrawal hold back to the rider after
+  // a fresh Hubtel status check shows no record or a failure. payload:
+  // { clientReference }; amountPesewas = the withdrawal amount.
+  'payout.release': t('Release of a stuck withdrawal hold', 'payouts.manual', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
+  // P1-MON-HUB2 (CD-117): move money from Borla's Hubtel Collection account to
+  // its Disbursement account. amountPesewas = the transfer; no payload.
+  'provider.transfer': t('Hubtel Collection to Disbursement transfer', 'payouts.manual', {
+    amountRequired: true,
+    thresholdApplies: true,
+  }),
+  // P1-MON-HUB2: accept a payout wallet whose registered name does not match
+  // the rider (`payout.verification.mode` = enforce). payload: { riderId }.
+  'payout.name_review': t('Payout wallet name mismatch review', 'payouts.manual'),
   'payout.writeoff': t('Bad-debt write-off', 'payouts.writeoff', {
     amountRequired: true,
     founderAlways: true,

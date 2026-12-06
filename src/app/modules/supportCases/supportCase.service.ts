@@ -1,3 +1,4 @@
+import { unset } from '../../utils/unset';
 import { randomBytes } from 'node:crypto';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
@@ -21,7 +22,7 @@ import {
 } from './supportCase.sla';
 import { dueFor, loadHours } from './supportCase.slaConfig';
 import { acknowledgeOutOfHours } from './supportCase.response';
-import { autoAssignSafe } from './supportCase.assign';
+import { autoAssignSafe, canReassign } from './supportCase.assign';
 import {
   SAFETY_CATEGORY,
   alertRespondersSafe,
@@ -31,6 +32,12 @@ import {
 } from './supportCase.safety';
 import { maskCase, maskEvent } from './supportCase.masking';
 import { cxSupervisors } from './supportCase.tasks.service';
+import {
+  caseIdsForDepartmentFilter,
+  departmentSlaOfCases,
+  resolveSupportHandoffsSafe,
+  supportDepartmentServices,
+} from './supportCase.department.service';
 import { detectDuplicatesSafe, mergedIntoOf, mergedViewOf } from './supportCase.merge';
 import { followUpStateOf } from './supportCase.followUp';
 import {
@@ -215,7 +222,7 @@ const myCase = async (userId: string, id: string) => {
 // (customers have no zone; provisional).
 export const zoneWhere = (access: Access) => {
   const f = accessHelpers.zoneFilter(access);
-  return f ? { OR: [{ zoneId: f }, { zoneId: null }] } : {};
+  return f ? { OR: [{ zoneId: f }, { zoneId: null }, { zoneId: { isSet: false } }] } : {};
 };
 
 export const loadCase = async (id: string, access: Access) => {
@@ -231,6 +238,7 @@ const listCases = async (
     status?: string; priority?: string; category?: string; assigneeId?: string;
     requesterId?: string; chatId?: string; slaState?: string; channel?: string;
     followUpState?: string; repeat?: boolean | string;
+    department?: string; departmentSla?: string;
     inboxOrder?: boolean; page?: number; limit?: number;
   },
   access: Access,
@@ -244,8 +252,8 @@ const listCases = async (
   const dueSoon = {
     status: { in: OPEN_STATUSES },
     OR: [
-      { firstResponseAt: null, firstResponseDueAt: { gt: now, lte: soon } },
-      { resolvedAt: null, pausedAt: null, resolutionDueAt: { gt: now, lte: soon } },
+      { AND: [unset('firstResponseAt')], firstResponseDueAt: { gt: now, lte: soon } },
+      { AND: [unset('resolvedAt'), unset('pausedAt')], resolutionDueAt: { gt: now, lte: soon } },
     ],
   };
   const slaWhere =
@@ -262,12 +270,22 @@ const listCases = async (
     q.followUpState === 'late'
       ? { ...followUpOpen, OR: [{ followUpBreachedAt: { not: null } }, { followUpDueAt: { lte: now } }] }
       : q.followUpState === 'due_soon'
-        ? { status: { in: OPEN_STATUSES }, followUpBreachedAt: null, followUpDueAt: { gt: now, lte: soon } }
+        ? { status: { in: OPEN_STATUSES }, AND: [unset('followUpBreachedAt')], followUpDueAt: { gt: now, lte: soon } }
         : {};
   // Zone, SLA and follow-up filters each may use OR/AND keys, so they are combined with AND;
   // spreading them would let one overwrite another (the zone scope was lost on `breached`).
+  // AP-15f (CD-124): cases with a handoff to the department and / or in the department SLA state.
+  const handoffCaseIds = await caseIdsForDepartmentFilter(q, now);
   const where = {
-    AND: [zoneWhere(access), slaWhere, followUpWhere].filter((w) => Object.keys(w).length) as object[],
+    AND: [
+      zoneWhere(access),
+      slaWhere,
+      followUpWhere,
+      q.assigneeId === 'none' ? unset('assigneeId') : {},
+      handoffCaseIds ? { id: { in: handoffCaseIds } } : {},
+    ].filter(
+      (w) => Object.keys(w).length,
+    ) as object[],
     ...(q.repeat === true || q.repeat === 'true' ? { repeatAt: { not: null } } : {}),
     ...(q.status ? { status: q.status } : {}),
     ...(q.channel ? { channel: q.channel } : {}),
@@ -277,11 +295,9 @@ const listCases = async (
     ...(q.chatId ? { chatId: q.chatId } : {}),
     ...(q.assigneeId === 'me'
       ? { assigneeId: access.userId }
-      : q.assigneeId === 'none'
-        ? { assigneeId: null }
-        : q.assigneeId
-          ? { assigneeId: q.assigneeId }
-          : {}),
+      : q.assigneeId && q.assigneeId !== 'none'
+        ? { assigneeId: q.assigneeId }
+        : {}),
   };
   const [total, data] = await Promise.all([
     prisma.supportCase.count({ where }),
@@ -292,8 +308,12 @@ const listCases = async (
       take: limit,
     }),
   ]);
+  // A list never fails on the department SLA lookup; rows then show no department SLA.
+  const departmentSla = await departmentSlaOfCases(data.map(c => c.id), now).catch(
+    () => new Map() as Awaited<ReturnType<typeof departmentSlaOfCases>>,
+  );
   return {
-    data: data.map(c => maskCase(withSla(c, now))),
+    data: data.map(c => ({ ...maskCase(withSla(c, now)), departmentSla: departmentSla.get(c.id) ?? null })),
     meta: { page, limit, total, totalPage: Math.max(Math.ceil(total / limit), 1) },
   };
 };
@@ -328,6 +348,8 @@ const getCase = async (id: string, access: Access) => {
     linkedCases,
     mergedInto: merged.mergedInto,
     mergedCases: merged.mergedCases,
+    // AP-15f (CD-124): every department handoff with its accept and resolve clocks.
+    handoffs: await supportDepartmentServices.listForCase(id).catch(() => []),
     events: allEvents.map(maskEvent),
   };
 };
@@ -399,6 +421,8 @@ export const moveStatus = async (
     throw new AppError(httpStatus.CONFLICT, 'Case changed at the same time; reload');
   }
   await recordFollowUpMove(id, followUp, to);
+  // AP-15f (CD-124): a finished case ends its open Support handoffs.
+  if (to === 'resolved' || to === 'closed') await resolveSupportHandoffsSafe(id, now);
   return { paused: !!clock.pausedAt, waitingOn };
 };
 
@@ -415,7 +439,7 @@ export const flagReopenReview = async (c: { id: string; caseNumber: string }, re
   }
   if (reopenCount < threshold) return false;
   const res = await prisma.supportCase.updateMany({
-    where: { id: c.id, reopenReviewAt: null },
+    where: { id: c.id, AND: [unset('reopenReviewAt')] },
     data: { reopenReviewAt: new Date() },
   });
   if (res.count !== 1) return false;
@@ -434,6 +458,48 @@ export const flagReopenReview = async (c: { id: string; caseNumber: string }, re
     console.error('Reopen review notification failed:', describeError(e));
   }
   return true;
+};
+
+/**
+ * CD-93: the CX Supervisor or an Operations Manager (same rule as reassignment)
+ * acknowledges the reopen review. The flag is cleared and who, when and the note are
+ * kept on the case; the history stays in the case events. A later reopen at or above
+ * the threshold flags the case again.
+ */
+const acknowledgeReopenReview = async (id: string, note: string | undefined, actor: Actor, access: Access) => {
+  if (!(await canReassign(access))) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'Only the CX Supervisor or an Operations Manager can acknowledge a reopen review',
+      '',
+      'REOPEN_REVIEW_FORBIDDEN',
+    );
+  }
+  const c = await loadCase(id, access);
+  if (!c.reopenReviewAt) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'This case is not flagged for reopen review', '', 'REOPEN_REVIEW_NOT_FLAGGED');
+  }
+  const now = new Date();
+  const text = note?.trim() || null;
+  // Conditional on the same flag time, so two supervisors cannot both acknowledge it.
+  const res = await prisma.supportCase.updateMany({
+    where: { id, reopenReviewAt: c.reopenReviewAt },
+    data: { reopenReviewAt: null, reopenReviewAckAt: now, reopenReviewAckById: actor.userId, reopenReviewAckNote: text },
+  });
+  if (res.count !== 1) return loadCase(id, access);
+  await addEvent(id, CASE_EVENT.reopenReviewAck, actor, text ?? undefined, {
+    reopenCount: c.reopenCount,
+    flaggedAt: c.reopenReviewAt.toISOString(),
+  });
+  await auditCase(
+    actor,
+    access,
+    'support.reopen_review_ack',
+    id,
+    { reopenReviewAt: c.reopenReviewAt },
+    { reopenReviewAt: null, reopenReviewAckAt: now },
+  );
+  return loadCase(id, access);
 };
 
 const STATUS_TEXT: Record<string, string> = {
@@ -558,4 +624,5 @@ export const supportCaseServices = {
   changeStatus,
   changePriority,
   addNote,
+  acknowledgeReopenReview,
 };

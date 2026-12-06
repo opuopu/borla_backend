@@ -114,3 +114,31 @@ export const RIDER_STATE_EVENT = 'realtime:rider:state';
 // P1-DSP-8: the rider marked the vehicle full / the flag was cleared (admin map).
 export const VEHICLE_FULL_EVENT = 'rider.vehicle_full';
 export const VEHICLE_FULL_CLEARED_EVENT = 'rider.vehicle_full_cleared';
+
+/**
+ * AP-15d: the ETA shown to Operations is distance / this speed. A planning
+ * estimate for the Dispatch screen only; matching does not use it.
+ */
+export const ETA_ASSUMED_SPEED_KMH = 25;
+
+/** AP-15d: which Operations check group each reason code belongs to. */
+export const CHECK_GROUP_OF: Record<TExclusion, 'account' | 'zone' | 'availability' | 'wallet' | 'capacity' | 'safety'> = {
+  DELETED: 'account',
+  BLOCKED: 'account',
+  NOT_VERIFIED: 'account',
+  NO_ZONE: 'account',
+  OUT_OF_ZONE: 'zone',
+  OFFLINE: 'availability',
+  PAUSED: 'availability',
+  ASSIGNED: 'availability',
+  COLLECTING: 'availability',
+  TRANSFER_BOUND: 'availability',
+  LOW_WALLET: 'wallet',
+  CASH_EXPOSURE: 'wallet',
+  DEBT_LIMIT: 'wallet',
+  OVER_CAPACITY: 'capacity',
+  OVER_WEIGHT: 'capacity',
+  OVER_VOLUME: 'capacity',
+  VEHICLE_FULL: 'capacity',
+  RISK_RESTRICTED: 'safety',
+};

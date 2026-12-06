@@ -75,7 +75,9 @@ export const customerAccount = (def: AccountDef, customerId: string): AccountRef
 });
 export const platformAccount = (def: AccountDef): AccountRef => ({ def });
 
-const ensureAccount = (tx: Tx, ref: AccountRef, currency: string) => {
+// E2E-54: one write per leg. The account is created with the leg's amount, or
+// its balance is raised, and the same call returns the balance after it.
+const postToAccount = (tx: Tx, ref: AccountRef, currency: string, delta: number) => {
   const id = accountId(ref, currency);
   return tx.ledgerAccount.upsert({
     where: { id },
@@ -86,9 +88,11 @@ const ensureAccount = (tx: Tx, ref: AccountRef, currency: string) => {
       code: ref.def.code,
       currency,
       normalSide: ref.def.normalSide,
+      balancePesewas: delta,
+      entryCount: 1,
     },
-    update: {},
-    select: { id: true },
+    update: { balancePesewas: { increment: delta }, entryCount: { increment: 1 } },
+    select: { id: true, balancePesewas: true },
   });
 };
 
@@ -142,24 +146,27 @@ export const postJournal = async (tx: Tx, input: JournalInput) => {
 
   const entries = [];
   for (const leg of legs) {
-    const { id } = await ensureAccount(tx, leg.account, currency);
     const delta = leg.side === leg.account.def.normalSide ? leg.amountPesewas : -leg.amountPesewas;
+    let id: string;
+    let after: { balancePesewas: number };
     if (delta < 0 && NON_NEGATIVE_CODES.has(leg.account.def.code)) {
+      // Guarded: the balance must cover the amount. An account that does not
+      // exist yet has no balance, so it fails the same way.
+      id = accountId(leg.account, currency);
       const { count } = await tx.ledgerAccount.updateMany({
         where: { id, balancePesewas: { gte: -delta } },
         data: { balancePesewas: { increment: delta }, entryCount: { increment: 1 } },
       });
       if (count !== 1) throw new LedgerInsufficientFunds(id, -delta);
-    } else {
-      await tx.ledgerAccount.update({
+      after = await tx.ledgerAccount.findUniqueOrThrow({
         where: { id },
-        data: { balancePesewas: { increment: delta }, entryCount: { increment: 1 } },
+        select: { balancePesewas: true },
       });
+    } else {
+      const row = await postToAccount(tx, leg.account, currency, delta);
+      id = row.id;
+      after = row;
     }
-    const after = await tx.ledgerAccount.findUniqueOrThrow({
-      where: { id },
-      select: { balancePesewas: true },
-    });
     entries.push({
       journalId: input.id,
       accountId: id,
@@ -290,6 +297,10 @@ export const listEntries = async (opts: {
   limit: number;
 }) => {
   let accountIds: string[] | undefined;
+  // E2E-43: never fall back to the whole ledger on half an owner filter.
+  if (opts.ownerId && !opts.ownerType) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'ownerType is required with ownerId');
+  }
   if (opts.accountId) accountIds = [opts.accountId];
   else if (opts.ownerType && opts.ownerId) {
     const accs = await prisma.ledgerAccount.findMany({

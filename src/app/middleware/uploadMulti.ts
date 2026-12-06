@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
-import { uploadToS3 } from '../utils/s3';
+import { storeUpload } from '../utils/fileStore';
 import catchAsync from '@app/utils/catchAsync';
 import _ from 'lodash';
 
@@ -29,7 +29,7 @@ const uploadMultiple = (fields: IUploadField[]) => {
 
         await Promise.all(
           fieldFiles.map(async file => {
-            const uploadedUrl = await uploadToS3({
+            const uploadedUrl = await storeUpload({
               file,
               fileName: field.folder
                 ? `images/${field.folder}/${Math.floor(
@@ -43,7 +43,6 @@ const uploadMultiple = (fields: IUploadField[]) => {
             uploadedUrls.push(uploadedUrl as string);
           }),
         );
-        console.log(uploadMultiple);
         _.set(req.body, field.name, uploadedUrls);
       }),
     );

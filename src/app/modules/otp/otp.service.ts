@@ -1,3 +1,4 @@
+import { phoneLookupValues } from '../../utils/phone';
 import { Request } from 'express';
 import {
   issueSession,
@@ -40,7 +41,10 @@ const resendOtp = async (payload: {
     const user = await prisma.user.findFirst({
       where: {
         ...(email ? { email } : {}),
-        ...(phoneNumber ? { phoneNumber } : {}),
+        // E2E-13: any spelling of the number finds the account.
+        ...(phoneNumber
+          ? { phoneNumber: { in: phoneLookupValues(phoneNumber) } }
+          : {}),
       },
       include: { verification: true },
     });

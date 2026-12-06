@@ -45,6 +45,9 @@ const estimatePriceZodSchema = z.object({
     bagCount: bagCountField.optional(),
     binQuantity: bagCountField.optional(),
     weight: z.coerce.number().finite().positive('Weight must be greater than 0').optional(),
+    // E2E-3: optional pickup point; the answer then carries `coverage`.
+    pickupLatitude: z.coerce.number().min(-90).max(90).optional(),
+    pickupLongitude: z.coerce.number().min(-180).max(180).optional(),
   }),
 });
 

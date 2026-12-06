@@ -8,7 +8,7 @@ jest.mock('@app/shared/prisma', () => {
     booking: { findMany: jest.fn(), findUnique: jest.fn() },
     wallet: { findMany: jest.fn() },
     ledgerAccount: { findMany: jest.fn() },
-    paymentAllocation: { groupBy: jest.fn() },
+    paymentAllocation: { findMany: jest.fn() },
     systemSetting: { findMany: jest.fn() },
   };
   return { __esModule: true, default: db };
@@ -66,7 +66,7 @@ beforeEach(() => {
   db.booking.findMany.mockResolvedValue([]);
   db.wallet.findMany.mockResolvedValue([]);
   db.ledgerAccount.findMany.mockResolvedValue([]);
-  db.paymentAllocation.groupBy.mockResolvedValue([]);
+  db.paymentAllocation.findMany.mockResolvedValue([]);
 });
 
 describe('evaluateRidersForJob', () => {
@@ -149,9 +149,11 @@ describe('evaluateRidersForJob', () => {
       { ownerId: id(3), balancePesewas: 50_000 }, // plenty, but owes too much
       { ownerId: id(4), balancePesewas: 50_000 },
     ]);
-    db.paymentAllocation.groupBy.mockResolvedValue([
-      { riderId: id(3), _sum: { commissionOutstandingPesewas: 10_001 } },
-      { riderId: id(4), _sum: { commissionOutstandingPesewas: 10_000 } }, // at the threshold: allowed
+    // E2E-40: debt is summed per row; the disputed part of a job is left out.
+    db.paymentAllocation.findMany.mockResolvedValue([
+      { riderId: id(3), disputed: false, commissionOutstandingPesewas: 10_001 },
+      { riderId: id(4), disputed: false, commissionOutstandingPesewas: 10_000 }, // at the threshold: allowed
+      { riderId: id(4), disputed: true, commissionOutstandingPesewas: 3_600, disputedCommissionPesewas: 3_600 },
     ]);
     expect((await evaluateRidersForJob(job)).riders.every(r => r.eligible)).toBe(true);
     expect(db.ledgerAccount.findMany).not.toHaveBeenCalled();

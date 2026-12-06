@@ -17,6 +17,7 @@ process.env.BCRYPT_SALT_ROUNDS = '4';
 
 // External services: blank so no test can reach a real provider.
 const blanked = [
+  'HUBTEL_ENV', // a developer .env set to sandbox must not change the URLs under test
   'HUBTEL_API_ID',
   'HUBTEL_API_KEY',
   'HUBTEL_CLIENT_ID',

@@ -5,7 +5,39 @@ import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { walletServices } from './wallet.service';
 import { paymentServices } from '../payments/payment.service';
-import { hubtelCallbackRefs } from '../payments/payment.callback';
+import { callbackRecentlyChecked, hubtelCallbackRefs } from '../payments/payment.callback';
+import prisma from '../../shared/prisma';
+
+// P1-MON-HUB: a payout callback's own code (4075 / 3050 can arrive here after
+// an accepted 0001) is passed on only as a hint. The status check decides;
+// the hint names the reason and raises the Founder alert once Hubtel's status
+// reads failed.
+
+// Public payout callbacks (withdrawal, bonus): the body only names a
+// reference. It is checked with Hubtel only when it is one of OUR payouts that
+// can still change (pending, or failed and possibly paid late), and at most
+// once per reference every 10 s. Unknown references are ignored.
+const checkPayoutCallback = async (body: unknown, label: string) => {
+  const cb = hubtelCallbackRefs(body);
+  const clientReference = cb.clientReference;
+  if (typeof clientReference !== 'string' || !clientReference) return;
+  const row = await prisma.transaction.findFirst({
+    where: {
+      reference: clientReference,
+      type: { in: ['WITHDRAWAL', 'BONUS'] },
+      status: { in: ['pending', 'failed'] },
+    },
+    select: { id: true },
+  });
+  if (!row) {
+    console.error(`${label} callback for an unknown or settled reference ignored`);
+    return;
+  }
+  if (callbackRecentlyChecked(clientReference)) return;
+  await walletServices.syncWithdrawalOrBonusStatus(clientReference, {
+    callbackResponseCode: cb.responseCode,
+  });
+};
 
 // 1. Initiate Top Up (rider). Body validated on the route: `amountPesewas`.
 // Optional Idempotency-Key header: a repeat returns the first intent.
@@ -89,14 +121,11 @@ const withdraw = catchAsync(async (req: Request, res: Response) => {
 // not trusted: the status is re-read from Hubtel's status API and settled
 // with atomic pending -> success/failed transitions (P0-MONEY-1).
 const handleSendCallback = catchAsync(async (req: Request, res: Response) => {
-  const clientReference = hubtelCallbackRefs(req.body).clientReference;
   console.log('Send callback:', summariseProviderPayload(req.body));
-  if (typeof clientReference === 'string' && clientReference) {
-    try {
-      await walletServices.syncWithdrawalOrBonusStatus(clientReference);
-    } catch (error) {
-      console.error('Withdrawal settle failed:', (error as Error)?.name);
-    }
+  try {
+    await checkPayoutCallback(req.body, 'Send');
+  } catch (error) {
+    console.error('Withdrawal settle failed:', (error as Error)?.name);
   }
   res.sendStatus(200); // always 200 so Hubtel does not retry forever
 });
@@ -137,13 +166,10 @@ const handleBonusCallback = catchAsync(async (req: Request, res: Response) => {
   // Hubtel does not sign callbacks (2026-11-14), so the body no longer sets
   // the status: like withdrawals, the bonus is re-read from the send-money
   // status API and moves pending -> success/failed once.
-  const clientReference = hubtelCallbackRefs(req.body).clientReference;
-  if (clientReference) {
-    try {
-      await walletServices.syncWithdrawalOrBonusStatus(clientReference);
-    } catch (error) {
-      console.error('Bonus status check failed:', (error as Error)?.name);
-    }
+  try {
+    await checkPayoutCallback(req.body, 'Bonus');
+  } catch (error) {
+    console.error('Bonus status check failed:', (error as Error)?.name);
   }
 
   res.sendStatus(200);
@@ -185,7 +211,6 @@ export const walletControllers = {
   getWallet,
   getPayoutOptions,
   assignBonusToRider,
-  // handleReceiveCallback,
   handleTopUpCallback,
   handleSendCallback,
   handleBonusCallback,

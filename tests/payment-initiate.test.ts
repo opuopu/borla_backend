@@ -12,7 +12,7 @@ jest.mock('@app/shared/prisma', () => ({
 // MA-1y: the provisional MoMo fee setting (display only) is read before the row.
 jest.mock('../src/app/modules/payments/payment.fee', () => ({
   ...jest.requireActual('../src/app/modules/payments/payment.fee'),
-  momoCustomerFeeBasisPoints: jest.fn().mockResolvedValue(0),
+
 }));
 
 import axios from 'axios';
@@ -76,7 +76,7 @@ describe('initiateBookingPayment row and reference', () => {
       post.mock.invocationCallOrder[0],
     );
     const ref = post.mock.calls[0][1].clientReference;
-    expect(ref).toMatch(/^BK-[0-9a-f]{24}$/);
+    expect(ref).toMatch(/^BK[0-9a-f]{24}$/); // P1-MON-HUB: letters and digits only
     expect(ref).not.toBe(`BK-${booking(40).id}`);
     expect(db.transaction.create.mock.calls[0][0].data.reference).toBe(ref);
   });

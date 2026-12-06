@@ -74,6 +74,8 @@ model User {
   name                String
   email               String? // Unique supplied values enforced by partial MongoDB index
   password            String?
+  // AP-15e: set on a staff account created with a temporary password; cleared when the owner sets a new one. Missing = false.
+  mustChangePassword  Boolean?
   status              status             @default(active)
   onlineStatus        onlineStatus       @default(offline)
   role                Role               @default(user)
@@ -82,6 +84,18 @@ model User {
   profilePictureS3    String?
   phoneNumber         String? // Unique supplied values enforced by partial MongoDB index
   payoutChannel       String? // P1-MON-5: MoMo network for scheduled payouts (mtn-gh, vodafone-gh, tigo-gh)
+  // P1-MON-HUB2: last Hubtel wallet name lookup of the payout number (the
+  // account phone number + payoutChannel). Status: matched, mismatch,
+  // not_registered, error. `payoutNameApprovedMsisdn` = number Finance approved
+  // after a name mismatch (approval type `payout.name_review`).
+  payoutVerifiedMsisdn     String?
+  payoutVerifiedChannel    String?
+  payoutVerifiedName       String?
+  payoutVerifiedAt         DateTime?
+  payoutVerifyStatus       String?
+  payoutNameApprovedMsisdn String?
+  // P1-MON-HUB2 (review): the approval covers the number + network pair.
+  payoutNameApprovedChannel String?
   dateOfBirth         DateTime?
   ghanaCardId         String[]           @default([])
   ghanaCardIdS3       String[]           @default([])
@@ -519,6 +533,34 @@ model Transaction {
   riderSharePesewas   Int?
   currency            String?         @default("GHS")
   lastCheckedAt       DateTime? // P0-MONEY-5: last Hubtel status check (reconcile rotates by it)
+  failedAt            DateTime? // P1-MON-HUB: when a payout (WITHDRAWAL / BONUS) was marked failed; start of the late-success re-check window
+  // P1-MON-HUB2: a withdrawal held but NOT yet sent to Hubtel because the
+  // Disbursement balance did not cover it (set = queued; cleared by the one
+  // claim that sends it or releases it). `deferredChannel` = the MoMo network asked for.
+  sendDeferredAt        DateTime?
+  deferredChannel       String?
+  // P1-MON-HUB2 (review): the number the queued withdrawal was asked for; the
+  // queue sends only to this number, and only while it is still the rider's.
+  deferredMsisdn        String?
+  // P1-MON-HUB3 (review): when the withdrawal was handed to Hubtel. Set when
+  // the hold is made (the send follows at once), cleared while the row is
+  // queued, set again by the claim that sends it. `payout.release` measures
+  // its waiting time from here and refuses a row without it.
+  payoutSentAt          DateTime?
+  // P1-MON-HUB6: the `Amount` put in the Send Money request when it is above
+  // the payout (payout.feeMode = from_principal: payout + fee estimate). Empty
+  // = the payout itself was sent. `amountPesewas` stays the payout.
+  payoutSentPesewas     Int?
+  // P1-MON-HUB2: `paymentMethod` of the collection, from the status check only
+  // (mobilemoney / card); decides whether the Refund API can refund it.
+  providerPaymentMethod String?
+  // E2E-9: fee the customer paid on top of the job price, as reported by the
+  // status check (0 = Hubtel kept its fee out of Borla's share). Display only,
+  // never posted. Empty = not recorded (older payments).
+  customerFeePesewas    Int?
+  // E2E-9: `charges` exactly as the status check reported them (whoever bore
+  // them). Display and reconciliation aid only, never posted from here.
+  providerChargesPesewas Int?
   type                TransactionType
   status              String          @default("pending") // pending, success, failed
   clientReference     String          @unique
@@ -1113,6 +1155,9 @@ model SupportCase {
   // breaches kept across reopens, and what an `awaiting` case waits on.
   reopenCount               Int        @default(0)
   reopenReviewAt            DateTime? // flagged for CX Supervisor review (reopenCount reached the threshold)
+  reopenReviewAckAt         DateTime? // last acknowledgement of the reopen review (the flag is cleared then)
+  reopenReviewAckById       String?   @db.ObjectId
+  reopenReviewAckNote       String?
   pastResolutionBreaches    DateTime[] @default([]) // resolution breach times of earlier resolution windows
   waitingOn                 String?   // customer | rider | provider (last awaiting reason; only customer pauses)
   // P2-SUP-11 (CD-90): controlled merge. The secondary is closed with mergedIntoId set;
@@ -1241,6 +1286,40 @@ model SupportCaseTask {
   @@index([caseId, status])
   @@index([status, team])
   @@map("support_case_tasks")
+}
+
+// AP-15f (CD-124): one department handoff of a case. Opened by a team task
+// (taskId set; the task's acknowledge / complete / cancel drive it) or directly
+// for the Support department. Targets are support-hour minutes copied from
+// `sla.department.<dept>.*` at handoff; met / breached is fixed when each step is done.
+model SupportCaseHandoff {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  caseId         String    @db.ObjectId
+  department     String // support | operations | finance | risk | compliance
+  taskId         String?   @db.ObjectId
+  status         String    @default("open") // open | accepted | resolved | cancelled
+  note           String?
+  handedAt       DateTime
+  handedById     String?   @db.ObjectId
+  acceptMinutes  Int
+  resolveMinutes Int
+  acceptDueAt    DateTime
+  resolveDueAt   DateTime
+  acceptedAt     DateTime?
+  acceptedById   String?   @db.ObjectId
+  resolvedAt     DateTime?
+  resolvedById   String?   @db.ObjectId
+  cancelledAt    DateTime?
+  acceptMet      Boolean? // set when accepted
+  resolveMet     Boolean? // set when resolved
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([caseId, status])
+  @@index([department, status, resolveDueAt])
+  @@index([department, handedAt])
+  @@index([taskId])
+  @@map("support_case_handoffs")
 }
 
 // P2-SUP-2: canned replies with {customerName} and {jobNumber} placeholders.
@@ -1453,6 +1532,11 @@ model PaymentAllocation {
   receivableOutstandingPesewas Int      @default(0)
   disputed                     Boolean  @default(false)
   heldPesewas                  Int      @default(0)
+  // E2E-40 (CD-62): the part of commissionOutstandingPesewas under dispute
+  // while `disputed` is true. Null = the whole outstanding amount (flag without
+  // a figure, and rows flagged before this field). Optional and not indexed,
+  // so no db push is needed.
+  disputedCommissionPesewas    Int?
   allocatedAt                  DateTime @default(now())
   updatedAt                    DateTime @updatedAt
 
@@ -1502,10 +1586,66 @@ model Refund {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
   completedAt       DateTime?
+  // P1-MON-HUB: when the Send Money payout was claimed for sending (window of
+  // the late-success re-check) and the last provider status check (rotation).
+  providerSentAt    DateTime?
+  lastCheckedAt     DateTime?
+  // P1-MON-HUB6: the `Amount` put in the Send Money request when it is above
+  // the refund (payout.feeMode = from_principal: refund + fee estimate). Empty
+  // = the refund amount itself was sent. `amountPesewas` stays the refund.
+  providerSentPesewas Int?
+  // P1-MON-HUB: reference of a hand payment (mark-paid). A Send Money (RFD)
+  // providerReference is kept, so a late Hubtel payment is still found.
+  manualReference   String?
+  // true = paid by hand after a Send Money attempt: the RFD reference is still
+  // re-checked; false once Hubtel is seen to have paid it too (Finance case).
+  handPaidRecheck   Boolean?
+  // P1-MON-HUB2: how the refund is (or was) sent: refundApi or sendMoney.
+  // `sendMoney` on a queued refund = the Refund API refused it (fallback).
+  providerRoute     String?
+  // P1-MON-HUB2 (review): the order id the Refund API was asked with. Kept
+  // when the refund is then paid another way (Send Money fallback, by hand);
+  // `refundApiRecheck` true = the payment is still re-checked for a late
+  // `Refunded` (a second payment: Finance case), false once the case exists.
+  refundApiOrderId  String?
+  refundApiRecheck  Boolean?
+  // P1-MON-HUB4: when the Refund API answered "nothing left to refund" (start
+  // of the wait before a two-person close), and the close itself: the Hubtel
+  // support case or statement reference, the note and the approval request
+  // (`refund.close_confirmed`) that closed it. Written once.
+  nothingLeftAt     DateTime?
+  closeEvidence     String?
+  closeNote         String?
+  closeApprovalId   String?
 
   @@index([status, createdAt])
   @@index([bookingId])
   @@map("refunds")
+}
+
+// P1-MON-HUB2: one Hubtel Collection -> Disbursement transfer (a movement
+// between Borla's own Hubtel accounts; no ledger posting). The id is the
+// ClientReference sent to Hubtel, so one approval can never send twice.
+// Status: pending (sent or being sent), success, failed.
+model ProviderTransfer {
+  id                String    @id @map("_id") // "TRF" + 32 hex
+  amountPesewas     Int
+  currency          String    @default("GHS")
+  status            String
+  source            String // manual (approval) or auto (payout.autoTopUp)
+  approvalRequestId String?
+  makerId           String?
+  checkerId         String?
+  hubtelId          String?
+  failureReason     String?
+  sentAt            DateTime?
+  lastCheckedAt     DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@map("provider_transfers")
 }
 
 // P1-DSP-5: disposal trip (disposal-proof.md section 3). One rider carries

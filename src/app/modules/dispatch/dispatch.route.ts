@@ -36,6 +36,14 @@ router.get(
   dispatchControllers.explainJobEligibility,
 );
 
+// AP-15d: manual dispatch = a targeted offer; the rider still accepts.
+router.post(
+  '/bookings/:id/manual-offer',
+  requirePermission('jobs.assign:do'),
+  validateRequest(dispatchValidations.manualOfferZodSchema),
+  dispatchControllers.sendManualOffer,
+);
+
 // Staff job views for the Live Jobs screen (read-only).
 router.get(
   '/jobs',

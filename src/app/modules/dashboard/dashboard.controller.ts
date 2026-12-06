@@ -5,7 +5,10 @@ import httpStatus from 'http-status';
 import { dashboardServices } from './dashboard.service';
 
 const getDashboardStats = catchAsync(async (req: Request, res: Response) => {
-  const result = await dashboardServices.getDashboardStats();
+  const result = await dashboardServices.getDashboardStats({
+    from: typeof req.query.from === 'string' ? req.query.from : undefined,
+    to: typeof req.query.to === 'string' ? req.query.to : undefined,
+  });
 
   sendResponse(res, {
     statusCode: httpStatus.OK,

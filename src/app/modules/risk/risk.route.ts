@@ -301,11 +301,14 @@ router.post(
   requirePermission('risk.restriction:do', 'risk.freeze:prepare'),
   validateRequest(v.noteBodyZodSchema),
   catchAsync(async (req: Request, res: Response) => {
+    const data = await m.liftMeasure(idOf(req), req.body.note, actorOf(req), getAccess(res));
+    // E2E-45: lifting a freeze only asks for approval (the account stays
+    // frozen until a Founder decides); a restriction is lifted at once.
     sendResponse(res, {
-      statusCode: httpStatus.OK,
+      statusCode: data.pendingApproval ? httpStatus.ACCEPTED : httpStatus.OK,
       success: true,
-      message: 'Lift processed',
-      data: await m.liftMeasure(idOf(req), req.body.note, actorOf(req), getAccess(res)),
+      message: data.pendingApproval ? 'Lift requested, awaiting approval' : 'Restriction lifted',
+      data,
     });
   }),
 );

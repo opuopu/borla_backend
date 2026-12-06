@@ -16,6 +16,7 @@ jest.mock('@app/modules/settings/settings.service', () => ({
   ),
 }));
 
+import { unset } from '@app/utils/unset';
 import express from 'express';
 import request from 'supertest';
 import config from '@app/config';
@@ -140,7 +141,7 @@ describe('call note and email out', () => {
     const kinds = db.supportCaseEvent.create.mock.calls.map((c: any) => c[0].data.kind);
     expect(kinds).toEqual(expect.arrayContaining(['call_in', 'first_response']));
     expect(db.supportCase.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: caseId, firstResponseAt: null }, data: { firstResponseAt: expect.any(Date) } }),
+      expect.objectContaining({ where: { id: caseId, AND: [unset('firstResponseAt')] }, data: { firstResponseAt: expect.any(Date) } }),
     );
   });
 

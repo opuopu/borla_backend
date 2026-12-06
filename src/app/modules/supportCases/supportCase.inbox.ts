@@ -1,6 +1,7 @@
 // P2-SUP-3: support inbox. Email out and in, call notes, one list across channels
 // (support-and-risk.md, "Support inbox"). Provider-agnostic: inbound mail arrives
 // as JSON on a webhook protected by a shared secret.
+import { phoneLookupValues } from '../../utils/phone';
 import { timingSafeEqual } from 'node:crypto';
 import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
@@ -228,7 +229,8 @@ const logCall = async (
     if (c.status === 'closed') throw new AppError(httpStatus.BAD_REQUEST, 'Case is closed');
   } else {
     const user = await prisma.user.findFirst({
-      where: { phoneNumber: input.phone, isDeleted: false },
+      // E2E-13: any spelling of the caller's number finds the account.
+      where: { phoneNumber: { in: phoneLookupValues(input.phone) }, isDeleted: false },
       select: { id: true, role: true, zoneId: true, email: true },
     });
     const now = new Date();

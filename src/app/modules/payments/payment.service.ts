@@ -5,14 +5,18 @@ import {
   transactionWithRetry,
 } from '../jobEvents/jobEvent.service';
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
+import { announceBookingPaymentSettled, announceTopUpSettled } from './payment.notify';
 import { paymentSettlement } from './payment.settlement';
 import { notePaymentMethodSwitch } from '../bookings/booking.paymentMethod';
 import { bookingPriceBreakdown, hasPendingQuote, quoteTaxRatesOf } from '../pricing/pricing.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { legacyFloatToPesewas, pesewasToGhs } from '../../utils/money';
 import { walletServices } from '../wallets/wallet.service';
-import { hubtelDescription } from '../../utils/hubtel';
-import { checkoutFigures, momoCustomerFeeBasisPoints } from './payment.fee';
+import { hubtelDescription, hubtelReference, hubtelUrl } from '../../utils/hubtel';
+import { checkoutFigures } from './payment.fee';
+import { collectionActuals } from './payment.collectionFee';
+import { checkoutReturnUrls } from './payment.pages';
+import { alertPayoutException } from './hubtel.sendMoney';
 import prisma from 'app/shared/prisma';
 import AppError from 'app/error/AppError';
 import httpStatus from 'http-status';
@@ -161,11 +165,17 @@ const attemptReference = (bookingId: string, attemptNo: number) => {
   if (!config.jwt_access_secret) {
     throw new AppError(httpStatus.INTERNAL_SERVER_ERROR, 'Payment reference key is not configured');
   }
-  return `BK-${crypto
-    .createHmac('sha256', `booking-pay:${config.jwt_access_secret}`)
-    .update(`booking-pay:${bookingId}:${attemptNo}`)
-    .digest('hex')
-    .slice(0, 24)}`;
+  // P1-MON-HUB: letters and digits only (Hubtel), 26 of at most 32. The cash
+  // row keeps `BK-<bookingId>` (never sent to Hubtel), so the two never meet.
+  return hubtelReference(
+    'BK',
+    crypto
+      .createHmac('sha256', `booking-pay:${config.jwt_access_secret}`)
+      .update(`booking-pay:${bookingId}:${attemptNo}`)
+      .digest('hex')
+      .slice(0, 24),
+    'checkout',
+  );
 };
 
 type LiveAttempt =
@@ -346,10 +356,15 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     );
   }
 
-  // MA-1y item 2 (CD-50, provisional): display estimate of the MoMo fee the
-  // customer pays on top. Read before any row is written; not sent to Hubtel.
+  // MA-1y item 2 (CD-50): display estimate of the MoMo fee the customer pays
+  // on top; not sent to Hubtel. P1-MON-HUB5: from Hubtel's published
+  // consumer-pays table. The channel is chosen on Hubtel's page, so it is
+  // not known here and the MTN table is used.
+  const returnUrls = checkoutReturnUrls('booking');
   const figures = {
-    ...checkoutFigures(pricePesewas, await momoCustomerFeeBasisPoints()),
+    ...checkoutFigures(pricePesewas),
+    // E2E-7: the app closes its WebView when it reaches one of these.
+    returnUrls,
     // P1-TAX-1 (CD-115): receipt lines before the fee (pricePesewas = their
     // total). Null when paying an outstanding receivable.
     priceBreakdown: payingReceivable
@@ -379,13 +394,11 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
     totalAmount: pesewasToGhs(pricePesewas),
     description: hubtelDescription(`Borla Borla waste pickup ${booking.jobNumber ?? ''}`),
     callbackUrl: `${config.server_url}/api/v1/payments/booking-callback`,
-    // returnUrl: `${config.CLIENT_URL}/booking/success`,
-    returnUrl: `${config.server_url}/booking/success`,
-    // cancellationUrl: `${config.CLIENT_URL}/booking/failed`,
-    cancellationUrl: `${config.server_url}/booking/failed`,
+    returnUrl: returnUrls.success,
+    cancellationUrl: returnUrls.failed,
     merchantAccountNumber: config.HUBTEL_POS_ID,
     // Unguessable and never equal to the cash reference `BK-<bookingId>`
-    // (27 chars, within Hubtel's client reference limit). MA-8d2: derived
+    // (26 letters and digits, within Hubtel's limit of 32). MA-8d2: derived
     // from the attempt number so concurrent initiates collide on it.
     clientReference: attemptReference(booking.id, attemptNo),
   };
@@ -428,9 +441,9 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
   try {
     const response = await axios.post(
-      'https://payproxyapi.hubtel.com/items/initiate',
+      hubtelUrl('payproxyapi', 'items/initiate'),
       payload,
-      { headers: { Authorization: `Basic ${auth}` } },
+      { headers: { Authorization: `Basic ${auth}` }, timeout: 30_000 },
     );
     // The PayProxy API returns checkoutUrl and checkoutId. The CheckoutId is
     // the refund order id (Hubtel 2026-11-14); this response is the trusted
@@ -497,8 +510,10 @@ const initiateBookingPayment = async (bookingId: string, userId: string) => {
 
 /**
  * processRefund
- * Strictly follows the Hubtel Refund API
- * URL: https://refund-api.hubtel.com/refund/{Hubtel_POS_Sales_ID}/order/{orderId}
+ * Legacy Hubtel Refund API call. P1-MON-HUB2 (CD-117): no longer used by the
+ * refund queue; the queue calls `requestHubtelRefund`
+ * (payments/hubtel.refundApi.ts), which maps every documented answer.
+ * URL: hubtelUrl('refund-api', 'refund/{Hubtel_POS_Sales_ID}/order/{orderId}')
  */
 const processRefund = async (
   orderId: string, // This is the CheckoutId from your callback Data
@@ -515,7 +530,7 @@ const processRefund = async (
   const posId = config.HUBTEL_POS_ID;
 
   // The endpoint path variable structure from your sample request
-  const url = `https://refund-api.hubtel.com/refund/${posId}/order/${orderId}`;
+  const url = hubtelUrl('refund-api', `refund/${posId}/order/${orderId}`);
 
   // Constructing payload based on your Sample Request snippets
   const payload = {
@@ -693,18 +708,24 @@ export const hubtelCollectionConfigured = () =>
 export const fetchCollectionStatus = async (clientReference: string) => {
   if (!hubtelCollectionConfigured()) return null;
   const auth = Buffer.from(`${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`).toString('base64');
-  const url = `https://api-txnstatus.hubtel.com/transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`;
+  const url = hubtelUrl(
+    'api-txnstatus',
+    `transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`,
+  );
   const response = await axios.get(url, { headers: { Authorization: `Basic ${auth}` }, timeout: 20_000 });
   return (response.data?.data ?? null) as Record<string, unknown> | null;
 };
 
-/** Amount Hubtel reports (GHS), in pesewas; null when the field is absent. */
-const reportedPesewas = (data: Record<string, unknown> | undefined) => {
-  const raw = data?.amount ?? data?.Amount;
-  if (raw === undefined || raw === null || raw === '') return null;
+// A GHS field of the status `data`, in pesewas; null = absent or unreadable.
+const ghsField = (data: Record<string, unknown> | undefined, ...keys: string[]) => {
+  const raw = keys.map(k => data?.[k]).find(v => v !== undefined && v !== null && v !== '');
+  if (raw === undefined) return null;
   const n = Number(raw);
   return Number.isFinite(n) ? legacyFloatToPesewas(n) : null;
 };
+
+/** Amount Hubtel reports (GHS), in pesewas; null when the field is absent. */
+const reportedPesewas = (data: Record<string, unknown> | undefined) => ghsField(data, 'amount', 'Amount');
 
 /**
  * P0-MONEY-4 (K2): Transaction Status Check for a collection (booking payment
@@ -771,6 +792,7 @@ const syncTransactionStatus = async (
         id: txn.id,
         OR: [
           { lastCheckedAt: null },
+          { lastCheckedAt: { isSet: false } },
           { lastCheckedAt: { lt: new Date(now - CALLBACK_CHECK_COOLDOWN_MS) } },
         ],
       },
@@ -790,7 +812,10 @@ const syncTransactionStatus = async (
     await prisma.transaction.update({ where: { id: txn.id }, data: { lastCheckedAt: new Date() } });
   }
   const auth = Buffer.from(`${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`).toString('base64');
-  const url = `https://api-txnstatus.hubtel.com/transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`;
+  const url = hubtelUrl(
+    'api-txnstatus',
+    `transactions/${config.HUBTEL_POS_ID}/status?clientReference=${encodeURIComponent(clientReference)}`,
+  );
 
   try {
     const response = await axios.get(url, {
@@ -805,10 +830,21 @@ const syncTransactionStatus = async (
     }
     const expected = txn.amountPesewas ?? legacyFloatToPesewas(txn.amount);
     const reported = reportedPesewas(hubtelData);
+    // P1-MON-HUB6: who bore Hubtel's fee. Business pays = `amount` is what we
+    // charged and Borla nets `amountAfterCharges` (the shortfall is Borla's
+    // fee expense). Consumer pays (CD-48) = the customer paid the fee on top
+    // and Borla nets exactly what we charged (no fee expense).
+    const reportedCharges = ghsField(hubtelData, 'charges', 'Charges');
+    const actuals = collectionActuals({
+      expectedPesewas: expected,
+      amountPesewas: reported,
+      chargesPesewas: reportedCharges,
+      afterChargesPesewas: ghsField(hubtelData, 'amountAfterCharges', 'AmountAfterCharges'),
+    });
     // Fail closed: no confirmed amount, or a different one, is never credited;
     // the row is flagged for Finance.
-    if (reported === null || reported !== expected) {
-      const reason = reported === null ? 'AMOUNT_NOT_CONFIRMED' : 'AMOUNT_MISMATCH';
+    if (!actuals.ok) {
+      const reason = actuals.reason;
       console.error(`ALERT COLLECTION_${reason}`, { transactionId: txn.id, expected, reported });
       // P2-RSK-1: also a risk alert in the payment_anomaly queue (never throws).
       void riskHooks.onCollectionMismatch({
@@ -826,11 +862,49 @@ const syncTransactionStatus = async (
       });
       return { success: false, status: reason === 'AMOUNT_MISMATCH' ? 'amount_mismatch' : 'amount_not_confirmed', settlement: null };
     }
-    // `amount` is what the customer paid; Hubtel's fee is `charges` (we net
-    // `amountAfterCharges`). The fee is booked as a provider fee expense.
-    const chargesRaw = Number(hubtelData?.charges ?? hubtelData?.Charges);
-    const chargesPesewas =
-      Number.isFinite(chargesRaw) && chargesRaw > 0 ? Math.min(legacyFloatToPesewas(chargesRaw), expected) : 0;
+    // P1-MON-HUB2: the payment method named by the status check (mobilemoney
+    // / card) decides later whether the Refund API can refund this payment.
+    // Stored from this trusted answer only; a failed write changes nothing.
+    const paymentMethod = hubtelData?.paymentMethod ?? hubtelData?.PaymentMethod;
+    if (typeof paymentMethod === 'string' && paymentMethod.trim()) {
+      await prisma.transaction
+        .updateMany({
+          where: { id: txn.id },
+          data: { providerPaymentMethod: paymentMethod.trim().toLowerCase().slice(0, 40) },
+        })
+        .catch(error => console.error('Payment method was not stored:', describeError(error)));
+    }
+    // E2E-9: the fee Hubtel reports the customer paid on top (0 when Hubtel
+    // kept its fee out of what Borla received). Display only: it is never
+    // posted, never part of the job price, and a failed write changes nothing.
+    // A fee on top is stored only when the reported amount shows it (amount =
+    // price + fee); otherwise the receipt shows no fee rather than a guess.
+    const customerFee = actuals.customerPaidFeePesewas;
+    const feeShown = customerFee === 0 || reported === expected + customerFee;
+    await prisma.transaction
+      .updateMany({
+        where: { id: txn.id },
+        data: {
+          ...(feeShown ? { customerFeePesewas: customerFee } : {}),
+          ...(reportedCharges !== null && reportedCharges >= 0
+            ? { providerChargesPesewas: reportedCharges }
+            : {}),
+        },
+      })
+      .catch(error => console.error('Customer fee was not stored:', describeError(error)));
+    // The fee Borla bore (0 when the customer paid it on top). It is booked
+    // as a provider fee expense; the amount credited stays the amount charged.
+    const chargesPesewas = actuals.feePesewas;
+    if (actuals.feeUnclear) {
+      // The record's `amountAfterCharges` and `charges` do not agree: the
+      // reported charges are posted and Finance checks the statement.
+      await alertPayoutException('COLLECTION_FEE_UNCLEAR', `collection-fee:${txn.id}`, {
+        title: 'Hubtel collection fee is unclear',
+        message:
+          'Hubtel reports a paid collection whose amount after charges does not match its charges. The payment was credited in full and the reported charges were posted as the fee. Check the Hubtel statement.',
+        data: { transactionId: txn.id, clientReference, expectedPesewas: expected, postedFeePesewas: chargesPesewas },
+      });
+    }
     const refs = {
       hubtelId: (hubtelData?.transactionId as string) ?? null,
       salesInvoiceId: (hubtelData?.externalTransactionId as string) ?? null,
@@ -843,9 +917,14 @@ const syncTransactionStatus = async (
     };
     if (txn.type === 'TOPUP') {
       const credited = await walletServices.settleVerifiedTopUp(txn.id, refs);
-      return { success: credited, status: 'Paid', settlement: null };
+      // E2E-63: the rider is told once, by the call that credited it.
+      if (credited) announceTopUpSettled(credited, clientReference);
+      return { success: !!credited, status: 'Paid', settlement: null };
     }
     const settlement = await paymentSettlement.settleOnlineBookingPayment(clientReference, refs);
+    // E2E-58: told here, so every path that settles (callback, verify,
+    // reconcile cron) sends the same notices and rider event, once.
+    announceBookingPaymentSettled(settlement, clientReference);
     return { success: settlement.settled, status: 'Paid', settlement };
   } catch (error) {
     console.error('Error syncing transaction status:', describeError(error));

@@ -31,6 +31,7 @@ jest.mock('@app/modules/supportCases/supportCase.slaConfig', () => ({
   dueFor: jest.fn().mockResolvedValue({}),
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { notificationService } from '@app/modules/notifications/notification.service';
 import { getSetting } from '@app/modules/settings/settings.service';
@@ -135,7 +136,7 @@ describe('Emergency & Safety queue', () => {
     await supportSafetyServices.queue({ awaitingReview: true, state: 'closed' }, access(['CSA']));
     expect(db.supportCase.findMany.mock.calls[0][0].where).toMatchObject({
       serious: true,
-      reviewedAt: null,
+      AND: [unset('reviewedAt')],
       status: { in: ['resolved', 'closed'] },
     });
   });
@@ -227,7 +228,7 @@ describe('serious case closure needs a review', () => {
     db.supportCase.findUnique.mockResolvedValue(safetyCase());
     await supportSafetyServices.review(id(50), 'handled correctly', actor, access(['OPM'], ['support.cases:view']));
     const claim = db.supportCase.updateMany.mock.calls[0][0];
-    expect(claim.where).toEqual({ id: id(50), reviewedAt: null });
+    expect(claim.where).toEqual({ id: id(50), AND: [unset('reviewedAt')] });
     expect(claim.data).toMatchObject({ reviewedById: id(7) });
     expect(db.supportCaseEvent.create.mock.calls[0][0].data.kind).toBe('safety_review');
 

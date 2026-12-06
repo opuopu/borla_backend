@@ -6,9 +6,9 @@ import { ledgerServices } from '../ledger/ledger.service';
 import { refundServices } from '../refunds/refund.service';
 import { releaseOrphanedReservations } from '../ledger/ledger.postings';
 import prisma from '../../shared/prisma';
-import { walletServices } from '../wallets/wallet.service';
 import { hubtelCollectionConfigured, paymentServices } from '../payments/payment.service';
 import { hubtelPayoutConfigured, payoutServices } from '../wallets/payout.service';
+import { runPayoutStatusSweep } from '../wallets/payout.sweep';
 import { runRiskSweep } from '../risk/risk.sweep';
 import { runMeasureSweep } from '../risk/risk.measures.service';
 import { runSlaSweep } from '../supportCases/supportCase.sweep';
@@ -57,6 +57,15 @@ export const startMoneyJobs = () => {
     // Hubtel requires when no final callback arrived; only a confirmed Paid
     // for the charged amount settles (same path as the callback).
     cron.schedule('*/5 * * * *', async () => {
+      // Refunds sent to Hubtel: Send Money refunds are confirmed by the payout
+      // status check (needs the payout configuration, checked inside); Refund
+      // API refunds by the payment's status check (no-op without the
+      // collection configuration). Not gated on the collection configuration.
+      try {
+        await refundServices.confirmProviderRefunds();
+      } catch (error) {
+        console.error('Refund confirmation failed:', describeError(error));
+      }
       if (!hubtelCollectionConfigured()) return;
       try {
         const pending = await prisma.transaction.findMany({
@@ -79,8 +88,6 @@ export const startMoneyJobs = () => {
           if (t.bookingId && t.reference === `BK-${t.bookingId}`) continue;
           await paymentServices.syncTransactionStatus(t.clientReference);
         }
-        // Refunds sent to Hubtel complete when the payment reads `Refunded`.
-        await refundServices.confirmProviderRefunds();
       } catch (error) {
         console.error('Collection reconcile failed:', describeError(error));
       }
@@ -88,20 +95,10 @@ export const startMoneyJobs = () => {
     cron.schedule('*/5 * * * *', async () => {
       if (!hubtelPayoutConfigured()) return;
       try {
-        const stuck = await prisma.transaction.findMany({
-          where: {
-            type: 'WITHDRAWAL',
-            status: 'pending',
-            createdAt: { lte: new Date(Date.now() - 10 * 60_000) },
-          },
-          select: { id: true, clientReference: true },
-          orderBy: { lastCheckedAt: 'asc' },
-          take: 10,
-        });
-        for (const t of stuck) {
-          await prisma.transaction.update({ where: { id: t.id }, data: { lastCheckedAt: new Date() } });
-          await walletServices.syncWithdrawalOrBonusStatus(t.clientReference);
-        }
+        // P1-MON-HUB: pending withdrawals and bonuses (a payout callback is
+        // sent once and never retried), failed ones of the last
+        // payout.failedRecheckDays days (late success), and the stuck alert.
+        await runPayoutStatusSweep();
       } catch (error) {
         console.error('Withdrawal sweep failed:', describeError(error));
       }

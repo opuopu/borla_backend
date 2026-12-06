@@ -16,7 +16,7 @@ jest.mock('@app/shared/prisma', () => {
     refund: { findFirst: jest.fn() },
     wallet: { findMany: jest.fn(), findFirst: jest.fn() },
     ledgerAccount: { findMany: jest.fn() },
-    paymentAllocation: { groupBy: jest.fn() },
+    paymentAllocation: { groupBy: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     systemSetting: { findMany: jest.fn() },
     sanitationChecklist: { count: jest.fn() },
     supportCase: { findMany: jest.fn() },
@@ -60,6 +60,7 @@ beforeEach(() => {
   db.user.updateMany.mockResolvedValue({ count: 1 });
   db.ledgerAccount.findMany.mockResolvedValue([]);
   db.paymentAllocation.groupBy.mockResolvedValue([]);
+  db.paymentAllocation.findMany.mockResolvedValue([]);
   db.sanitationChecklist.count.mockResolvedValue(0);
   db.notification.create.mockImplementation(async ({ data }: any) => ({ id: 'n1', isRead: false, ...data }));
 });

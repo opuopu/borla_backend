@@ -17,6 +17,8 @@ jest.mock('@app/shared/prisma', () => {
 });
 jest.mock('@app/modules/jobEvents/jobEvent.service', () => ({
   recordJobEvent: jest.fn(),
+  recordNumberedJobEvents: jest.fn(),
+  LONG_TX_TIMEOUT_MS: 45_000,
   transactionWithRetry: jest.fn(async (fn: any) => fn(require('@app/shared/prisma').default)),
 }));
 jest.mock('@app/utils/socket', () => ({
@@ -25,6 +27,7 @@ jest.mock('@app/utils/socket', () => ({
   REALTIME_MONITOR_ADMINS_ROOM: 'x',
 }));
 
+import { unset } from '@app/utils/unset';
 import prisma from '@app/shared/prisma';
 import { disposalServices } from '@app/modules/disposal/disposal.service';
 import { stationServices } from '@app/modules/stations/station.service';
@@ -56,7 +59,7 @@ describe('active trip', () => {
     await disposalServices.getMyActiveTrip(RIDER);
     const where = db.disposalTrip.findFirst.mock.calls[0][0].where;
     expect(where.riderId).toBe(RIDER);
-    expect(where.resumedAt).toBeNull();
+    expect(where.AND).toContainEqual(unset('resumedAt'));
     expect(where.status.in).toEqual(
       expect.arrayContaining(['transfer_bound', 'at_site', 'flagged', 'verified']),
     );
@@ -108,7 +111,8 @@ describe('start trip capacity', () => {
       })),
     );
     db.disposalTrip.create.mockResolvedValue({ id: TRIP });
-    db.booking.updateMany.mockResolvedValue({ count: 1 });
+    // E2E-60: one guarded write for every job of the trip.
+    db.booking.updateMany.mockResolvedValue({ count: bags.length });
   };
   const input = (n: number) => ({
     bookingIds: Array.from({ length: n }, (_, i) => bid(i + 1)),

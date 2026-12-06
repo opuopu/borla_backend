@@ -266,7 +266,7 @@ const setFounderDeputy = async (
 const listStaff = async () => {
   const staff = await prisma.user.findMany({
     where: { isDeleted: false, role: { in: ['admin', 'sub_admin', 'super_admin'] } },
-    select: { id: true, name: true, email: true, role: true, accountType: true, status: true },
+    select: { id: true, name: true, email: true, role: true, accountType: true, status: true, mustChangePassword: true },
     orderBy: { name: 'asc' },
   });
   const rows = await prisma.staffAccess.findMany({

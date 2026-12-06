@@ -346,7 +346,7 @@ const executeRequest = async (id: string, actor: Actor, access: Access) => {
     where: {
       id,
       status: APPROVAL_STATUS.APPROVED,
-      OR: [{ executionClaimedAt: null }, { executionClaimedAt: { lt: stale } }],
+      OR: [{ executionClaimedAt: null }, { executionClaimedAt: { isSet: false } }, { executionClaimedAt: { lt: stale } }],
     },
     data: { executionClaimedAt: new Date() },
   });

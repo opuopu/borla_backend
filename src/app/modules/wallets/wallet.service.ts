@@ -1,3 +1,4 @@
+import { checkoutReturnUrls } from '../payments/payment.pages';
 import prisma from 'app/shared/prisma';
 import { describeError, summariseProviderPayload } from '../../utils/safeLog';
 import AppError from 'app/error/AppError';
@@ -5,7 +6,23 @@ import httpStatus from 'http-status';
 import axios from 'axios';
 import crypto from 'crypto';
 import config from 'app/config';
-import { hubtelDescription, hubtelMsisdn, pick } from '../../utils/hubtel';
+import { hubtelDescription, hubtelMsisdn, hubtelReference, hubtelUrl, payoutFailureCode, payoutFailureReason } from '../../utils/hubtel';
+import {
+  alertDisbursementBalanceLow,
+  alertPayoutException,
+  fetchSendMoneyStatus,
+  payoutAmountMatches,
+  sendMoney,
+} from '../payments/hubtel.sendMoney';
+import { disbursementCovers } from '../payments/hubtel.balance';
+import {
+  alertPayoutActualsMismatch,
+  payoutActuals,
+  payoutSendPesewas,
+  sentPesewasOf,
+} from '../payments/hubtel.payoutFee';
+import { checkPayoutWallet } from './payout.verification';
+import { noteRecoveredPayout, recordUnrecoveredPayout } from './payout.incident';
 import {
   formatGhs,
   ghsToPesewas,
@@ -21,17 +38,23 @@ import {
 } from '../ledger/ledger.service';
 import { moneyPostings } from '../ledger/ledger.postings';
 import { isPayoutChannel, PAYOUT_CHANNELS, TOP_UP_MINIMUM_PESEWAS } from './wallet.constants';
+import { announceWithdrawalFailed } from './withdrawal.notify';
 
 // Stable reference from the client's Idempotency-Key (per user, hashed), so a
 // retried top-up maps to the first intent instead of a second Hubtel checkout.
+// P1-MON-HUB: letters and digits only, at most 32 (Online Checkout).
 const topUpReference = (userId: string, idempotencyKey?: string) =>
-  idempotencyKey
-    ? `BK-TOP-${crypto
-        .createHash('sha256')
-        .update(`topup:${userId}:${idempotencyKey}`)
-        .digest('hex')
-        .slice(0, 24)}`
-    : `BK-TOP-${crypto.randomBytes(12).toString('hex')}`;
+  hubtelReference(
+    'BKTOP',
+    idempotencyKey
+      ? crypto
+          .createHash('sha256')
+          .update(`topup:${userId}:${idempotencyKey}`)
+          .digest('hex')
+          .slice(0, 24)
+      : crypto.randomBytes(12).toString('hex'),
+    'checkout',
+  );
 
 export type TopUpResult = {
   checkoutUrl: string | null;
@@ -39,6 +62,8 @@ export type TopUpResult = {
   status: string;
   amountPesewas: number;
   duplicate: boolean;
+  // E2E-7: where Hubtel sends the customer after the checkout (fresh checkout only).
+  returnUrls?: { success: string; failed: string };
 };
 
 // A repeat must be the same request: a different amount, or a key whose
@@ -148,19 +173,21 @@ const initiateRiderTopUp = async (
   const auth = Buffer.from(
     `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
   ).toString('base64');
+  // E2E-7: the app closes its WebView when it reaches one of these.
+  const returnUrls = checkoutReturnUrls('wallet');
   const payload = {
     totalAmount: pesewasToGhs(amountPesewas),
     description: hubtelDescription(`Borla Borla wallet top up ${user.name ?? ''}`),
     callbackUrl: `${config.server_url}/api/v1/wallets/receive-callback`,
-    returnUrl: `${config.server_url}/wallet/success`,
-    cancellationUrl: `${config.server_url}/wallet/failed`,
+    returnUrl: returnUrls.success,
+    cancellationUrl: returnUrls.failed,
     merchantAccountNumber: config.HUBTEL_POS_ID,
     clientReference: clientReference,
   };
 
   try {
     const response = await axios.post(
-      'https://payproxyapi.hubtel.com/items/initiate',
+      hubtelUrl('payproxyapi', 'items/initiate'),
       payload,
       { headers: { Authorization: `Basic ${auth}` }, timeout: HUBTEL_TIMEOUT_MS },
     );
@@ -181,6 +208,7 @@ const initiateRiderTopUp = async (
       status: 'pending',
       amountPesewas,
       duplicate: false,
+      returnUrls,
     };
   } catch (error: any) {
     console.error('Hubtel Top-up Error:', describeError(error));
@@ -248,38 +276,88 @@ const toWithdrawalPesewas = (raw: unknown) => {
   return pesewas;
 };
 
-const withdrawalPesewasOf = (txn: { amountPesewas: number | null; amount: number }) =>
+export const withdrawalPesewasOf = (txn: { amountPesewas: number | null; amount: number }) =>
   txn.amountPesewas ?? legacyFloatToPesewas(txn.amount);
+
+// A repeat must be the same request (as for top-ups): the same
+// Idempotency-Key with another amount is answered 409, never the first row.
+const duplicateWithdrawal = (
+  existing: { status: string; amount: number; amountPesewas: number | null },
+  clientReference: string,
+  requestedPesewas: number,
+) => {
+  if (withdrawalPesewasOf(existing) !== requestedPesewas) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'This Idempotency-Key was used for a different amount',
+      '',
+      'IDEMPOTENCY_KEY_REUSED',
+    );
+  }
+  return {
+    clientReference,
+    status: existing.status,
+    amount: existing.amount,
+    duplicate: true,
+  };
+};
 
 // Stable reference: derived from the client's Idempotency-Key when given, so
 // a retried request maps to the same withdrawal instead of a second payout.
+// P1-MON-HUB: letters and digits only, at most 36 (Send Money); the old
+// keyless form (`WDL-<uuid>`, 40 characters) was over the limit.
 const withdrawalReference = (userId: string, idempotencyKey?: string) =>
-  idempotencyKey
-    ? `WDL-${crypto
-        .createHash('sha256')
-        .update(`${userId}:${idempotencyKey}`)
-        .digest('hex')
-        .slice(0, 32)}`
-    : `WDL-${crypto.randomUUID()}`;
+  hubtelReference(
+    'WDL',
+    idempotencyKey
+      ? crypto
+          .createHash('sha256')
+          .update(`${userId}:${idempotencyKey}`)
+          .digest('hex')
+          .slice(0, 32)
+      : crypto.randomBytes(16).toString('hex'),
+    'payout',
+  );
 
 // Gives the held amount back exactly once: only a WITHDRAWAL still pending
 // can move to failed, and the credit happens in the same DB transaction.
-export const reverseWithdrawal = async (reference: string) =>
-  ledgerTransaction(async tx => {
+// `failedAt` starts the late-success re-check window (payout.sweep.ts).
+// opts.actor: the admin who approved a Finance release (journal actor);
+// opts.inTx: extra writes of the same DB transaction (the release audit row).
+export const reverseWithdrawal = async (
+  reference: string,
+  reason?: string,
+  opts: {
+    actor?: { type: 'staff'; id: string };
+    inTx?: (tx: Parameters<Parameters<typeof ledgerTransaction>[0]>[0], txn: { id: string }) => Promise<unknown>;
+  } = {},
+) => {
+  let failed: { riderId: string; transactionId: string; amountPesewas: number } | undefined;
+  const reversed = await ledgerTransaction(async tx => {
+    // Reset on every attempt: only the attempt that commits may announce.
+    failed = undefined;
     const txn = await tx.transaction.findUnique({ where: { reference } });
     if (!txn || txn.type !== 'WITHDRAWAL') return false;
     const { count } = await tx.transaction.updateMany({
       where: { reference, status: 'pending' },
-      data: { status: 'failed' },
+      data: { status: 'failed', failedAt: new Date(), ...(reason ? { description: reason } : {}) },
     });
     if (count !== 1) return false;
     await moneyPostings.failWithdrawal(tx, {
       riderId: txn.userId,
       transactionId: txn.id,
       amountPesewas: withdrawalPesewasOf(txn),
+      ...(opts.actor ? { actor: opts.actor } : {}),
     });
+    if (opts.inTx) await opts.inTx(tx, txn);
+    failed = { riderId: txn.userId, transactionId: txn.id, amountPesewas: withdrawalPesewasOf(txn) };
     return true;
   });
+  // E2E-67: after the commit, and only for the call that failed the row, so
+  // the rider is told once (socket + stored notification, deferred).
+  if (reversed && failed) announceWithdrawalFailed({ ...failed, internalReason: reason });
+  return reversed;
+};
 
 // Pending + successful withdrawals since `dayStart` (counts toward the daily
 // maximum, payout.maximumPerDay).
@@ -386,14 +464,7 @@ const requestRiderWithdrawal = async (
     const existing = await prisma.transaction.findUnique({
       where: { reference: clientReference },
     });
-    if (existing) {
-      return {
-        clientReference,
-        status: existing.status,
-        amount: existing.amount,
-        duplicate: true,
-      };
-    }
+    if (existing) return duplicateWithdrawal(existing, clientReference, amountPesewas);
   }
 
   const [minimum, maxPerDay] = await Promise.all([
@@ -408,6 +479,34 @@ const requestRiderWithdrawal = async (
   }
   const dayStart = utcDayStart();
 
+  // P1-MON-HUB2: wallet name lookup at the first payout to a number. In the
+  // default `record` mode it never stops a payout. In `enforce` mode a lookup
+  // that gives no answer holds the payout for a name review (fail closed).
+  try {
+    await checkPayoutWallet(user, channel);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    console.error('Payout wallet check failed (not blocking):', describeError(error));
+  }
+
+  // P1-MON-HUB6: the `Amount` of the Send Money request. With
+  // payout.feeMode = from_principal it is the payout plus the fee estimate, so
+  // the rider still receives `amountPesewas`. Stored on the row before the
+  // send; the hold and every amount the rider sees stay `amountPesewas`.
+  // A fee mode that cannot be read sends nothing (nothing is held yet).
+  let sendPesewas: number;
+  try {
+    sendPesewas = await payoutSendPesewas(amountPesewas, channel);
+  } catch (error) {
+    console.error('Payout fee mode could not be read:', describeError(error));
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'Payouts are not available right now. Nothing was taken from your balance; please try again later.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+
   // 1. Hold: record the pending withdrawal and move the amount from
   //    withdrawable earnings to payout-in-transit in one DB transaction,
   //    before anything is sent (the ledger guard refuses an overdraw). The
@@ -419,14 +518,7 @@ const requestRiderWithdrawal = async (
       const existing = await prisma.transaction.findUnique({
         where: { reference: clientReference },
       });
-      if (existing) {
-        return {
-          clientReference,
-          status: existing.status,
-          amount: existing.amount,
-          duplicate: true,
-        };
-      }
+      if (existing) return duplicateWithdrawal(existing, clientReference, amountPesewas);
     }
     throw error;
   }
@@ -451,6 +543,9 @@ const requestRiderWithdrawal = async (
           clientReference,
           reference: clientReference,
           status: 'pending',
+          // The send follows this hold at once (cleared below if it is queued).
+          payoutSentAt: new Date(),
+          ...(sendPesewas > amountPesewas ? { payoutSentPesewas: sendPesewas } : {}),
           description: `Rider withdrawal via ${channel}`,
         },
       });
@@ -472,73 +567,132 @@ const requestRiderWithdrawal = async (
     });
   }
 
-  // 2. Send.
-  const auth = Buffer.from(
-    `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
-  ).toString('base64');
-  const payload = {
-    RecipientName: user.name,
-    RecipientMsisdn: hubtelMsisdn(user.phoneNumber),
-    Channel: channel,
-    Amount: amount,
-    PrimaryCallbackURL: `${config.server_url}/api/v1/wallets/send-callback`,
-    Description: hubtelDescription(`Borla Borla rider payout ${user.name ?? ''}`),
-    ClientReference: clientReference,
-  };
-  const url = `https://smp.hubtel.com/api/merchants/${config.HUBTEL_PREPAID_ID}/send/mobilemoney`;
-
+  // P1-MON-HUB2: balance pre-check. A Disbursement balance that does not cover
+  // the amount plus the fee estimate only DELAYS the send: the hold stays, the
+  // row is marked queued and the payout sweep sends it (same reference, first
+  // and only send) once the balance covers it. An unreadable balance does not
+  // delay anything.
+  let covered = true;
   try {
-    const response = await axios.post(url, payload, {
-      headers: { Authorization: `Basic ${auth}` },
-      timeout: HUBTEL_TIMEOUT_MS,
+    covered = await disbursementCovers(amountPesewas, clientReference, channel);
+  } catch (error) {
+    console.error('Balance pre-check failed (sending):', describeError(error));
+  }
+  if (!covered) {
+    // The number and network of this request are stored on the row: the queue
+    // sends only to them (review fix). Known gap (accepted, review LOW 7): if
+    // this write fails the row is pending, not queued and never sent; the
+    // stuck alert shows it and `payout.release` gives the hold back.
+    await prisma.transaction.updateMany({
+      where: { reference: clientReference, status: 'pending' },
+      data: {
+        sendDeferredAt: new Date(),
+        payoutSentAt: null, // queued: not sent yet
+        deferredChannel: channel,
+        deferredMsisdn: hubtelMsisdn(user.phoneNumber),
+      },
     });
-    console.log(
-      'Withdrawal accepted:',
-      summariseProviderPayload(response.data),
-    );
-    // 0001 = accepted for processing; the callback / status check settles it.
     return {
       clientReference,
       status: 'pending',
       amount,
-      responseCode: response.data?.ResponseCode,
+      queued: true,
+      message: 'Withdrawal is queued and will be sent shortly',
     };
-  } catch (error: any) {
-    console.error('Hubtel withdrawal error:', describeError(error));
-    const status = error?.response?.status;
-    // A clear rejection (4xx, except 409 which may mean "already have it")
-    // means nothing was sent: give the money back now.
-    if (status && status >= 400 && status < 500 && status !== 409) {
-      await reverseWithdrawal(clientReference);
+  }
+
+  // 2. Send (P1-MON-HUB: one client, one classifier for Hubtel's answer).
+  // `sendMoney` throws only before anything is sent (its own input checks, a
+  // URL that cannot be built): the hold goes back at once.
+  let sent: Awaited<ReturnType<typeof sendMoney>>;
+  try {
+    sent = await sendMoney({
+      recipientName: user.name,
+      msisdn: hubtelMsisdn(user.phoneNumber),
+      channel,
+      amountPesewas: sendPesewas,
+      callbackUrl: `${config.server_url}/api/v1/wallets/send-callback`,
+      description: hubtelDescription(`Borla Borla rider payout ${user.name ?? ''}`),
+      clientReference,
+    });
+  } catch (error) {
+    console.error('Withdrawal was not sent:', describeError(error));
+    await reverseWithdrawal(clientReference, 'Not sent: the payout request could not be built');
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'Payouts are not available right now. Your balance was restored; please try again later.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+  const pendingResult = {
+    clientReference,
+    status: 'pending',
+    amount,
+    responseCode: sent.responseCode,
+  };
+  switch (sent.outcome) {
+    case 'accepted':
+      // 0001 = accepted for processing; the callback / status check settles it.
+      return pendingResult;
+    case 'duplicate':
+      // Hubtel already has this reference: read ITS status. Never a new
+      // reference, and never a reversal from this answer.
+      await syncWithdrawalOrBonusStatus(clientReference).catch(error =>
+        console.error('Status check after a duplicate answer failed:', describeError(error)),
+      );
+      return { ...pendingResult, message: 'Withdrawal is processing' };
+    case 'insufficient_balance':
+      // 4075: nothing was sent. The rider gets the money back and can ask
+      // again once the owner has topped up the Disbursement account.
+      await reverseWithdrawal(clientReference, 'Hubtel 4075: disbursement balance too low');
+      await alertDisbursementBalanceLow(clientReference);
+      throw new AppError(
+        httpStatus.SERVICE_UNAVAILABLE,
+        'Payouts are not available right now. Your balance was restored; please try again later.',
+        '',
+        'PAYOUT_TEMPORARILY_UNAVAILABLE',
+      );
+    case 'not_momo':
+      await reverseWithdrawal(clientReference, 'Hubtel 3050: number not registered for mobile money');
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'This number is not a mobile money wallet on the chosen network. Check your number and network; your balance was restored.',
+        '',
+        'PAYOUT_NUMBER_NOT_MOMO',
+      );
+    case 'rejected':
+      // A clear refusal means nothing was sent: give the money back now.
+      await reverseWithdrawal(clientReference, `Hubtel refused the payout (${sent.responseCode ?? sent.httpStatus ?? 'refused'})`);
       throw new AppError(
         httpStatus.BAD_REQUEST,
         'The payment provider rejected the withdrawal; your balance was restored',
       );
-    }
-    // Timeout, network error or 5xx: outcome unknown, keep the hold. The
-    // callback or GET /wallets/verify-withdrawal settles it.
-    return {
-      clientReference,
-      status: 'pending',
-      amount,
-      message: 'Withdrawal is processing',
-    };
+    default:
+      // Timeout, network error or 5xx: outcome unknown, keep the hold. The
+      // callback, the sweep or GET /wallets/verify-withdrawal settles it on
+      // the same reference.
+      return { ...pendingResult, message: 'Withdrawal is processing' };
   }
 };
 
 /**
  * assignBonusToRider
  * Strictly follows Hubtel Direct Send Money API
- * URL: https://smp.hubtel.com/api/merchants/{MerchantID}/send/mobilemoney
+ * URL: hubtelUrl('smp', 'api/merchants/{MerchantID}/send/mobilemoney')
  */
 // SEC-FIX-7: the reference comes from the admin's Idempotency-Key (per rider,
 // hashed), so a retried send maps to the first row instead of a second payout.
 const bonusReference = (adminId: string, riderId: string, idempotencyKey: string) =>
-  `BNS-${crypto
-    .createHash('sha256')
-    .update(`bonus:${adminId}:${riderId}:${idempotencyKey}`)
-    .digest('hex')
-    .slice(0, 24)}`;
+  hubtelReference(
+    'BNS',
+    crypto
+      .createHash('sha256')
+      .update(`bonus:${adminId}:${riderId}:${idempotencyKey}`)
+      .digest('hex')
+      .slice(0, 24),
+    'payout',
+  );
 
 const isDuplicateKeyError = (error: unknown) =>
   (error as { code?: string } | null)?.code === 'P2002';
@@ -554,9 +708,6 @@ const isDuplicateKeyError = (error: unknown) =>
  * written here. The admin is part of the reference hash and the actor of the
  * audit row.
  */
-const bonusUnknownOutcome = (status: number | undefined) =>
-  status === undefined || status >= 500 || status === 408 || status === 409 || status === 429;
-
 const assignBonusToRider = async (
   riderId: string,
   amountPesewas: number,
@@ -612,6 +763,40 @@ const assignBonusToRider = async (
     );
   }
 
+  // P1-MON-HUB2: balance pre-check before anything is written. Nothing is
+  // created and nothing is sent; the same Idempotency-Key works after the
+  // top-up. An unreadable balance does not stop the bonus.
+  let covered = true;
+  try {
+    covered = await disbursementCovers(amountPesewas, clientReference, rider.payoutChannel);
+  } catch (error) {
+    console.error('Balance pre-check failed (sending):', describeError(error));
+  }
+  if (!covered) {
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'The Hubtel disbursement balance does not cover this bonus. Nothing was sent; top it up and send again with the same Idempotency-Key.',
+      '',
+      'DISBURSEMENT_BALANCE_LOW',
+    );
+  }
+
+  // P1-MON-HUB6: as for withdrawals, the request `Amount` carries the fee
+  // estimate when Hubtel takes the fee out of it; the bonus stays `amountPesewas`.
+  // A fee mode that cannot be read sends nothing (no row exists yet).
+  let sendPesewas: number;
+  try {
+    sendPesewas = await payoutSendPesewas(amountPesewas, rider.payoutChannel);
+  } catch (error) {
+    console.error('Payout fee mode could not be read:', describeError(error));
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'The bonus could not be sent right now. Nothing was paid; try again with the same Idempotency-Key.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+
   let transactionId: string;
   try {
     const row = await prisma.transaction.create({
@@ -619,6 +804,7 @@ const assignBonusToRider = async (
         userId: riderId,
         amount: pesewasToGhs(amountPesewas), // legacy float mirror
         amountPesewas,
+        ...(sendPesewas > amountPesewas ? { payoutSentPesewas: sendPesewas } : {}),
         type: 'BONUS',
         status: 'pending',
         clientReference,
@@ -650,106 +836,161 @@ const assignBonusToRider = async (
       console.error('Bonus audit write failed:', describeError(error)),
     );
 
-  const auth = Buffer.from(
-    `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
-  ).toString('base64');
-
-  const payload = {
-    RecipientName: rider.name,
-    RecipientMsisdn: msisdn,
-    CustomerEmail: rider.email,
-    Channel: rider.payoutChannel,
-    Amount: pesewasToGhs(amountPesewas), // Hubtel takes GHS
-    PrimaryCallbackURL: `${config.server_url}/api/v1/wallets/bonus-callback`,
-    Description: hubtelDescription(`Bonus ${reason}`),
-    ClientReference: clientReference,
-  };
-
-  // Endpoint uses the MerchantID (Prepaid ID)
-  const url = `https://smp.hubtel.com/api/merchants/${config.HUBTEL_PREPAID_ID}/send/mobilemoney`;
-
-  try {
-    const response = await axios.post(url, payload, {
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Basic ${auth}`,
-      },
-      timeout: HUBTEL_TIMEOUT_MS,
+  const markFailed = (description: string) =>
+    prisma.transaction.updateMany({
+      where: { id: transactionId, status: 'pending' },
+      data: { status: 'failed', failedAt: new Date(), description },
     });
-    console.log('Bonus response:', summariseProviderPayload(response.data));
-    return {
+  let sent: Awaited<ReturnType<typeof sendMoney>>;
+  try {
+    sent = await sendMoney({
+      recipientName: rider.name,
+      msisdn,
+      customerEmail: rider.email,
+      channel: rider.payoutChannel,
+      amountPesewas: sendPesewas,
+      callbackUrl: `${config.server_url}/api/v1/wallets/bonus-callback`,
+      description: hubtelDescription(`Bonus ${reason}`),
       clientReference,
-      status: 'pending',
-      amountPesewas,
-      duplicate: false,
-    };
-  } catch (error: any) {
-    console.error('Hubtel Bonus Assignment Error:', describeError(error));
-    const status = error?.response?.status as number | undefined;
-    if (!bonusUnknownOutcome(status)) {
-      // Hubtel clearly refused it (e.g. 4075 insufficient prepaid balance):
-      // nothing was sent. Its own status is never passed to the dashboard.
-      await prisma.transaction.updateMany({
-        where: { id: transactionId, status: 'pending' },
-        data: { status: 'failed' },
-      });
+    });
+  } catch (error) {
+    // `sendMoney` throws only before anything is sent (its own input checks,
+    // a URL that cannot be built): the row is marked failed once, so it does
+    // not sit pending for ever.
+    console.error('Bonus was not sent:', describeError(error));
+    await markFailed(`${reason} (not sent: the payout request could not be built)`);
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'The bonus could not be sent right now. Nothing was paid; try again later with a new Idempotency-Key.',
+      '',
+      'PAYOUT_TEMPORARILY_UNAVAILABLE',
+    );
+  }
+  switch (sent.outcome) {
+    case 'accepted':
+      return { clientReference, status: 'pending', amountPesewas, duplicate: false };
+    case 'duplicate':
+      // Hubtel already has this reference: read its status, never resend.
+      await syncWithdrawalOrBonusStatus(clientReference).catch(error =>
+        console.error('Status check after a duplicate answer failed:', describeError(error)),
+      );
+      return { clientReference, status: 'pending', amountPesewas, duplicate: false };
+    case 'insufficient_balance':
+      await markFailed(`${reason} (Hubtel 4075: disbursement balance too low)`);
+      await alertDisbursementBalanceLow(clientReference);
       throw new AppError(
         httpStatus.BAD_GATEWAY,
-        'Hubtel refused the bonus',
+        'The Hubtel disbursement balance is too low. Top it up, then send the bonus with a new Idempotency-Key.',
         '',
         'PROVIDER_ERROR',
       );
-    }
-    // Outcome unknown: the row stays pending and a retry with the same key
-    // returns it instead of sending again.
-    throw new AppError(
-      httpStatus.BAD_GATEWAY,
-      'Hubtel did not confirm the bonus. Do not retry with a new key; check its status first.',
-      '',
-      'PROVIDER_ERROR',
-    );
+    case 'not_momo':
+    case 'rejected':
+      // Hubtel clearly refused it: nothing was sent. Its own status is never
+      // passed to the dashboard.
+      await markFailed(
+        sent.outcome === 'not_momo'
+          ? `${reason} (Hubtel 3050: number not registered for mobile money)`
+          : `${reason} (Hubtel refused: ${sent.responseCode ?? sent.httpStatus ?? 'refused'})`,
+      );
+      throw new AppError(
+        httpStatus.BAD_GATEWAY,
+        sent.outcome === 'not_momo'
+          ? 'Hubtel refused the bonus: the rider number is not a mobile money wallet on the saved network'
+          : 'Hubtel refused the bonus',
+        '',
+        'PROVIDER_ERROR',
+      );
+    default:
+      // Outcome unknown: the row stays pending and a retry with the same key
+      // returns it instead of sending again.
+      throw new AppError(
+        httpStatus.BAD_GATEWAY,
+        'Hubtel did not confirm the bonus. Do not retry with a new key; check its status first.',
+        '',
+        'PROVIDER_ERROR',
+      );
   }
 };
 
 /**
  * syncWithdrawalOrBonusStatus
  * Checks status for outbound transactions (Withdrawals/Bonuses)
- * URL: https://smrsc.hubtel.com/api/merchants/{PrepaidID}/transactions/status
+ * URL: hubtelUrl('smrsc', 'api/merchants/{PrepaidID}/transactions/status')
  */
-const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
-  const auth = Buffer.from(
-    `${config.HUBTEL_API_ID}:${config.HUBTEL_API_KEY}`,
-  ).toString('base64');
+type LateRow = { id: string; userId: string; amountPesewas: number | null; amount: number };
 
-  const prepaidId = config.HUBTEL_PREPAID_ID;
-  const url = `https://smrsc.hubtel.com/api/merchants/${prepaidId}/transactions/status?clientReference=${encodeURIComponent(clientReference)}`;
-
+const syncWithdrawalOrBonusStatus = async (
+  clientReference: string,
+  // The code of the callback that triggered this check. Never trusted for a
+  // state change: it only names the reason (and raises the balance alert)
+  // after Hubtel's own status reads `failed`.
+  hint: { callbackResponseCode?: string } = {},
+) => {
   try {
-    const response = await axios.get(url, {
-      headers: { Authorization: `Basic ${auth}` },
+    // P1-MON-HUB2: a withdrawal queued by the balance pre-check was never
+    // sent, so Hubtel has nothing to say about it and nothing may settle.
+    const queued = await prisma.transaction.findUnique({
+      where: { reference: clientReference },
+      select: { status: true, sendDeferredAt: true },
     });
-
-    console.log(
-      'Status check response:',
-      summariseProviderPayload(response.data),
-    );
-
-    // smrsc answers { ResponseCode, Data: { TransactionId, transactionStatus,
-    // Fees, ... } } with mixed key casing (Hubtel Direct Send Money page).
-    const raw = pick(response.data, 'Data') as Record<string, unknown> | undefined;
-    const hubtelData = raw
-      ? {
-          TransactionId: pick(raw, 'TransactionId') as string | undefined,
-          transactionStatus: String(pick(raw, 'transactionStatus') ?? '').toLowerCase(),
-          fees: Number(pick(raw, 'Fees', 'Charges')),
-        }
+    if (queued?.status === 'pending' && queued.sendDeferredAt) {
+      return { success: false, status: 'queued', data: undefined };
+    }
+    // smrsc answers { ResponseCode: "success" | "0000", Data: { TransactionId,
+    // transactionStatus, Fees, ... } } with mixed key casing. The client
+    // returns an empty status for any other ResponseCode or reference.
+    const checked = await fetchSendMoneyStatus(clientReference);
+    const hubtelData = checked.status
+      ? { TransactionId: checked.transactionId, transactionStatus: checked.status }
       : undefined;
-    const feePesewas =
-      hubtelData && Number.isFinite(hubtelData.fees) && hubtelData.fees > 0
-        ? legacyFloatToPesewas(hubtelData.fees)
-        : 0;
+    let feePesewas = checked.feePesewas;
 
     if (hubtelData?.transactionStatus === 'success') {
+      // Hubtel's amount must be the `Amount` we sent for our row (P1-MON-HUB6:
+      // the payout, or the payout plus the fee estimate when the fee comes
+      // out of the principal): on a mismatch nothing settles and Finance is
+      // alerted (the row keeps its state).
+      const own = await prisma.transaction.findUnique({
+        where: { reference: clientReference },
+      });
+      const ownPayout = own && (own.type === 'WITHDRAWAL' || own.type === 'BONUS') ? own : null;
+      const netPesewas = ownPayout ? withdrawalPesewasOf(ownPayout) : 0;
+      const sentPesewas = ownPayout ? sentPesewasOf(netPesewas, ownPayout.payoutSentPesewas) : 0;
+      // P1-MON-HUB6: the fee posted is what Hubtel took above the payout
+      // (actuals), whatever the estimate was.
+      const actuals = ownPayout
+        ? payoutActuals({
+            netPesewas,
+            sentPesewas,
+            chargesPesewas: checked.feePesewas,
+            debitedPesewas: checked.debitedPesewas,
+          })
+        : null;
+      if (actuals) feePesewas = actuals.feePesewas;
+      const alertActuals = async () => {
+        if (!ownPayout || !actuals) return;
+        await alertPayoutActualsMismatch(
+          ownPayout.type === 'BONUS' ? 'bonus' : 'withdrawal',
+          clientReference,
+          { netPesewas, sentPesewas, chargesPesewas: checked.feePesewas },
+          actuals,
+        );
+      };
+      if (ownPayout && !payoutAmountMatches(checked, sentPesewas)) {
+        await alertPayoutException('PAYOUT_AMOUNT_MISMATCH', `amount:${clientReference}`, {
+          title: 'Hubtel payout amount does not match',
+          message:
+            'Hubtel reports a paid payout whose amount is not the amount of our record. Nothing was settled; check the Hubtel statement.',
+          data: {
+            clientReference,
+            expectedPesewas: sentPesewas,
+            payoutPesewas: netPesewas,
+            providerPesewas: checked.amountPesewas ?? null,
+          },
+        });
+        return { success: false, status: 'amount_mismatch', data: hubtelData };
+      }
       // pending -> success only, with the ledger posting in the same DB
       // transaction; never overwrites a settled transaction.
       const count = await ledgerTransaction(async tx => {
@@ -785,17 +1026,23 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
         });
         if (lateBonus.count === 1) {
           console.error('ALERT BONUS_SUCCESS_AFTER_FAILED', { clientReference });
+          await alertActuals();
           return { success: true, status: 'success', data: hubtelData };
         }
         // Paid after we already reversed it (late settlement): take the
         // earnings back so the rider is not paid twice. If they were already
-        // withdrawn the posting is refused and Finance resolves it.
+        // withdrawn the posting is refused (LedgerInsufficientFunds): the row
+        // stays `failed`, a Finance case is opened once (durable) and the
+        // sweep tries again while the row is inside the re-check window. Any
+        // other error is transient: no case, the sweep simply tries again.
+        let lateRow: LateRow | null = null;
         try {
           const rededucted = await ledgerTransaction(async tx => {
             const txn = await tx.transaction.findUnique({
               where: { reference: clientReference },
             });
-            if (!txn || txn.type !== 'WITHDRAWAL') return false;
+            if (!txn || txn.type !== 'WITHDRAWAL' || txn.status !== 'failed') return false;
+            lateRow = txn;
             const moved = await tx.transaction.updateMany({
               where: { reference: clientReference, status: 'failed' },
               data: { status: 'success', hubtelId: hubtelData.TransactionId },
@@ -805,6 +1052,7 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
               riderId: txn.userId,
               transactionId: txn.id,
               amountPesewas: withdrawalPesewasOf(txn),
+              feePesewas,
             });
             return true;
           });
@@ -812,40 +1060,105 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
             console.error('ALERT WITHDRAWAL_SUCCESS_AFTER_REVERSAL', {
               clientReference,
             });
+            await alertActuals();
+            // A Finance case may be open from an earlier refused attempt:
+            // tell Finance the amount is back, so it is not recovered twice.
+            const recovered = lateRow as LateRow | null;
+            if (recovered) {
+              await noteRecoveredPayout({
+                transactionId: recovered.id,
+                riderId: recovered.userId,
+                clientReference,
+                amountPesewas: withdrawalPesewasOf(recovered),
+                feePesewas,
+              });
+            }
+            return { success: true, status: 'success', lateSuccess: true, data: hubtelData };
           }
         } catch (error) {
+          if (!(error instanceof LedgerInsufficientFunds)) {
+            // Transient (database, network): nothing is known to be lost yet.
+            console.error('Late payout success could not be posted; the sweep retries:', describeError(error));
+            return { success: false, status: 'success', retry: true, data: hubtelData };
+          }
           console.error('ALERT WITHDRAWAL_SUCCESS_AFTER_REVERSAL_UNRECOVERED', {
             clientReference,
             error: describeError(error),
           });
+          const row = lateRow as LateRow | null;
+          if (row) {
+            await recordUnrecoveredPayout({
+              transactionId: row.id,
+              riderId: row.userId,
+              clientReference,
+              amountPesewas: withdrawalPesewasOf(row),
+              feePesewas,
+            });
+          }
+          return { success: false, status: 'success', unrecovered: true, data: hubtelData };
         }
+        // Nothing moved now: an already-settled payout still answers success.
+        const settled = await prisma.transaction.findUnique({
+          where: { reference: clientReference },
+          select: { status: true, type: true },
+        });
+        return {
+          success:
+            settled?.status === 'success' &&
+            (settled.type === 'WITHDRAWAL' || settled.type === 'BONUS'),
+          status: 'success',
+          data: hubtelData,
+        };
       }
-      return { success: count === 1, status: 'success', data: hubtelData };
+      await alertActuals();
+      return { success: true, status: 'success', data: hubtelData };
     }
 
     if (hubtelData?.transactionStatus === 'failed') {
       // Withdrawals get the held amount back once; bonuses were never debited
       // from the wallet, so they are only marked failed (no credit).
-      const reversed = await reverseWithdrawal(clientReference);
+      // A final 4075 / 3050 (also when it came late, by callback after an
+      // accepted 0001) ends like the request-time refusal: the hold goes back
+      // by a reversal journal, once (pending -> failed is atomic, so the
+      // callback and the sweep cannot both do it), the payout is failed and
+      // the rider may ask again; 4075 also alerts the Founders.
+      const failureCode = checked.failureCode ?? payoutFailureCode(hint.callbackResponseCode);
+      const reversed = await reverseWithdrawal(clientReference, payoutFailureReason(failureCode));
+      let failedNow = reversed;
       if (!reversed) {
-        await prisma.transaction.updateMany({
+        const bonus = await prisma.transaction.updateMany({
           where: {
             reference: clientReference,
             status: 'pending',
             type: 'BONUS',
           },
-          data: { status: 'failed' },
+          data: { status: 'failed', failedAt: new Date() },
         });
+        failedNow = bonus.count === 1;
       }
+      // Only when this check failed the row: the re-check of an already
+      // failed payout (sweep) must not alert again.
+      if (failureCode === '4075' && failedNow) await alertDisbursementBalanceLow(clientReference);
       return {
         success: false,
         status: 'failed',
+        failureCode,
         message: reversed
           ? 'Transaction failed and rider refunded.'
           : 'Transaction failed.',
       };
     }
 
+    // Any other value (Hubtel documents no full list) or no usable record:
+    // nothing settles and nothing is reversed; the payout stays pending.
+    if (payoutFailureCode(hint.callbackResponseCode)) {
+      // The callback named a final failure but the status check does not
+      // confirm it: the hold stays until Hubtel's status says so.
+      console.error('ALERT PAYOUT_FAILURE_CALLBACK_UNCONFIRMED', {
+        clientReference,
+        callbackResponseCode: payoutFailureCode(hint.callbackResponseCode),
+      });
+    }
     return {
       success: false,
       status: hubtelData?.transactionStatus || 'pending',
@@ -864,7 +1177,6 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
     console.error(`ClientRef: ${clientReference}`);
     console.error(`ResponseCode: ${responseCode}`);
     console.error(`Message: ${errorMessage}`);
-    console.error(`URL: ${url}`);
     console.error(`----------------------------------\n`);
 
     return {
@@ -883,11 +1195,18 @@ const syncWithdrawalOrBonusStatus = async (clientReference: string) => {
  */
 const settleVerifiedTopUp = async (
   transactionId: string,
-  refs: { hubtelId?: string | null; salesInvoiceId?: string | null; checkoutId?: string | null },
+  // P1-MON-HUB6: `chargesPesewas` = a fee Hubtel kept out of what Borla
+  // received (0 when the rider paid it on top). The rider is credited in full.
+  refs: {
+    hubtelId?: string | null;
+    salesInvoiceId?: string | null;
+    checkoutId?: string | null;
+    chargesPesewas?: number;
+  },
 ) =>
   ledgerTransaction(async tx => {
     const txn = await tx.transaction.findUnique({ where: { id: transactionId } });
-    if (!txn || txn.type !== 'TOPUP') return false;
+    if (!txn || txn.type !== 'TOPUP') return null;
     const amountPesewas = withdrawalPesewasOf(txn);
     const { count } = await tx.transaction.updateMany({
       where: { id: txn.id, type: 'TOPUP', status: { in: ['pending', 'failed'] } },
@@ -899,9 +1218,20 @@ const settleVerifiedTopUp = async (
         ...(refs.checkoutId ? { checkoutId: refs.checkoutId } : {}),
       },
     });
-    if (count !== 1) return false;
-    await moneyPostings.postTopUp(tx, { riderId: txn.userId, transactionId: txn.id, amountPesewas });
-    return true;
+    if (count !== 1) return null;
+    const posted = await moneyPostings.postTopUp(tx, {
+      riderId: txn.userId,
+      transactionId: txn.id,
+      amountPesewas,
+      feePesewas: refs.chargesPesewas ?? 0,
+    });
+    // E2E-63: figures for the rider's notice (null above = not credited now).
+    return {
+      riderId: txn.userId,
+      transactionId: txn.id,
+      amountPesewas,
+      commissionSettledPesewas: Math.min(posted.commissionSettledPesewas, amountPesewas),
+    };
   });
 
 export const walletServices = {

@@ -2,6 +2,9 @@ import httpStatus from 'http-status';
 import AppError from '../../error/AppError';
 import prisma from '../../shared/prisma';
 import { emitToUser } from '../../utils/socket';
+import { runAfterResponse } from '../../utils/afterResponse';
+import { sendJobNotices } from '../bookings/booking.notify';
+import type { NoticeEvent } from '../bookings/booking.notices';
 import { TaxBreakdown, TaxRates, ZERO_TAX_RATES, priceBreakdownOf, taxOnTop } from '../../utils/money';
 import { settingsServices } from '../settings/settings.service';
 import { JOB_EVENT } from '../jobEvents/jobEvent.constants';
@@ -330,12 +333,33 @@ type QuoteEvent = 'proposed' | 'accepted' | 'rejected' | 'withdrawn' | 'lapsed';
  * the transaction has committed. Sockets are best effort; a failure never
  * affects the quote.
  */
+// E2E-61: the stored notice of a quote event (a lapsed quote has none: it is
+// only noticed when someone acts on the job again).
+const QUOTE_NOTICE: Partial<Record<QuoteEvent, NoticeEvent>> = {
+  proposed: 'quote_proposed',
+  accepted: 'quote_accepted',
+  rejected: 'quote_rejected',
+  withdrawn: 'quote_withdrawn',
+};
+
 const emitQuoteEvent = (
   event: QuoteEvent,
-  booking: { id: string; userId: string; riderId?: string | null },
+  booking: { id: string; userId: string; riderId?: string | null; jobNumber?: string | null },
   quote: { id: string; bagCount: number; totalPesewas: number } | null,
 ) => {
   if (!quote) return;
+  const noticeEvent = QUOTE_NOTICE[event];
+  if (noticeEvent) {
+    // One party per event (booking.notices.ts); stored after the response.
+    runAfterResponse('Quote notice', () =>
+      sendJobNotices(noticeEvent, booking, {
+        type: `booking_${noticeEvent}`,
+        amountPesewas: quote.totalPesewas,
+        bagCount: quote.bagCount,
+        data: { quoteId: quote.id, quoteStatus: event, totalPesewas: quote.totalPesewas },
+      }),
+    );
+  }
   const payload = {
     bookingId: booking.id,
     quoteId: quote.id,
@@ -391,6 +415,7 @@ const proposeRevisedQuote = async (
       userId: true,
       riderId: true,
       status: true,
+      jobNumber: true,
       bagCount: true,
       quoteId: true,
       pendingQuoteId: true,
@@ -515,6 +540,7 @@ const decideRevisedQuote = async (
       userId: true,
       riderId: true,
       status: true,
+      jobNumber: true,
       quoteId: true,
       pendingQuoteId: true,
       pendingQuoteUntil: true,
@@ -649,7 +675,7 @@ const withdrawRevisedQuote = async (
   });
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
-    select: { id: true, userId: true, riderId: true },
+    select: { id: true, userId: true, riderId: true, jobNumber: true },
   });
   if (booking) emitQuoteEvent('withdrawn', booking, withdrawn);
   return withdrawn;
