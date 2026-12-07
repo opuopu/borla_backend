@@ -14,7 +14,15 @@ export type ApprovalTypeDef = {
   founderAlways: boolean;
   /** Appeal decision (CD-59): the original decider may not decide it. payload.originalDeciderId. */
   appeal: boolean;
+  /** A designated Founder deputy (CD-60) may decide it without holding the checker permission. */
+  deputyChecks: boolean;
 };
+
+/** Whether this person may act as checker of the type: the permission, or a deputy where the type allows one. */
+export const holdsCheckerOf = (
+  def: ApprovalTypeDef,
+  access: { permissions: Set<string>; isFounderDeputy: boolean },
+) => access.permissions.has(def.checkerPermission) || (def.deputyChecks && access.isFounderDeputy);
 
 const t = (
   label: string,
@@ -28,6 +36,7 @@ const t = (
   thresholdApplies: o.thresholdApplies ?? false,
   founderAlways: o.founderAlways ?? false,
   appeal: o.appeal ?? false,
+  deputyChecks: o.deputyChecks ?? false,
 });
 
 export const APPROVAL_TYPES = {
@@ -99,13 +108,22 @@ export const APPROVAL_TYPES = {
     amountRequired: true,
     founderAlways: true,
   }),
+  // BO-4 (BB-06, CD-134): a contract version is approved in two steps. The
+  // terms request is decided by Finance; its executor opens the contract
+  // request, which always needs the Founder or a deputy. payload:
+  // { contractId, versionId, version, institutionId, excludedCheckerIds }.
+  'institutional.contract_terms': t('Institutional contract terms (Finance)', 'institutional.terms'),
+  'institutional.contract': t('Institutional contract (Founder or deputy)', 'institutional.contract', {
+    founderAlways: true,
+  }),
   'disposal.site': t('Transfer site create / change / deactivate', 'disposal.sites'),
   'risk.restriction_review': t('Review of a temporary safety restriction', 'risk.restriction', {
     maker: 'risk.restriction:do',
   }),
   'risk.freeze': t('Permanent account freeze', 'risk.freeze'),
   'risk.appeal': t('Appeal decision', 'risk.appeal', { appeal: true }),
-  'growth.campaign': t('Campaign, referral or loyalty rule', 'growth.campaigns'),
+  // BO-2: activated by the Founder (growth.campaigns:approve) or a designated deputy.
+  'growth.campaign': t('Campaign, referral or loyalty rule', 'growth.campaigns', { deputyChecks: true }),
   'growth.reward_budget': t('Reward budget change', 'growth.rewardBudget'),
   'admin.privileged_profile': t('Grant or remove a privileged (FND, FAP, SYS or FAN) profile', 'admin.privileged'),
   // SEC-FIX-4: privileged changes keep the SYS prepares / Founder approves split.

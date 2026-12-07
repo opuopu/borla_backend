@@ -275,7 +275,7 @@ router.post(
       success: true,
       message: 'Task completed',
       data: await supportTaskServices.completeTask(
-        String(req.params.taskId), req.body.resultNote, actorOf(req), getAccess(res),
+        String(req.params.taskId), req.body.resultNote, actorOf(req), getAccess(res), req.body.outcome,
       ),
     });
   }),
@@ -336,21 +336,113 @@ router.get(
   }),
 );
 
-(['accept', 'resolve', 'cancel'] as const).forEach(action => {
+// BO-1 (CD-129, CD-130): the target table (matrix + task categories). Reading is for
+// support and settings readers; a change needs the technical-settings permission and is audited.
+router.get(
+  '/department-sla/config',
+  requirePermission('support.cases:view', 'settings.technical:view', 'reports.kpi:view', ...teamPermissions),
+  catchAsync(async (_req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Department SLA targets retrieved successfully',
+      data: await supportDepartmentServices.getConfig(),
+    });
+  }),
+);
+
+router.put(
+  '/department-sla/config/targets',
+  requirePermission('settings.technical:do'),
+  validateRequest(v.olaTargetZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: req.body.reset ? 'Target reset to the default' : 'Target saved',
+      data: await supportDepartmentServices.setTarget(req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+// The department (its team permission) works a handoff; the service checks membership.
+const handoffWorkers = ['support.cases:do', ...teamPermissions];
+
+(['accept', 'cancel'] as const).forEach(action => {
   router.post(
     `/handoffs/:handoffId/${action}`,
-    requirePermission('support.cases:do'),
+    requirePermission(...handoffWorkers),
     validateRequest(v.handoffIdZodSchema),
     catchAsync(async (req: Request, res: Response) => {
       sendResponse(res, {
         statusCode: httpStatus.OK,
         success: true,
-        message: `Handoff ${action === 'accept' ? 'accepted' : action === 'resolve' ? 'resolved' : 'cancelled'}`,
+        message: `Handoff ${action === 'accept' ? 'accepted' : 'cancelled'}`,
         data: await supportDepartmentServices[action](String(req.params.handoffId), actorOf(req), getAccess(res)),
       });
     }),
   );
 });
+
+router.post(
+  '/handoffs/:handoffId/resolve',
+  requirePermission(...handoffWorkers),
+  validateRequest(v.handoffResolveZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Handoff resolved',
+      data: await supportDepartmentServices.resolve(
+        String(req.params.handoffId), req.body, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
+
+router.post(
+  '/handoffs/:handoffId/wait',
+  requirePermission(...handoffWorkers),
+  validateRequest(v.handoffWaitZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Wait recorded',
+      data: await supportDepartmentServices.wait(String(req.params.handoffId), req.body, actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/handoffs/:handoffId/resume',
+  requirePermission(...handoffWorkers),
+  validateRequest(v.handoffIdZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Task resumed',
+      data: await supportDepartmentServices.resume(String(req.params.handoffId), actorOf(req), getAccess(res)),
+    });
+  }),
+);
+
+router.post(
+  '/handoffs/:handoffId/reassign',
+  requirePermission(...handoffWorkers),
+  validateRequest(v.handoffReassignZodSchema),
+  catchAsync(async (req: Request, res: Response) => {
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: 'Task reassigned',
+      data: await supportDepartmentServices.reassign(
+        String(req.params.handoffId), req.body, actorOf(req), getAccess(res),
+      ),
+    });
+  }),
+);
 
 router.post(
   '/:id/handoffs',

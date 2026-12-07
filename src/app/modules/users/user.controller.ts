@@ -12,6 +12,7 @@ import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import fs from 'fs';
 import prisma from '../../shared/prisma';
+import { marketingOptIns } from '../growth/segment.facts';
 import { toPublicUploadPath } from '../../utils/filePathSanitizer';
 
 const createUser = catchAsync(async (req: Request, res: Response) => {
@@ -73,11 +74,16 @@ const getMyProfile = catchAsync(async (req: Request, res: Response) => {
     includeDeviceHistory,
     includeRiderDocuments,
   );
+  // BO-2 (CD-132): marketing opt-in = a granted marketing consent on any
+  // channel (off until the user grants one; changed through /consents/me).
+  const marketingOptIn = result
+    ? (await marketingOptIns([req.user.userId])).has(req.user.userId)
+    : false;
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
     message: 'profile fetched successfully',
-    data: result,
+    data: result ? { ...result, marketingOptIn } : result,
   });
 });
 

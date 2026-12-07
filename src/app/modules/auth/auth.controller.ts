@@ -3,8 +3,12 @@ import { Request, Response } from 'express';
 import { authServices, FORGOT_PASSWORD_MESSAGE } from './auth.service';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
-import config from '../../config';
 import { disconnectUser } from '../../utils/socket';
+import {
+  clearRefreshCookies,
+  readRefreshCookie,
+  setRefreshCookies,
+} from './auth.cookies';
 
 // signup
 const signup = catchAsync(async (req: Request, res: Response) => {
@@ -39,18 +43,7 @@ const login = catchAsync(async (req: Request, res: Response) => {
     });
   }
   const { refreshToken } = result;
-  const cookieOptions: any = {
-    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', refreshToken, cookieOptions);
-  res.cookie('token', refreshToken, cookieOptions);
+  setRefreshCookies(res, refreshToken);
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -62,16 +55,7 @@ const login = catchAsync(async (req: Request, res: Response) => {
 // AP-15e: forced change of a temporary password; same response as a login.
 const changeTemporaryPassword = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.changeTemporaryPassword(req.body, req);
-  const cookieOptions: any = {
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', result.refreshToken, cookieOptions);
-  res.cookie('token', result.refreshToken, cookieOptions);
+  setRefreshCookies(res, result.refreshToken);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -83,17 +67,7 @@ const changeTemporaryPassword = catchAsync(async (req: Request, res: Response) =
 // P2-SEC-1: second step of a staff login; same response as a normal login.
 const verifyTwoFactor = catchAsync(async (req: Request, res: Response) => {
   const result = await authServices.verifyTwoFactorLogin(req.body, req);
-  const cookieOptions: any = {
-    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', result.refreshToken, cookieOptions);
-  res.cookie('token', result.refreshToken, cookieOptions);
+  setRefreshCookies(res, result.refreshToken);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -114,18 +88,7 @@ const registerWithGoogle = catchAsync(async (req: Request, res: Response) => {
     });
   }
   const { refreshToken } = result;
-  const cookieOptions: any = {
-    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', refreshToken, cookieOptions);
-  res.cookie('token', refreshToken, cookieOptions);
+  setRefreshCookies(res, refreshToken);
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -147,18 +110,7 @@ const registerWithApple = catchAsync(async (req: Request, res: Response) => {
     });
   }
   const { refreshToken } = result;
-  const cookieOptions: any = {
-    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', refreshToken, cookieOptions);
-  res.cookie('token', refreshToken, cookieOptions);
+  setRefreshCookies(res, refreshToken);
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -178,17 +130,7 @@ const changePassword = catchAsync(async (req: Request, res: Response) => {
     req,
     req?.user?.mfa === true,
   );
-  const cookieOptions: any = {
-    // SEC-FIX-9: SameSite=None needs Secure, or browsers drop the cookie.
-    secure: config.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge: 31536000000,
-  };
-  if (config.NODE_ENV === 'production') {
-    cookieOptions.sameSite = 'none';
-  }
-  res.cookie('refreshToken', result.refreshToken, cookieOptions);
-  res.cookie('token', result.refreshToken, cookieOptions);
+  setRefreshCookies(res, result.refreshToken);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -226,21 +168,12 @@ const resetPassword = catchAsync(async (req: Request, res: Response) => {
 const refreshToken = catchAsync(async (req: Request, res: Response) => {
   // MA-0r: cookie (dashboard) first, then the JSON body (mobile app).
   const refreshToken: string | undefined =
-    req.cookies?.refreshToken || req.body?.refreshToken;
+    readRefreshCookie(req) || req.body?.refreshToken;
   const result = await authServices.refreshToken(refreshToken);
   // The old token is dead now, so the cookies must carry the new one. A grace
   // answer (second tab, no rotation) has no refreshToken and leaves them alone.
   if (result.refreshToken) {
-    const cookieOptions: any = {
-      secure: config.NODE_ENV === 'production',
-      httpOnly: true,
-      maxAge: 31536000000,
-    };
-    if (config.NODE_ENV === 'production') {
-      cookieOptions.sameSite = 'none';
-    }
-    res.cookie('refreshToken', result.refreshToken, cookieOptions);
-    res.cookie('token', result.refreshToken, cookieOptions);
+    setRefreshCookies(res, result.refreshToken);
   }
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -257,11 +190,10 @@ const logout = catchAsync(async (req: Request, res: Response) => {
   const userId = String(req.user?.userId || '');
   await authServices.logout(
     userId,
-    req.cookies?.refreshToken || req.body?.refreshToken,
+    readRefreshCookie(req) || req.body?.refreshToken,
   );
   disconnectUser(userId, 'logout');
-  res.clearCookie('refreshToken');
-  res.clearCookie('token');
+  clearRefreshCookies(res);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,

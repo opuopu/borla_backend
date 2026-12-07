@@ -65,6 +65,19 @@ describe('withdrawRiderOffers', () => {
     });
   });
 
+  it('a rider who pauses has live offers ended with the reason PAUSED (E2E-89)', async () => {
+    await withdrawRiderOffers(RIDER, OFFER_WITHDRAWN_REASON.paused);
+    expect(db.jobOffer.updateMany).toHaveBeenCalledWith({
+      where: { id: 'offer-a', status: 'pending' },
+      data: expect.objectContaining({ status: 'cancelled', reason: 'PAUSED' }),
+    });
+    expect(emitToUser).toHaveBeenCalledWith(RIDER, 'offer.cancelled', {
+      offerId: 'offer-b',
+      bookingId: JOB_B,
+      reason: 'PAUSED',
+    });
+  });
+
   it('never touches accepted jobs (no booking status write, only pending offers)', async () => {
     await withdrawRiderOffers(RIDER, OFFER_WITHDRAWN_REASON.riskFrozen);
     // The only booking write is the event counter; no status / rider change.

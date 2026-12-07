@@ -21,7 +21,8 @@ jest.mock('@app/shared/prisma', () => {
       updateMany: jest.fn(),
       count: jest.fn(),
     },
-    staffAccess: { findMany: jest.fn() },
+    staffAccess: { findMany: jest.fn(), findFirst: jest.fn() },
+    olaTarget: { findMany: jest.fn().mockResolvedValue([]) },
   };
   return { __esModule: true, default: db };
 });
@@ -71,6 +72,7 @@ const access = (perms: string[]): any => ({
   legacy: false,
 });
 const actor = { userId: id(7), role: 'sub_admin' };
+const RESULT = { outcome: 'resolved', notes: 'Checked and answered' };
 
 const baseCase = (over: Record<string, unknown> = {}) => ({
   id: CASE,
@@ -306,7 +308,11 @@ describe('list filter', () => {
         { acceptMet: false },
         { resolveMet: false },
         { status: 'open', acceptDueAt: { lt: now } },
-        { status: { in: ['open', 'accepted'] }, resolveDueAt: { lt: now } },
+        {
+          status: { in: ['open', 'accepted'] },
+          resolveDueAt: { lt: now },
+          AND: [{ OR: [{ pausedAt: null }, { pausedAt: { isSet: false } }] }],
+        },
       ],
     });
     expect(departmentSlaWhere('met', now)).toEqual({ status: 'resolved', acceptMet: true, resolveMet: true });
@@ -314,7 +320,7 @@ describe('list filter', () => {
 });
 
 describe('direct handoff (Support)', () => {
-  it('opens a handoff with the department targets copied from settings', async () => {
+  it('opens a handoff with the matrix target of the case priority (BO-1)', async () => {
     db.supportCase.findUnique.mockResolvedValue(baseCase());
     const out = await supportDepartmentServices.handOff(
       CASE,
@@ -323,17 +329,22 @@ describe('direct handoff (Support)', () => {
       access(['support.cases:do']),
     );
     const data = db.supportCaseHandoff.create.mock.calls[0][0].data;
-    expect(data).toMatchObject({ caseId: CASE, department: 'support', acceptMinutes: 30, resolveMinutes: 480 });
+    expect(data).toMatchObject({ caseId: CASE, department: 'support', acceptMinutes: 10, resolveMinutes: 720 });
     expect(data.taskId).toBeNull();
     expect(out.sla.state).toBeDefined();
     expect(db.supportCaseEvent.create.mock.calls[0][0].data.kind).toBe('handoff_opened');
   });
 
-  it('refuses another department (those start with a team task), a finished case and a second open handoff', async () => {
+  it('refuses a task of another department, a finished case and a second identical open handoff', async () => {
     db.supportCase.findUnique.mockResolvedValue(baseCase());
     await expect(
-      supportDepartmentServices.handOff(CASE, { department: 'finance' }, actor, access(['support.cases:do'])),
-    ).rejects.toThrow(/team task/);
+      supportDepartmentServices.handOff(
+        CASE,
+        { department: 'finance', taskCategory: 'risk_fake_pickup' },
+        actor,
+        access(['support.cases:do']),
+      ),
+    ).rejects.toThrow(/does not belong/);
     db.supportCase.findUnique.mockResolvedValue(baseCase({ status: 'resolved' }));
     await expect(
       supportDepartmentServices.handOff(CASE, { department: 'support' }, actor, access(['support.cases:do'])),
@@ -342,7 +353,7 @@ describe('direct handoff (Support)', () => {
     db.supportCaseHandoff.count.mockResolvedValue(1);
     await expect(
       supportDepartmentServices.handOff(CASE, { department: 'support' }, actor, access(['support.cases:do'])),
-    ).rejects.toThrow(/already has an open handoff/);
+    ).rejects.toThrow(/already has the same open task/);
     expect(db.supportCaseHandoff.create).not.toHaveBeenCalled();
   });
 
@@ -363,7 +374,7 @@ describe('direct handoff (Support)', () => {
     // The fixed row was due in the past relative to the real clock used by the service.
     jest.useFakeTimers().setSystemTime(at('2026-12-07T18:00:00Z'));
     try {
-      await supportDepartmentServices.resolve(HANDOFF, actor, access(['support.cases:do']));
+      await supportDepartmentServices.resolve(HANDOFF, RESULT, actor, access(['support.cases:do']));
     } finally {
       jest.useRealTimers();
     }
@@ -384,7 +395,7 @@ describe('direct handoff (Support)', () => {
     db.supportCaseHandoff.findUnique.mockResolvedValue(row());
     db.supportCaseHandoff.updateMany.mockResolvedValue({ count: 0 });
     await expect(
-      supportDepartmentServices.resolve(HANDOFF, actor, access(['support.cases:do'])),
+      supportDepartmentServices.resolve(HANDOFF, RESULT, actor, access(['support.cases:do'])),
     ).rejects.toThrow(/already finished/);
 
     db.supportCaseHandoff.findUnique.mockResolvedValue(row({ taskId: id(60), department: 'finance' }));
@@ -420,8 +431,10 @@ describe('team task drives the handoff', () => {
       caseId: CASE,
       department: 'finance',
       taskId: id(60),
-      acceptMinutes: 30,
-      resolveMinutes: 480,
+      // BO-1: finance_manual_refund maps to the "Customer refund approval" task (15 min / 4 h).
+      taskCategory: 'finance_refund_approval',
+      acceptMinutes: 15,
+      resolveMinutes: 240,
     });
 
     db.supportCaseHandoff.create.mockClear();

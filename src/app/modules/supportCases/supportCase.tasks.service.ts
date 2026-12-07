@@ -12,7 +12,14 @@ import { audit } from '../audit/audit.service';
 import { notificationService } from '../notifications/notification.service';
 import { getSetting } from '../settings/settings.service';
 import { CASE_EVENT, SLA_PROFILE } from './supportCase.constants';
-import { moveHandoffOfTaskSafe, openHandoffForTaskSafe } from './supportCase.department.service';
+import { departmentOfTeam } from './supportCase.department';
+import {
+  HandoffPlan,
+  moveHandoffOfTaskSafe,
+  openHandoffForTaskSafe,
+  planHandoff,
+} from './supportCase.department.service';
+import { CATEGORY_OF_TASK_TYPE, taskCategoryOf } from './supportCase.ola';
 import { addEvent, loadCase, moveStatus, zoneWhere } from './supportCase.service';
 import { loadHours } from './supportCase.slaConfig';
 import {
@@ -166,22 +173,49 @@ const restoreCaseStatus = async (caseId: string, access: Access, statusBefore: s
 
 const createTask = async (
   caseId: string,
-  input: { type: TaskType; note: string },
+  input: { type: TaskType; note: string; taskCategory?: string },
   actor: Actor,
   access: Access,
 ) => {
   if (!(TASK_TYPES as readonly string[]).includes(input.type)) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Unknown task type');
   }
+  const department = departmentOfTeam(TEAM_OF_TYPE[input.type]);
+  const taskCategory = input.taskCategory ?? CATEGORY_OF_TASK_TYPE[input.type] ?? null;
+  if (input.taskCategory && (!department || taskCategoryOf(input.taskCategory)?.department !== department)) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'This task category does not belong to that team');
+  }
   const c = await loadCase(caseId, access);
   if (c.status === 'resolved' || c.status === 'closed') {
     throw new AppError(httpStatus.BAD_REQUEST, 'Reopen the case before handing it to a team');
   }
   const team = TEAM_OF_TYPE[input.type];
-  const [{ ackMinutes, actionMinutes }, hours] = await Promise.all([loadMinutes(input.type), loadHours()]);
   const now = new Date();
-  const due = taskDeadlines(now, ackMinutes, actionMinutes, hours);
-  const urgentSafety = isUrgentSafety(c);
+  // BO-1 (CD-129): a department team takes its deadlines from the SLA engine (matrix
+  // or task category, capped by the customer SLA). Technical keeps the CD-80 settings.
+  let plan: HandoffPlan | null = null;
+  if (department) {
+    try {
+      plan = await planHandoff(c, department, taskCategory, now);
+    } catch (e) {
+      console.error('SLA engine target not read, CD-80 settings used:', describeError(e));
+    }
+  }
+  let ackMinutes: number;
+  let actionMinutes: number;
+  let due: { ackDueAt: Date; actionDueAt: Date };
+  if (plan) {
+    ackMinutes = plan.acceptMinutes;
+    actionMinutes = plan.resolveMinutes;
+    due = { ackDueAt: plan.acceptDueAt, actionDueAt: plan.resolveDueAt };
+  } else {
+    const [m, hours] = await Promise.all([loadMinutes(input.type), loadHours()]);
+    ackMinutes = m.ackMinutes;
+    actionMinutes = m.actionMinutes;
+    due = taskDeadlines(now, ackMinutes, actionMinutes, hours);
+  }
+  // Urgent safety, and (BO-1) a task category that bypasses the ladder such as active fraud.
+  const urgentSafety = isUrgentSafety(c) || !!plan?.bypassLadder;
 
   let statusBefore = c.status;
   let moved = false;
@@ -210,6 +244,7 @@ const createTask = async (
       actionMinutes,
       ...due,
       bypassLadder: urgentSafety,
+      taskCategory: plan?.taskCategory ?? null,
     },
   });
   await addEvent(caseId, TASK_EVENT.created, actor, input.note, {
@@ -225,7 +260,11 @@ const createTask = async (
   }
   await auditTask(actor, access, 'support.task_created', task.id, null, { caseId, team, type: input.type });
   // AP-15f (CD-124): the department SLA clocks start with the task.
-  await openHandoffForTaskSafe({ id: task.id, caseId, team, note: input.note, createdAt: now }, actor.userId);
+  await openHandoffForTaskSafe(
+    { id: task.id, caseId, team, note: input.note, createdAt: now },
+    actor.userId,
+    plan ? { plan, caseNumber: c.caseNumber } : null,
+  );
 
   const [members, leads] = await Promise.all([teamMembers(team), teamLeads(team)]);
   const data = { taskId: task.id, caseId, caseNumber: c.caseNumber, team, type: input.type };
@@ -280,7 +319,13 @@ const acknowledgeTask = async (taskId: string, actor: Actor, access: Access) => 
   return loadTask(taskId);
 };
 
-const completeTask = async (taskId: string, resultNote: string, actor: Actor, access: Access) => {
+const completeTask = async (
+  taskId: string,
+  resultNote: string,
+  actor: Actor,
+  access: Access,
+  outcome?: string,
+) => {
   const task = await loadTask(taskId);
   memberOnly(task, access);
   const c = await loadCase(task.caseId, access);
@@ -302,7 +347,8 @@ const completeTask = async (taskId: string, resultNote: string, actor: Actor, ac
     late: now.getTime() > task.actionDueAt.getTime(),
   });
   await auditTask(actor, access, 'support.task_completed', taskId, { status: task.status }, { status: 'completed' });
-  await moveHandoffOfTaskSafe(taskId, 'resolve', actor.userId, now);
+  // BO-1: the department handoff is resolved with an outcome and the result note.
+  await moveHandoffOfTaskSafe(taskId, 'resolve', actor.userId, now, { outcome: outcome ?? 'resolved', notes: resultNote });
   await restoreCaseStatus(c.id, access, task.caseStatusBefore);
   // The agent owns the case: tell them the team answered.
   await notify([c.assigneeId], 'support_task_done', 'Team task completed', `Case ${c.caseNumber}: the ${task.team.replace('_', ' ')} team finished its task.`, {
@@ -473,6 +519,9 @@ export const runTaskSweep = async (now = new Date()) => {
   })) as SweepTask[];
   let fired = 0;
   for (const t of tasks) {
+    // BO-1: a department team's task is escalated by the department SLA ladder
+    // (runDepartmentSweep) on its handoff; only Technical keeps this CD-80 ladder.
+    if (departmentOfTeam(t.team)) continue;
     const clocks: ['ack' | 'action', number, number][] = [];
     if (t.status === 'open') clocks.push(['ack', t.ackMinutes, t.ackEscalationStep]);
     clocks.push(['action', t.actionMinutes, t.actionEscalationStep]);

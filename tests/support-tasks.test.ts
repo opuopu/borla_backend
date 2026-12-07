@@ -58,6 +58,7 @@ const settings: Record<string, unknown> = {
   'support.task.escalationWarnPercent': 75,
   'support.task.managerEscalationMinutes': 30,
   'support.team.finance.leadIds': LEAD,
+  'support.team.technical.leadIds': LEAD,
   'support.cxSupervisorIds': CXS,
   'support.operationsManagerIds': OPM,
   'support.task.finance_manual_refund.ackMinutes': 15,
@@ -151,10 +152,10 @@ describe('deadline maths (support hours)', () => {
   });
 });
 
-const task = (over: Record<string, unknown> = {}) => ({
+const technicalTask = (over: Record<string, unknown> = {}) => ({
   id: id(60),
   caseId: id(50),
-  team: 'finance',
+  team: 'technical', // BO-1: department teams are escalated by the department SLA ladder
   status: 'acknowledged', // ack clock done: only the action clock runs
   createdAt: at('2026-11-14T09:00:00Z'),
   ackMinutes: 15,
@@ -165,6 +166,7 @@ const task = (over: Record<string, unknown> = {}) => ({
 });
 
 describe('escalation sweep', () => {
+  const task = technicalTask;
   beforeEach(() => {
     db.supportCase.findUnique.mockResolvedValue({ id: id(50), caseNumber: 'SC-1' });
   });
@@ -232,6 +234,13 @@ describe('escalation sweep', () => {
     expect(db.supportCaseEvent.create.mock.calls[0][0].data.data).toMatchObject({ recipients: 0, step: 1 });
   });
 
+  it('leaves a department team to the department SLA ladder (BO-1)', async () => {
+    db.supportCaseTask.findMany.mockResolvedValue([task({ team: 'finance' })]);
+    db.supportCaseTask.updateMany.mockResolvedValue({ count: 1 });
+    expect(await runTaskSweep(at('2026-11-14T12:00:00Z'))).toBe(0);
+    expect(notifyMany).not.toHaveBeenCalled();
+  });
+
   it('never loads bypassed (urgent safety) tasks', async () => {
     db.supportCaseTask.findMany.mockResolvedValue([]);
     await runTaskSweep(at('2026-11-14T12:00:00Z'));
@@ -285,6 +294,7 @@ describe('creating a task', () => {
 });
 
 describe('who may work a task', () => {
+  const task = (over: Record<string, unknown> = {}) => technicalTask({ team: 'finance', ...over });
   const finance = access(['finance.reports:do', 'finance.reports:view']);
   const fraud = access(['risk.alerts:do']);
 

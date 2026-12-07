@@ -13,8 +13,11 @@ import { OFFER_STATUS } from './dispatch.offers.service';
 // continue unless Operations releases them (POST /dispatch/jobs/:id/release).
 
 export const OFFER_WITHDRAWN_REASON = {
+  // E2E-89: the rider chose "paused" (also set by the app on the disposal trip setup).
+  paused: 'PAUSED',
   riskRestricted: 'RISK_RESTRICTED',
   riskFrozen: 'RISK_FROZEN',
+  vehicleFull: 'VEHICLE_FULL',
 } as const;
 export type OfferWithdrawnReason =
   (typeof OFFER_WITHDRAWN_REASON)[keyof typeof OFFER_WITHDRAWN_REASON];

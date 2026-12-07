@@ -3,6 +3,7 @@ import AppError from '../../error/AppError';
 import { accessHelpers } from '../access/access.service';
 import type { Access } from '../access/access.service';
 import { TRIP_STATUS } from './disposal.constants';
+import { getSetting } from '../settings/settings.service';
 
 const DAY_MS = 86_400_000;
 const DEFAULT_DAYS = 30;
@@ -65,7 +66,14 @@ export const esgSummary = async (q: TEsgQuery, access: Access) => {
           stationId: { in: [...stationById.keys()] },
           verifiedAt: { gte: from, lte: to },
         },
-        select: { stationId: true, bagCount: true, verifiedAt: true },
+        select: {
+          stationId: true,
+          bagCount: true,
+          verifiedAt: true,
+          arrivedAt: true,
+          photoUrl: true,
+          photoAt: true,
+        },
         take: MAX_TRIPS,
       })
     : [];
@@ -75,11 +83,21 @@ export const esgSummary = async (q: TEsgQuery, access: Access) => {
   const byPeriod = new Map<string, Bucket>();
   let totalTrips = 0;
   let totalBags = 0;
+  // BO-3 (CD-135): disposal evidence coverage of the verified trips (CD-16:
+  // geofence arrival + timestamp + photo).
+  let withArrival = 0;
+  let withPhoto = 0;
+  let withFullEvidence = 0;
   for (const t of trips) {
     const st = stationById.get(t.stationId);
     if (!st || !t.verifiedAt) continue;
     totalTrips += 1;
     totalBags += t.bagCount;
+    const arrived = !!t.arrivedAt;
+    const photo = !!t.photoUrl && !!t.photoAt;
+    if (arrived) withArrival += 1;
+    if (photo) withPhoto += 1;
+    if (arrived && photo) withFullEvidence += 1;
     add(byStation, st.id, t.bagCount);
     add(byZone, st.zoneId, t.bagCount);
     add(byPeriod, periodKey(t.verifiedAt, groupBy), t.bagCount);
@@ -94,25 +112,43 @@ export const esgSummary = async (q: TEsgQuery, access: Access) => {
     : [];
   const zoneName = new Map(zoneRows.map(z => [z.id, z.name]));
 
+  // BO-3 (CD-135): estimated weight = verified bags x esg.estimatedKgPerBag.
+  // An estimate, kept apart from `kg` (measured weight, not recorded today).
+  const kgPerBag = Number(await getSetting('esg.estimatedKgPerBag'));
+  const est = (bags: number) => bags * kgPerBag;
+  const share = (n: number) => (totalTrips > 0 ? Math.round((n / totalTrips) * 10_000) / 10_000 : null);
+
   const byBags = (a: { bags: number }, b: { bags: number }) => b.bags - a.bags;
   return {
     window: { from: from.toISOString(), to: to.toISOString(), groupBy },
-    totals: { trips: totalTrips, bags: totalBags, kg: null as number | null },
+    estimate: { kgPerBag, basis: 'verified bags x kg per bag', measured: false },
+    totals: { trips: totalTrips, bags: totalBags, kg: null as number | null, estimatedKg: est(totalBags) },
+    evidence: {
+      trips: totalTrips,
+      withGeofenceArrival: withArrival,
+      withPhoto,
+      withFullEvidence,
+      // Share of verified trips with arrival inside the geofence and a timed photo; null = no trips.
+      coverage: share(withFullEvidence),
+      truncated: trips.length >= MAX_TRIPS,
+    },
     byStation: [...byStation].map(([id, b]) => ({
       stationId: id,
       name: stationById.get(id)?.name ?? null,
       zoneId: stationById.get(id)?.zoneId ?? null,
       ...b,
       kg: null as number | null,
+      estimatedKg: est(b.bags),
     })).sort(byBags),
     byZone: [...byZone].map(([id, b]) => ({
       zoneId: id,
       name: zoneName.get(id) ?? null,
       ...b,
       kg: null as number | null,
+      estimatedKg: est(b.bags),
     })).sort(byBags),
     byPeriod: [...byPeriod]
-      .map(([period, b]) => ({ period, ...b, kg: null as number | null }))
+      .map(([period, b]) => ({ period, ...b, kg: null as number | null, estimatedKg: est(b.bags) }))
       .sort((a, b) => a.period.localeCompare(b.period)),
   };
 };

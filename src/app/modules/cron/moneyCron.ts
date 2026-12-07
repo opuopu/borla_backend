@@ -15,7 +15,10 @@ import { runSlaSweep } from '../supportCases/supportCase.sweep';
 import { runFollowUpSweep } from '../supportCases/supportCase.followUp.service';
 import { runAssignmentSweep } from '../supportCases/supportCase.assign';
 import { runTaskSweep } from '../supportCases/supportCase.tasks.service';
+import { runDepartmentSweep } from '../supportCases/supportCase.department.service';
 import { reportServices } from '../reports/reports.service';
+import { runNightlySegmentRefresh } from '../growth/segment.service';
+import { runCampaignSweep } from '../growth/campaign.send';
 import { reconciliationServices } from '../reconciliation/reconciliation.service';
 
 // P1-MON-3/6: each minute the MoMo retry-window sweep (CD-52) and the refund
@@ -26,6 +29,7 @@ let running: Promise<void> | null = null;
 let payoutRunning = false;
 let reconRunning = false;
 let reportRunning = false;
+let growthRunning = false;
 
 export const startMoneyJobs = () => {
   if (tasks.length) return;
@@ -192,6 +196,14 @@ export const startMoneyJobs = () => {
       } catch (error) {
         console.error('Support task sweep failed:', describeError(error));
       }
+      // BO-1 (CD-129): department SLA ladder (claimed per step, safe on every pod).
+      try {
+        await runWithContext('cron', async () => {
+          await runDepartmentSweep();
+        });
+      } catch (error) {
+        console.error('Department SLA sweep failed:', describeError(error));
+      }
       // P2-SUP-6: unaccepted assignments return to the queue; queued cases are retried.
       try {
         await runWithContext('cron', async () => {
@@ -199,6 +211,23 @@ export const startMoneyJobs = () => {
         });
       } catch (error) {
         console.error('Support assignment sweep failed:', describeError(error));
+      }
+    }),
+    // BO-2: campaign dates and sends each minute (conditional updates and a send
+    // lock: safe on every pod); segment membership refresh once a night
+    // (claimed in scheduled_runs, from 02:00 UTC).
+    cron.schedule('* * * * *', async () => {
+      if (growthRunning) return;
+      growthRunning = true;
+      try {
+        await runWithContext('cron', async () => {
+          await runCampaignSweep();
+          await runNightlySegmentRefresh();
+        });
+      } catch (error) {
+        console.error('Growth sweep failed:', describeError(error));
+      } finally {
+        growthRunning = false;
       }
     }),
     cron.schedule(
