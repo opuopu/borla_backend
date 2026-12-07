@@ -15,6 +15,7 @@ import { OFFER_STATUS } from './dispatch.offers.service';
 export const OFFER_WITHDRAWN_REASON = {
   riskRestricted: 'RISK_RESTRICTED',
   riskFrozen: 'RISK_FROZEN',
+  vehicleFull: 'VEHICLE_FULL',
 } as const;
 export type OfferWithdrawnReason =
   (typeof OFFER_WITHDRAWN_REASON)[keyof typeof OFFER_WITHDRAWN_REASON];
