@@ -882,6 +882,8 @@ export const setVehicleFull = async (riderId: string, full: boolean) => {
     throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
   }
   await announceVehicleFull(riderId, full);
+  // E2E-89: a live offer ends at once (cancelled, not a decline) and the job is searched again.
+  if (full) await withdrawOffersOfBlockedRider(riderId, OFFER_WITHDRAWN_REASON.vehicleFull);
   return getRiderState(riderId);
 };
 
