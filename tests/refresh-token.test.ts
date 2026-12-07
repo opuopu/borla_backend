@@ -121,3 +121,60 @@ describe('POST /auth/refresh-token', () => {
     expectRejected(await post().send({ refreshToken: legacy }));
   });
 });
+
+// A dashboard reload restores the session from the refresh cookie alone, so the
+// cookie must be storable and sendable by a browser on another origin.
+describe('refresh cookie for a cross-origin dashboard', () => {
+  const { refreshCookieOptions } = require('@app/modules/auth/auth.cookies');
+  const ORIGIN = 'http://localhost:5071';
+
+  beforeEach(() => {
+    (prisma.user as any).updateMany.mockResolvedValue({ count: 1 });
+    findUnique.mockImplementation(async ({ where }: { where: { id: string } }) =>
+      account({ id: where.id }),
+    );
+  });
+
+  it('is httpOnly everywhere; Secure + SameSite=None only in production', () => {
+    expect(refreshCookieOptions('development')).toEqual({
+      httpOnly: true,
+      secure: false,
+      sameSite: 'lax',
+      path: '/',
+    });
+    expect(refreshCookieOptions('production')).toEqual({
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/',
+    });
+  });
+
+  it('rotates the cookie on a credentialed cross-origin refresh', async () => {
+    const first = await post()
+      .set('Origin', ORIGIN)
+      .set('Cookie', `refreshToken=${refreshFor()}`);
+    expectAccessTokenFor(first, USER_ID);
+    // Without these two headers a browser hides the response and drops the cookie.
+    expect(first.headers['access-control-allow-credentials']).toBe('true');
+    expect(first.headers['access-control-allow-origin']).toBe(ORIGIN);
+
+    const cookies = ([] as string[]).concat(first.headers['set-cookie'] || []);
+    const refreshCookie = cookies.find(c => c.startsWith('refreshToken='))!;
+    expect(refreshCookie).toBeDefined();
+    expect(refreshCookie).toMatch(/HttpOnly/i);
+    expect(refreshCookie).toMatch(/Path=\//);
+    expect(refreshCookie).toMatch(/SameSite=Lax/i);
+    // http (dev/test): a Secure cookie would never be stored.
+    expect(refreshCookie).not.toMatch(/Secure/i);
+    expect(refreshCookie.split(';')[0]).toBe(
+      `refreshToken=${first.body.data.refreshToken}`,
+    );
+  });
+
+  it('sets no cookie on a refused refresh', async () => {
+    const res = await post().set('Origin', ORIGIN);
+    expectRejected(res);
+    expect(res.headers['set-cookie']).toBeUndefined();
+  });
+});
