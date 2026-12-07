@@ -1,4 +1,5 @@
 import httpStatus from 'http-status';
+import { OFFER_WITHDRAWN_REASON, withdrawOffersOfBlockedRider } from './dispatch.withdraw';
 import { moneyPostings, bookingPricePesewas } from '../ledger/ledger.postings';
 import { percentOf } from '../../utils/money';
 import prisma from '../../shared/prisma';
@@ -840,6 +841,10 @@ export const setRiderAvailability = async (
   });
   if (updated.count !== 1) {
     throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  }
+  // E2E-89: pausing ends a live offer at once (cancelled, not a decline) and the job is searched again.
+  if (availability === 'paused') {
+    await withdrawOffersOfBlockedRider(riderId, OFFER_WITHDRAWN_REASON.paused);
   }
   const view = await getRiderState(riderId);
   emitToRooms([REALTIME_MONITOR_ADMINS_ROOM], RIDER_STATE_EVENT, {
