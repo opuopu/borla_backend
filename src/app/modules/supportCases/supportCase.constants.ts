@@ -82,6 +82,11 @@ export const CASE_EVENT = {
   handoffAccepted: 'handoff_accepted',
   handoffResolved: 'handoff_resolved',
   handoffCancelled: 'handoff_cancelled',
+  // BO-1 (CD-129): ladder step fired, wait started / ended, officer changed
+  handoffEscalated: 'handoff_escalated',
+  handoffWaiting: 'handoff_waiting',
+  handoffResumed: 'handoff_resumed',
+  handoffReassigned: 'handoff_reassigned',
   // P2-SUP-10 (CD-93)
   reopenReview: 'reopen_review',
   reopenReviewAck: 'reopen_review_ack', // supervisor acknowledged the reopen review; data: reopenCount, flaggedAt

@@ -9,6 +9,7 @@ import {
 import { SLA_STATES } from './supportCase.sla';
 import { TASK_STATUSES, TASK_TYPES, TEAMS } from './supportCase.tasks';
 import { DEPARTMENTS, DEPARTMENT_SLA_STATES } from './supportCase.department';
+import { OLA_OUTCOMES, OLA_PRIORITIES, OLA_TIERS, OLA_WAITING, TASK_CATEGORY_KEYS } from './supportCase.ola';
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id');
 const idParam = z.object({ id: objectId });
@@ -196,9 +197,47 @@ const inboxZodSchema = z.object({
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
 const handoffCreateZodSchema = z.object({
   params: idParam,
-  body: z.object({ department: z.enum(DEPARTMENTS), note: z.string().trim().min(3).max(2000).optional() }).strict(),
+  body: z
+    .object({
+      department: z.enum(DEPARTMENTS),
+      note: z.string().trim().min(3).max(2000).optional(),
+      // BO-1: client task category (its deadline overrides the matrix) and the officer.
+      taskCategory: z.enum(TASK_CATEGORY_KEYS as [string, ...string[]]).optional(),
+      assigneeId: objectId.optional(),
+    })
+    .strict(),
 });
-const handoffIdZodSchema = z.object({ params: z.object({ handoffId: objectId }) });
+const handoffParams = z.object({ handoffId: objectId });
+const handoffIdZodSchema = z.object({ params: handoffParams });
+// BO-1 (CD-129)
+const handoffResolveZodSchema = z.object({
+  params: handoffParams,
+  body: z.object({ outcome: z.enum(OLA_OUTCOMES), notes: z.string().trim().min(3).max(2000) }).strict(),
+});
+const handoffWaitZodSchema = z.object({
+  params: handoffParams,
+  body: z.object({ waitingOn: z.enum(OLA_WAITING), note: z.string().trim().min(1).max(1000).optional() }).strict(),
+});
+const handoffReassignZodSchema = z.object({
+  params: handoffParams,
+  body: z.object({ assigneeId: objectId, note: z.string().trim().min(1).max(1000).optional() }).strict(),
+});
+const minutes = z.number().int().min(1).max(43_200);
+const olaTargetZodSchema = z.object({
+  body: z
+    .object({
+      scope: z.enum(['matrix', 'task']),
+      department: z.enum(DEPARTMENTS).optional(),
+      priority: z.enum(OLA_PRIORITIES).optional(),
+      taskCategory: z.enum(TASK_CATEGORY_KEYS as [string, ...string[]]).optional(),
+      tier: z.enum(OLA_TIERS).default('standard'),
+      acceptMinutes: minutes.optional(),
+      resolveMinutes: minutes.optional(),
+      reset: z.boolean().optional(),
+      reason: z.string().trim().min(3).max(500),
+    })
+    .strict(),
+});
 const handoffQueueZodSchema = z.object({
   query: z
     .object({
@@ -216,12 +255,18 @@ const departmentReportZodSchema = z.object({
 const taskIdParam = z.object({ taskId: objectId });
 const taskCreateZodSchema = z.object({
   params: idParam,
-  body: z.object({ type: z.enum(TASK_TYPES), note: z.string().trim().min(3).max(2000) }).strict(),
+  body: z
+    .object({
+      type: z.enum(TASK_TYPES),
+      note: z.string().trim().min(3).max(2000),
+      taskCategory: z.enum(TASK_CATEGORY_KEYS as [string, ...string[]]).optional(), // BO-1
+    })
+    .strict(),
 });
 const taskIdZodSchema = z.object({ params: taskIdParam });
 const taskCompleteZodSchema = z.object({
   params: taskIdParam,
-  body: z.object({ resultNote: z.string().trim().min(3).max(2000) }).strict(),
+  body: z.object({ resultNote: z.string().trim().min(3).max(2000), outcome: z.enum(OLA_OUTCOMES).optional() }).strict(),
 });
 const taskCancelZodSchema = z.object({
   params: taskIdParam,
@@ -340,6 +385,10 @@ export const supportCaseValidations = {
   taskQueueZodSchema,
   handoffCreateZodSchema,
   handoffIdZodSchema,
+  handoffResolveZodSchema,
+  handoffWaitZodSchema,
+  handoffReassignZodSchema,
+  olaTargetZodSchema,
   handoffQueueZodSchema,
   departmentReportZodSchema,
   emailOutZodSchema,
