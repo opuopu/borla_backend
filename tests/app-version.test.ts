@@ -30,7 +30,7 @@ beforeEach(() => {
   clearSettingsCache();
   db.systemSetting.findMany.mockReset();
   db.systemSetting.findMany.mockImplementation(async ({ where }: any) =>
-    where.key.in[0] === 'app.minimumVersion.android'
+    where.key.in.includes('app.minimumVersion.android')
       ? [row('app.minimumVersion.android', '1.2.0')]
       : [],
   );

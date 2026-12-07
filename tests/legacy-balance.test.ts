@@ -63,9 +63,13 @@ const setup = (review: Row) => {
       },
     },
     ledgerAccount: {
-      upsert: async ({ where, create }: any) => {
-        if (!accounts.has(where.id)) accounts.set(where.id, { ...create, balancePesewas: 0 });
-        return { id: where.id };
+      // Same as Prisma: create with the given balance, else apply the increment.
+      upsert: async ({ where, create, update }: any) => {
+        const a = accounts.get(where.id);
+        if (!a) accounts.set(where.id, { ...create, balancePesewas: create.balancePesewas ?? 0 });
+        else if (update?.balancePesewas?.increment) a.balancePesewas += update.balancePesewas.increment;
+        const r = accounts.get(where.id)!;
+        return { id: where.id, balancePesewas: r.balancePesewas };
       },
       updateMany: async ({ where, data }: any) => {
         const a = accounts.get(where.id);

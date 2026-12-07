@@ -33,7 +33,7 @@ const ok = (body: unknown) => ({ ok: true, json: async () => body });
 describe('places proxy', () => {
   it('503 PLACES_NOT_CONFIGURED without a key and never calls Google', async () => {
     (config as any).google_places_api_key = undefined;
-    const res = await request(app).get('/places/autocomplete?q=osu');
+    const res = await request(app).get('/places/autocomplete?q=osu').set('Accept', 'application/json');
     expect(res.status).toBe(503);
     expect(res.body.code).toBe('PLACES_NOT_CONFIGURED');
     expect(fetchMock).not.toHaveBeenCalled();
@@ -80,7 +80,7 @@ describe('places proxy', () => {
         location: { latitude: 5.55, longitude: -0.18 },
       }),
     );
-    const res = await request(app).get('/places/details/abc');
+    const res = await request(app).get('/places/details/abc').set('Accept', 'application/json');
     expect(res.status).toBe(200);
     expect(res.body.data).toEqual({
       placeId: 'abc',
@@ -95,20 +95,20 @@ describe('places proxy', () => {
   });
 
   it('400 on a bad placeId or short query', async () => {
-    const a = await request(app).get('/places/details/bad%20id!');
+    const a = await request(app).get('/places/details/bad%20id!').set('Accept', 'application/json');
     expect(a.status).toBe(400);
-    const b = await request(app).get('/places/autocomplete?q=a');
+    const b = await request(app).get('/places/autocomplete?q=a').set('Accept', 'application/json');
     expect(b.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('502 PLACES_UNAVAILABLE on a Google error or network failure', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, json: async () => ({}) });
-    const a = await request(app).get('/places/autocomplete?q=osu');
+    const a = await request(app).get('/places/autocomplete?q=osu').set('Accept', 'application/json');
     expect(a.status).toBe(502);
     expect(a.body.code).toBe('PLACES_UNAVAILABLE');
     fetchMock.mockRejectedValueOnce(new Error('aborted'));
-    const b = await request(app).get('/places/details/abc');
+    const b = await request(app).get('/places/details/abc').set('Accept', 'application/json');
     expect(b.status).toBe(502);
     expect(b.body.code).toBe('PLACES_UNAVAILABLE');
   });

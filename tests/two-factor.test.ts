@@ -171,7 +171,7 @@ describe('requirePermission and 2FA', () => {
   it('refuses a 2FA permission without the mfa claim (403 TWO_FACTOR_REQUIRED)', async () => {
     setAccess(['FAN']);
     const res = await request(guarded('refunds:prepare'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken()}`);
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('TWO_FACTOR_REQUIRED');
@@ -180,7 +180,7 @@ describe('requirePermission and 2FA', () => {
   it('allows it with mfa and active 2FA', async () => {
     setAccess(['FAN']);
     const res = await request(guarded('refunds:prepare'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken({ mfa: true })}`);
     expect(res.status).toBe(200);
   });
@@ -189,7 +189,7 @@ describe('requirePermission and 2FA', () => {
     setAccess(['FAN']);
     tf.row = { userId: USER_ID, enabled: false };
     const res = await request(guarded('refunds:prepare'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken({ mfa: true })}`);
     expect(res.status).toBe(403);
   });
@@ -197,13 +197,13 @@ describe('requirePermission and 2FA', () => {
   it('does not touch other permissions or a switched-off setting', async () => {
     setAccess(['DSP']);
     const view = await request(guarded('jobs.view:view'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken()}`);
     expect(view.status).toBe(200);
     setAccess(['FAN']);
     (global as any).__enforced = false;
     const off = await request(guarded('refunds:prepare'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken()}`);
     expect(off.status).toBe(200);
   });
@@ -212,7 +212,7 @@ describe('requirePermission and 2FA', () => {
     db.user.findFirst.mockResolvedValue({ ...staffUser, role: 'admin' });
     db.staffAccess.findUnique.mockResolvedValue(null);
     const res = await request(guarded('refunds:approve_over_threshold'))
-      .get('/x')
+      .get('/x').set('Accept', 'application/json')
       .set('Authorization', `Bearer ${accessToken({ role: 'admin' })}`);
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('TWO_FACTOR_REQUIRED');
