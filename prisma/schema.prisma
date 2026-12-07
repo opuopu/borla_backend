@@ -1278,6 +1278,7 @@ model SupportCaseTask {
   completedAt         DateTime?
   cancelledAt         DateTime?
   bypassLadder        Boolean   @default(false) // urgent safety: immediate alert, no ladder
+  taskCategory        String? // BO-1: client task category (supportCase.ola.ts); sets the deadlines of a department team
   ackEscalationStep   Int       @default(0) // 0 none, 1 team lead at 75%, 2 lead + CXS at 100%, 3 Operations Manager
   actionEscalationStep Int      @default(0)
   createdAt           DateTime  @default(now())
@@ -1312,6 +1313,30 @@ model SupportCaseHandoff {
   cancelledAt    DateTime?
   acceptMet      Boolean? // set when accepted
   resolveMet     Boolean? // set when resolved
+  // BO-1 (CD-129, CD-130): SLA / OLA engine v2. All optional: rows written before
+  // BO-1 do not carry them (missing = standard / staffed / no step fired).
+  priority             String? // case priority at the handover
+  taskCategory         String? // supportCase.ola.ts TASK_CATEGORIES key; overrides the matrix
+  customerTier         String? // standard | institutional
+  targetSource         String? // task_override | task_default | matrix_override | matrix_default
+  calendar             String? // staffed | always (urgent safety, 24/7)
+  bypassLadder         Boolean? // urgent safety or active fraud: managers alerted at the handover
+  cappedByCustomerSla  Boolean? // resolve time shortened to the customer's resolution time
+  zoneId               String?   @db.ObjectId // copied from the case (report by zone)
+  assigneeId           String?   @db.ObjectId // officer the task is assigned to
+  reassignCount        Int?
+  repeatEscalation     Boolean? // the case was already handed to this department before
+  acceptEscalationStep  Int? // 0 none, 1 reminder, 2 supervisor, 3 breach, 4 senior management
+  resolveEscalationStep Int?
+  acceptBreachedAt     DateTime? // recorded by the sweep; kept through reassignment
+  resolveBreachedAt    DateTime?
+  waitingOn            String? // customer (pauses resolve) | external_provider (timed apart)
+  waitingSince         DateTime?
+  pausedAt             DateTime? // resolve clock paused (waiting on customer)
+  pausedMinutes        Int?
+  externalWaitMinutes  Int?
+  outcome              String? // required to resolve
+  resolutionNotes      String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -1319,7 +1344,27 @@ model SupportCaseHandoff {
   @@index([department, status, resolveDueAt])
   @@index([department, handedAt])
   @@index([taskId])
+  @@index([status, resolveDueAt])
   @@map("support_case_handoffs")
+}
+
+// BO-1 (CD-129, CD-130): an edited SLA / OLA target. No row = the default in
+// supportCase.ola.ts. `key` = "<scope>:<department>:<priority or task category>:<tier>".
+model OlaTarget {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  key            String   @unique
+  scope          String // matrix | task
+  department     String
+  priority       String? // matrix rows
+  taskCategory   String? // task rows
+  tier           String   @default("standard") // standard | institutional
+  acceptMinutes  Int
+  resolveMinutes Int
+  updatedById    String?  @db.ObjectId
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("ola_targets")
 }
 
 // P2-SUP-2: canned replies with {customerName} and {jobNumber} placeholders.
@@ -2006,4 +2051,346 @@ model ReconciliationStatementLine {
 
   @@unique([runId, source, lineNo])
   @@map("reconciliation_statement_lines")
+}
+
+// BO-4 (BB-06, CD-134): institutional services phase 1a (setup only, behind
+// `institutional.enabled`). Accounts, sites, versioned contracts and schedule
+// templates. No job, invoice, wallet or ledger row is created from these.
+type InstitutionContact {
+  id                  String
+  name                String
+  role                String?
+  phone               String?
+  email               String?
+  /// May ask for service on behalf of the institution.
+  authorisedRequester Boolean @default(false)
+}
+
+type InstitutionDocument {
+  id        String
+  name      String
+  url       String
+  kind      String? // survey, contract, permit, other
+  addedById String
+  addedAt   DateTime
+}
+
+type InstitutionScheduleException {
+  date   String // YYYY-MM-DD (Ghana date) of the planned occurrence
+  action String // skip, move
+  moveTo String? // YYYY-MM-DD when action = move
+  reason String?
+}
+
+model InstitutionAccount {
+  id              String                @id @default(auto()) @map("_id") @db.ObjectId
+  code            String                @unique // INS-XXXXXX
+  legalName       String
+  billingName     String
+  sector          String // estate, school, hotel, church, corporate
+  status          String                @default("PROSPECT")
+  zoneId          String?               @db.ObjectId
+  billingAddress  String?
+  notes           String?
+  contacts        InstitutionContact[]
+  documents       InstitutionDocument[]
+  statusChangedAt DateTime?
+  createdById     String                @db.ObjectId
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  @@index([status, sector])
+  @@index([zoneId])
+  @@map("institution_accounts")
+}
+
+model InstitutionSite {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  institutionId   String   @db.ObjectId
+  name            String
+  costCentreCode  String?
+  address         String?
+  latitude        Float
+  longitude       Float
+  zoneId          String?  @db.ObjectId
+  accessNotes     String?
+  wasteCategories String[]
+  /// Sector fields: estate {block, unit}, school {termCalendar}, hotel
+  /// {loadingBay}, church {eventCalendar}, corporate {costCentre, purchaseOrder}.
+  sectorFields    Json?
+  active          Boolean  @default(true)
+  createdById     String   @db.ObjectId
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([institutionId])
+  @@index([zoneId])
+  @@map("institution_sites")
+}
+
+model InstitutionContract {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  reference     String   @unique // CON-XXXXXX
+  institutionId String   @db.ObjectId
+  title         String
+  createdById   String   @db.ObjectId
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([institutionId])
+  @@map("institution_contracts")
+}
+
+// One row per contract version. Only a DRAFT row can be edited; every other
+// status is immutable apart from the approval stamps. A change to approved
+// terms is a new version that applies from `appliesFrom` onwards.
+model InstitutionContractVersion {
+  id                   String    @id @default(auto()) @map("_id") @db.ObjectId
+  contractId           String    @db.ObjectId
+  institutionId        String    @db.ObjectId
+  version              Int
+  status               String    @default("DRAFT") // DRAFT, PENDING_TERMS, PENDING_CONTRACT, APPROVED, REJECTED
+  effectiveFrom        String // YYYY-MM-DD
+  effectiveTo          String? // YYYY-MM-DD
+  scope                String
+  siteIds              String[]  @db.ObjectId
+  pricingModel         String // per_bag, monthly_subscription, per_visit, event_quotation
+  tariffPesewas        Int
+  currency             String    @default("GHS")
+  includedBags         Int?
+  includedVisits       Int?
+  overageTariffPesewas Int?
+  taxRateBps           Int       @default(0)
+  riderShareBps        Int       @default(7500)
+  platformShareBps     Int       @default(2500)
+  splitOverrideReason  String?
+  minimumBags          Int?
+  minimumVisits        Int?
+  minimumAmountPesewas Int?
+  creditLimitPesewas   Int?
+  paymentTermsDays     Int       @default(14)
+  slaProfile           String    @default("institutional") // institutional, custom
+  slaFirstReplyMinutes Int?
+  slaResolutionMinutes Int?
+  renewalNoticeDays    Int
+  changeNote           String?
+  draftedById          String    @db.ObjectId
+  lastEditedById       String    @db.ObjectId
+  submittedById        String?   @db.ObjectId
+  submittedAt          DateTime?
+  termsApprovalId      String?   @db.ObjectId
+  termsApprovedById    String?   @db.ObjectId
+  termsApprovedAt      DateTime?
+  contractApprovalId   String?   @db.ObjectId
+  approvedById         String?   @db.ObjectId
+  approvedAt           DateTime?
+  /// Set once at approval: the later of effectiveFrom and the approval date.
+  appliesFrom          String?
+  rejectedReason       String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@unique([contractId, version])
+  @@index([institutionId, status])
+  @@index([status])
+  @@map("institution_contract_versions")
+}
+
+// Recurring template only. Occurrences are computed for the calendar and are
+// not stored; each carries the key `<scheduleId>:<planned date>`.
+model InstitutionSchedule {
+  id                 String                         @id @default(auto()) @map("_id") @db.ObjectId
+  institutionId      String                         @db.ObjectId
+  siteId             String                         @db.ObjectId
+  contractId         String?                        @db.ObjectId
+  zoneId             String?                        @db.ObjectId
+  name               String
+  frequency          String // daily, weekly, monthly, once
+  weekdays           Int[] // 0 = Sunday ... 6 = Saturday (weekly)
+  dayOfMonth         Int? // 1..28 (monthly)
+  startDate          String // YYYY-MM-DD
+  endDate            String?
+  windowStart        String // HH:mm
+  windowEnd          String // HH:mm
+  expectedBags       Int
+  vehicleRequirement String // tricycle, pickup, van
+  exceptions         InstitutionScheduleException[]
+  notes              String?
+  active             Boolean                        @default(true)
+  createdById        String                         @db.ObjectId
+  createdAt          DateTime                       @default(now())
+  updatedAt          DateTime                       @updatedAt
+
+  @@index([institutionId])
+  @@index([siteId])
+  @@index([zoneId, active])
+  @@map("institution_schedules")
+}
+
+// BO-2 (CD-132): rule-based customer and rider segments. `rule` is the current
+// rule; every saved rule is also kept as an immutable GrowthSegmentVersion row.
+model GrowthSegment {
+  id                   String    @id @default(auto()) @map("_id") @db.ObjectId
+  code                 String    @unique // distinct readable id, e.g. SEG-AB12CD
+  name                 String
+  description          String?
+  entityType           String // customer | rider
+  rule                 Json
+  ruleVersion          Int       @default(1)
+  zoneId               String?   @db.ObjectId // members limited to this zone (null = all zones)
+  templateKey          String?
+  ownerId              String    @db.ObjectId
+  status               String    @default("active") // active | archived
+  memberCount          Int?
+  previousMemberCount  Int?
+  eligibleContactCount Int?
+  refreshedRuleVersion Int?
+  lastRefreshedAt      DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@index([status, entityType])
+  @@map("growth_segments")
+}
+
+model GrowthSegmentVersion {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  segmentId   String   @db.ObjectId
+  version     Int
+  name        String
+  rule        Json
+  zoneId      String?  @db.ObjectId
+  createdById String   @db.ObjectId
+  createdAt   DateTime @default(now())
+
+  @@unique([segmentId, version])
+  @@map("growth_segment_versions")
+}
+
+// Current membership of a segment (replaced on each refresh). A user can be in
+// many segments; totals across segments count distinct userId.
+model GrowthSegmentMember {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  segmentId   String   @db.ObjectId
+  userId      String   @db.ObjectId
+  zoneId      String?  @db.ObjectId
+  contactable Boolean  @default(false) // marketing opt-in on at least one channel at refresh time
+  createdAt   DateTime @default(now())
+
+  @@unique([segmentId, userId])
+  @@index([userId])
+  @@map("growth_segment_members")
+}
+
+// BO-2 (CD-133): message-only campaigns. No discount, code, bonus or reward:
+// a campaign never touches a wallet or the ledger.
+model GrowthCampaign {
+  id                 String    @id @default(auto()) @map("_id") @db.ObjectId
+  code               String    @unique
+  name               String
+  type               String // engagement | retention | acquisition | rider_activation
+  channels           String[] // push | sms | email
+  title              String
+  body               String
+  segmentId          String    @db.ObjectId
+  segmentVersion     Int?
+  zoneId             String?   @db.ObjectId
+  status             String    @default("draft") // draft review approved scheduled live paused ended cancelled
+  startAt            DateTime?
+  endAt              DateTime?
+  preparedById       String    @db.ObjectId
+  submittedAt        DateTime?
+  reviews            Json[] // { step, decision, byId, byName, note, at }
+  approvalRequestId  String?   @db.ObjectId
+  approvedById       String?   @db.ObjectId
+  approvedAt         DateTime?
+  audienceSnapshotAt DateTime?
+  audienceCount      Int?
+  eligibleCount      Int?
+  pausedAt           DateTime?
+  pausedFromStatus   String?
+  liveAt             DateTime?
+  endedAt            DateTime?
+  endReason          String?
+  cancelledAt        DateTime?
+  sendLockUntil      DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([status, startAt])
+  @@map("growth_campaigns")
+}
+
+// Audience snapshot taken when the campaign is submitted for review; the
+// approved audience never changes afterwards.
+model GrowthCampaignAudience {
+  id          String    @id @default(auto()) @map("_id") @db.ObjectId
+  campaignId  String    @db.ObjectId
+  userId      String    @db.ObjectId
+  zoneId      String?   @db.ObjectId
+  contactable Boolean   @default(false)
+  processedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([campaignId, userId])
+  @@index([campaignId, processedAt])
+  @@map("growth_campaign_audience")
+}
+
+// One row per campaign x user x channel (the unique key is the send claim).
+model GrowthCampaignDelivery {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  campaignId String   @db.ObjectId
+  userId     String   @db.ObjectId
+  channel    String // push | sms | email
+  status     String // sent | recorded_not_sent | failed | suppressed_opt_out | suppressed_frequency
+  detail     String?
+  createdAt  DateTime @default(now())
+
+  @@unique([campaignId, userId, channel])
+  @@index([userId, createdAt])
+  @@index([campaignId, status])
+  @@map("growth_campaign_deliveries")
+}
+
+// BO-3 (CD-132): Business Development lead / opportunity register. A record
+// only: reaching `won` or `active` never activates a service. Stage changes are
+// kept in `stageHistory` (append-only) and in the audit log.
+type BdStageChange {
+  stage  String
+  at     DateTime
+  byId   String?
+  reason String?
+}
+
+model BdOpportunity {
+  id                           String          @id @default(auto()) @map("_id") @db.ObjectId
+  organisation                 String
+  contactName                  String?
+  contactPhone                 String?
+  contactEmail                 String?
+  lawfulBasis                  String // consent | legitimate_interest | contract
+  consentNote                  String?
+  source                       String
+  zoneId                       String?         @db.ObjectId
+  type                         String // institutional | partner | expansion
+  ownerId                      String          @db.ObjectId
+  // new, qualified, discovery, proposal, negotiation, won, lost, onboarding, active
+  stage                        String
+  stageChangedAt               DateTime
+  stageHistory                 BdStageChange[]
+  lossReason                   String?
+  nextAction                   String?
+  nextActionAt                 DateTime?
+  estimatedMonthlyValuePesewas Int?
+  notes                        String?
+  // Optional link to an institutional account (stored as given, not checked).
+  institutionId                String?
+  createdById                  String          @db.ObjectId
+  createdAt                    DateTime        @default(now())
+  updatedAt                    DateTime        @updatedAt
+
+  @@index([stage, nextActionAt])
+  @@index([ownerId, stage])
+  @@map("bd_opportunities")
 }

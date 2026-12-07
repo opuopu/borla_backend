@@ -122,6 +122,28 @@ const idList = (label: string) => ({
   source: 'CD-80 (who holds the role is an owner choice)',
 });
 
+// BO-3: chance (percent) that an opportunity in the stage is won; used only for the weighted pipeline forecast.
+const bdProbability = (stage: string, value: number) => ({
+  description: `Business Development: win probability (percent) of the ${stage} stage, for the weighted pipeline forecast (provisional)`,
+  unit: 'count' as const,
+  zoneOverridable: false,
+  schema: z.number().int().min(0).max(100),
+  default: value,
+  source: 'CD-132 (provisional)',
+});
+
+// BO-1 (CD-129): who the department SLA ladder tells.
+const departmentSupervisor = (d: string) => ({
+  ...idList(`Department SLA, ${d} supervisor`),
+  description: `Department SLA, ${d} supervisor (alerted at 75%): user ids separated by commas; empty = the team leads of the department (Support: the CX Supervisor)`,
+  source: 'CD-129 (who holds the role is an owner choice)',
+});
+const departmentHead = (d: string) => ({
+  ...idList(`Department SLA, ${d} head`),
+  description: `Department SLA, ${d} department head (alerted at a breach): user ids separated by commas; empty = the department supervisor`,
+  source: 'CD-129 (who holds the role is an owner choice)',
+});
+
 export const SETTINGS = {
   'wallet.minimumOperatingBalance': {
     description:
@@ -730,8 +752,8 @@ export const SETTINGS = {
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
-    default: 450,
-    source: 'CD-49, CD-71 (owner)',
+    default: 390,
+    source: 'CD-49, CD-71, CD-136 (30 bags x 13 kg)',
   },
   'dispatch.vehicle.pickup.maxVolumeLitres': {
     description: 'Nominal planning volume capacity (not a verified safe load) of a pickup truck (provisional)',
@@ -754,8 +776,8 @@ export const SETTINGS = {
     unit: 'count',
     zoneOverridable: false,
     schema: z.number().int().min(1).max(5000),
-    default: 750,
-    source: 'CD-49, CD-71 (owner)',
+    default: 650,
+    source: 'CD-49, CD-71, CD-136 (50 bags x 13 kg)',
   },
   'dispatch.vehicle.van.maxVolumeLitres': {
     description: 'Nominal planning volume capacity (not a verified safe load) of a van (provisional)',
@@ -902,6 +924,33 @@ export const SETTINGS = {
   'support.sla.normal.resolutionMinutes': slaResolution('normal', 1440),
   'support.sla.low.firstReplyMinutes': slaFirstReply('low', 60),
   'support.sla.low.resolutionMinutes': slaResolution('low', 2880),
+  // BO-4 (BB-06, CD-134): institutional services are built behind this switch.
+  'institutional.enabled': {
+    description:
+      'Institutional services are live. While off, staff can set up accounts, sites, contracts and schedules, but no account can be activated and nothing reaches customers or dispatch',
+    unit: 'flag',
+    zoneOverridable: false,
+    schema: z.boolean(),
+    default: false,
+    source: 'CD-64, CD-134',
+  },
+  'institutional.defaultRiderShareBps': {
+    description:
+      'Default rider share of the pre-tax service value on an institutional contract, in basis points (75%); the platform keeps the rest. A contract with another split needs a written reason',
+    unit: 'basis_points',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(10_000),
+    default: 7_500,
+    source: 'CD-64',
+  },
+  'institutional.defaultPaymentTermsDays': {
+    description: 'Default payment terms on a new institutional contract, in days (a contract may set its own)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(0).max(180),
+    default: 14,
+    source: 'BB-06 (proposed initial terms)',
+  },
   'support.sla.institutional.enabled': {
     description:
       'Use the institutional SLA profile for cases marked institutional (Normal priority only); off until the institutional service launches',
@@ -1071,6 +1120,49 @@ export const SETTINGS = {
   'sla.department.risk.resolveMinutes': departmentResolve('Risk'),
   'sla.department.compliance.acceptMinutes': departmentAccept('Compliance'),
   'sla.department.compliance.resolveMinutes': departmentResolve('Compliance'),
+  // BO-1 (CD-129, CD-130): SLA / OLA engine v2. The accept / resolve minutes above are no
+  // longer read: targets come from the matrix and task categories (supportCase.ola.ts,
+  // edited on the SLA settings screen). These keys set the ladder and who is told.
+  'sla.department.reminderPercent': {
+    description: 'Department SLA ladder: share of the allowed time at which the assigned officer is reminded',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(99),
+    default: 50,
+    source: 'CD-129',
+  },
+  'sla.department.supervisorPercent': {
+    description: 'Department SLA ladder: share of the allowed time at which the department supervisor is alerted',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(99),
+    default: 75,
+    source: 'CD-129',
+  },
+  'sla.department.seniorEscalationMinutes': {
+    description: 'Department SLA ladder: minutes after a breach before senior management is alerted',
+    unit: 'minutes',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(1440),
+    default: 30,
+    source: 'CD-129',
+  },
+  'sla.department.seniorManagementIds': {
+    ...idList('Department SLA, senior management'),
+    description:
+      'Department SLA, senior management alerted 30 minutes after a breach: user ids separated by commas; empty = staff with the Operations Manager and Founder profiles',
+    source: 'CD-129 (who holds the role is an owner choice)',
+  },
+  'sla.department.support.supervisorIds': departmentSupervisor('support'),
+  'sla.department.support.headIds': departmentHead('support'),
+  'sla.department.operations.supervisorIds': departmentSupervisor('operations'),
+  'sla.department.operations.headIds': departmentHead('operations'),
+  'sla.department.finance.supervisorIds': departmentSupervisor('finance'),
+  'sla.department.finance.headIds': departmentHead('finance'),
+  'sla.department.risk.supervisorIds': departmentSupervisor('risk'),
+  'sla.department.risk.headIds': departmentHead('risk'),
+  'sla.department.compliance.supervisorIds': departmentSupervisor('compliance'),
+  'sla.department.compliance.headIds': departmentHead('compliance'),
   'support.repeatContact.windowDays': {
     description:
       'Repeat contact window (days): a new case or reopen by the same customer within this many days of an earlier contact on the same category or a linked job is a repeat contact (provisional)',
@@ -1079,6 +1171,16 @@ export const SETTINGS = {
     schema: z.number().int().min(1).max(90),
     default: 7,
     source: 'CD-90 (window provisional)',
+  },
+  // BO-2 (CD-133): marketing frequency limit. Provisional default.
+  'growth.campaigns.maxCampaignsPerUserPerWeek': {
+    description:
+      'Most campaigns that may message one user in 7 days; a further campaign is suppressed for that user (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(50),
+    default: 2,
+    source: 'CD-133 (limit provisional)',
   },
   'rider.dailyPickupTarget': {
     description: 'Rider productivity target per day (a target, not a guarantee)',
@@ -1257,6 +1359,37 @@ export const SETTINGS = {
     default: 5,
     source: 'CD-59 (working-day calendar provisional)',
   },
+  // BO-3 (CD-132, CD-135): ESG estimate, retention display rules and the
+  // Business Development stage probabilities. Reporting only, no money effect.
+  'esg.estimatedKgPerBag': {
+    description: 'Estimated weight of one verified standard bag for the ESG report (an estimate, never a measured weight)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(100),
+    default: 13,
+    source: 'CD-135 (bag limit of CD-16)',
+  },
+  'growth.retention.minSampleSize': {
+    description: 'Smallest denominator for a retention rate to be shown without a small-sample warning (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(1000),
+    default: 20,
+    source: 'CD-132 (provisional)',
+  },
+  'growth.retention.riderInactivityDays': {
+    description: 'Days without a completed job before an active rider is listed for the Rider Manager (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(365),
+    default: 14,
+    source: 'CD-132 (provisional)',
+  },
+  'growth.bd.probability.new': bdProbability('New', 10),
+  'growth.bd.probability.qualified': bdProbability('Qualified', 25),
+  'growth.bd.probability.discovery': bdProbability('Discovery', 40),
+  'growth.bd.probability.proposal': bdProbability('Proposal', 60),
+  'growth.bd.probability.negotiation': bdProbability('Negotiation', 80),
   // MA-4a: app update gate (technical class). Plain semver x.y.z; the app compares its own version.
   'app.minimumVersion.android': {
     description: 'Oldest Android app version allowed; older builds see a blocking "update required" screen',
@@ -1373,6 +1506,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     key.startsWith('payment.') ||
     key.startsWith('reconciliation.') ||
     key.startsWith('approvals.') ||
+    // BO-4: the launch switch and the contract defaults are commercial terms.
+    key.startsWith('institutional.') ||
     key === 'payments.momoCustomerFeeBasisPoints' ||
     key === 'dispatch.walletGateEnabled' ||
     key === 'cancellation.feeEnabled' ||
@@ -1388,6 +1523,9 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     key.startsWith('disposal.') ||
     // P2-RSK-1: risk weights and thresholds tune alerts only, no money effect.
     key.startsWith('risk.') ||
+    // BO-3: reporting figures only (ESG estimate, retention display, BD forecast), no money effect.
+    key.startsWith('esg.') ||
+    key.startsWith('growth.') ||
     key === 'rider.dailyPickupTarget'
   ) {
     return 'dispatch';
@@ -1398,6 +1536,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     // AP-15f (CD-124): department SLA minutes are operational targets, no money effect.
     key.startsWith('sla.department.') ||
     key.startsWith('app.') ||
+    // BO-2: campaign frequency limit, no money effect (campaigns are message-only).
+    key.startsWith('growth.') ||
     // P1-MON-HUB: log-only callback source list, no money effect.
     key.startsWith('hubtel.') ||
     key.startsWith('hazard.')

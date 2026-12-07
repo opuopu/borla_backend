@@ -41,6 +41,7 @@ import { pricingRoutes } from '@app/modules/pricing/pricing.route';
 import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
 import { supportInboxRoutes } from '@app/modules/supportCases/support.route';
 import { knowledgeBaseRoutes } from '@app/modules/knowledgeBase/knowledgeBase.route';
+import { growthRoutes } from '@app/modules/growth/growth.route';
 import { consentRoutes } from '@app/modules/consents/consent.route';
 import { riskRoutes } from '@app/modules/risk/risk.route';
 import { deviceRoutes } from '@app/modules/devices/device.route';
@@ -54,6 +55,7 @@ import { safetyToolkitRoutes } from '../modules/safetyToolkit/safetyToolkit.rout
 import { sanitationChecklistRoutes } from '../modules/sanitationChecklist/sanitationChecklist.route';
 import { rewardCatalogueRoutes } from '../modules/rewards/rewardCatalogue.route';
 
+import { institutionalRoutes } from '../modules/institutional/institutional.route';
 const router = Router();
 const moduleRoutes = [
   { path: '/health', route: healthRoutes },
@@ -75,6 +77,8 @@ const moduleRoutes = [
   { path: '/support-cases', route: supportCaseRoutes },
   { path: '/support', route: supportInboxRoutes },
   { path: '/knowledge-base', route: knowledgeBaseRoutes },
+  // BO-3: retention analytics and the Business Development register.
+  { path: '/growth', route: growthRoutes },
   { path: '/consents', route: consentRoutes },
   { path: '/risk', route: riskRoutes },
   { path: '/customers', route: customer360Routes },
@@ -185,6 +189,10 @@ const moduleRoutes = [
   {
     path: '/emergency-support',
     route: emergencySupportRoutes,
+  },
+  {
+    path: '/institutional',
+    route: institutionalRoutes,
   },
 ];
 moduleRoutes.forEach(route => router.use(route.path, route.route));

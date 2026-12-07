@@ -99,6 +99,14 @@ export const APPROVAL_TYPES = {
     amountRequired: true,
     founderAlways: true,
   }),
+  // BO-4 (BB-06, CD-134): a contract version is approved in two steps. The
+  // terms request is decided by Finance; its executor opens the contract
+  // request, which always needs the Founder or a deputy. payload:
+  // { contractId, versionId, version, institutionId, excludedCheckerIds }.
+  'institutional.contract_terms': t('Institutional contract terms (Finance)', 'institutional.terms'),
+  'institutional.contract': t('Institutional contract (Founder or deputy)', 'institutional.contract', {
+    founderAlways: true,
+  }),
   'disposal.site': t('Transfer site create / change / deactivate', 'disposal.sites'),
   'risk.restriction_review': t('Review of a temporary safety restriction', 'risk.restriction', {
     maker: 'risk.restriction:do',

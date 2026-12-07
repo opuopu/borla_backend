@@ -89,9 +89,23 @@ export const PERMISSION_TABLE: Record<string, { label: string; cells: Cell[] }> 
   // P2-SUP-12 (CD-90): knowledge base. CXS write, agents (CSA), OPM and audit read.
   'support.kb': { label: 'Support knowledge base articles', cells: row('- - V - - - V X - - - - - - V') },
   'support.escalations': { label: 'Escalations, SLA monitoring, QA sampling', cells: row('- - V - - - - X - - - - - V V') },
-  'growth.campaigns': { label: 'Campaigns, referral and loyalty rules', cells: row('A - - - V - - - - - - - P - V') },
+  // BO-2 (CD-133): OPM, FAP and CXS read campaigns because they sign a review step.
+  'growth.campaigns': { label: 'Campaigns, referral and loyalty rules', cells: row('A - V - V V - V - - - - P - V') },
+  // BO-2 (CD-132/133): segments (Growth manages, others read) and the campaign review steps.
+  'growth.segments': { label: 'Customer and rider segments, audience export', cells: row('V - V - V - - V - - - - X V V') },
+  'growth.campaignCapacity': { label: 'Campaign review: rider supply and zone capacity', cells: row('- - X - - - - - - - - - - - V') },
+  'growth.campaignWording': { label: 'Campaign review: customer wording', cells: row('- - - - - - - X - - - - - - V') },
+  'growth.campaignFinance': { label: 'Campaign review: finance (analyst prepares, approver confirms)', cells: row('- - - - P A - - - - - - - - V') },
   'growth.rewardBudget': { label: 'Reward budget change', cells: row('A - - - V - - - - - - - P - V') },
-  'institutional': { label: 'Business accounts, contracts, service levels', cells: row('V - - - V - - - - - - X - - V') },
+  // BO-3 (CD-132): retention analytics (read-only figures and recovery lists) and the Business Development register.
+  'growth.retention': { label: 'Retention analytics and recovery lists', cells: row('V - V - V - - V - - V - X V V') },
+  'growth.bd': { label: 'Business Development leads and opportunities', cells: row('V - V - V - - - - V - X X - V') },
+  // BO-4 (BB-06, CD-134): IAM sets up; Operations, Finance and the Founder read.
+  'institutional': { label: 'Business accounts, contracts, service levels', cells: row('V - V - V V - - - - - X - - V') },
+  // BO-4: a contract version is approved in two steps: Finance approves the
+  // terms, then the Founder or a deputy approves the contract.
+  'institutional.terms': { label: 'Institutional contract terms (Finance step)', cells: row('- - - - - A - - - - - P - - V') },
+  'institutional.contract': { label: 'Institutional contract (Founder or deputy step)', cells: row('A - - - - A - - - - - P - - V') },
   'reports.kpi': { label: 'KPI dashboards and exports', cells: row('V - V - V V - V - - - - - V V') },
   'admin.staff': { label: 'Create staff users; assign non-financial profiles', cells: row('- X - - - - - - - - - - - - V') },
   'admin.privileged': { label: 'Grant FND, FAP or SYS profiles', cells: row('A P - - - - - - - - - - - - V') },

@@ -83,6 +83,19 @@ export const assertCanApprove = (
   ) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot approve the reset of your own 2FA');
   }
+  // BO-4: nobody approves an institutional contract version they drafted,
+  // edited or submitted, and the two steps need two different approvers.
+  const excluded = (request.payload as { excludedCheckerIds?: unknown } | null)?.excludedCheckerIds;
+  if (
+    request.type.startsWith('institutional.') &&
+    Array.isArray(excluded) &&
+    excluded.includes(access.userId)
+  ) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You prepared or already approved this contract version; another approver must decide it',
+    );
+  }
   const founderRequired =
     storedFounderRequired ??
     (def.founderAlways ||
