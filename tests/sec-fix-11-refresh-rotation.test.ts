@@ -285,3 +285,48 @@ describe('refresh-token rotation (SEC-FIX-11)', () => {
     expect(stored()[0].fam).toBe(claimsOf(res.body.data.refreshToken).fam);
   });
 });
+
+// Dashboard reload: the browser holds only the cookie of the login response.
+describe('login, then refresh with the issued cookie', () => {
+  const cookiePair = (res: request.Response) => {
+    const cookies = ([] as string[]).concat(res.headers['set-cookie'] || []);
+    expect(cookies).toHaveLength(1);
+    expect(cookies[0]).toMatch(/^borla_refreshToken=/);
+    expect(cookies[0]).toMatch(/HttpOnly/i);
+    return cookies[0].split(';')[0];
+  };
+  const refreshWith = (cookie: string) =>
+    request(app)
+      .post('/api/v1/auth/refresh-token')
+      .set('Origin', 'http://localhost:5071')
+      .set('Cookie', cookie);
+
+  it('renews with the login cookie alone, and again with the rotated cookie', async () => {
+    const signedIn = await login();
+    expect(signedIn.status).toBe(200);
+    const first = await refreshWith(cookiePair(signedIn));
+    expect(first.status).toBe(200);
+    expect(typeof first.body.data.accessToken).toBe('string');
+    ageRotations();
+    const second = await refreshWith(cookiePair(first));
+    expect(second.status).toBe(200);
+  });
+
+  it("is not shadowed by another app's refreshToken cookie on the same host", async () => {
+    const signedIn = await login();
+    // What Chrome sent on localhost: a foreign cookie with the generic name
+    // (signed with another secret) ahead of ours.
+    const foreign = jwt.sign({ userId: 'someone-else' }, 'another-apps-secret');
+    const res = await refreshWith(
+      `refreshToken=${foreign}; other=1; ${cookiePair(signedIn)}; token=${foreign}`,
+    );
+    expect(res.status).toBe(200);
+    expect(claimsOf(res.body.data.accessToken).userId).toBe(USER_ID);
+  });
+
+  it('the foreign cookie alone is refused', async () => {
+    const foreign = jwt.sign({ userId: USER_ID }, 'another-apps-secret');
+    const res = await refreshWith(`refreshToken=${foreign}`);
+    expect(res.status).toBe(401);
+  });
+});

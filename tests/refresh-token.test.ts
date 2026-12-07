@@ -125,7 +125,7 @@ describe('POST /auth/refresh-token', () => {
 // A dashboard reload restores the session from the refresh cookie alone, so the
 // cookie must be storable and sendable by a browser on another origin.
 describe('refresh cookie for a cross-origin dashboard', () => {
-  const { refreshCookieOptions } = require('@app/modules/auth/auth.cookies');
+  const { refreshCookieOptions, refreshCookieName } = require('@app/modules/auth/auth.cookies');
   const ORIGIN = 'http://localhost:5071';
 
   beforeEach(() => {
@@ -160,7 +160,9 @@ describe('refresh cookie for a cross-origin dashboard', () => {
     expect(first.headers['access-control-allow-origin']).toBe(ORIGIN);
 
     const cookies = ([] as string[]).concat(first.headers['set-cookie'] || []);
-    const refreshCookie = cookies.find(c => c.startsWith('refreshToken='))!;
+    const refreshCookie = cookies.find(c => c.startsWith('borla_refreshToken='))!;
+    // one cookie only, under the app's own name
+    expect(cookies).toHaveLength(1);
     expect(refreshCookie).toBeDefined();
     expect(refreshCookie).toMatch(/HttpOnly/i);
     expect(refreshCookie).toMatch(/Path=\//);
@@ -168,8 +170,13 @@ describe('refresh cookie for a cross-origin dashboard', () => {
     // http (dev/test): a Secure cookie would never be stored.
     expect(refreshCookie).not.toMatch(/Secure/i);
     expect(refreshCookie.split(';')[0]).toBe(
-      `refreshToken=${first.body.data.refreshToken}`,
+      `borla_refreshToken=${first.body.data.refreshToken}`,
     );
+  });
+
+  it('uses its own cookie name, __Host- prefixed in production', () => {
+    expect(refreshCookieName('development')).toBe('borla_refreshToken');
+    expect(refreshCookieName('production')).toBe('__Host-borla_refreshToken');
   });
 
   it('sets no cookie on a refused refresh', async () => {

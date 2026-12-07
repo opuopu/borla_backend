@@ -4,7 +4,11 @@ import { authServices, FORGOT_PASSWORD_MESSAGE } from './auth.service';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { disconnectUser } from '../../utils/socket';
-import { clearRefreshCookies, setRefreshCookies } from './auth.cookies';
+import {
+  clearRefreshCookies,
+  readRefreshCookie,
+  setRefreshCookies,
+} from './auth.cookies';
 
 // signup
 const signup = catchAsync(async (req: Request, res: Response) => {
@@ -164,7 +168,7 @@ const resetPassword = catchAsync(async (req: Request, res: Response) => {
 const refreshToken = catchAsync(async (req: Request, res: Response) => {
   // MA-0r: cookie (dashboard) first, then the JSON body (mobile app).
   const refreshToken: string | undefined =
-    req.cookies?.refreshToken || req.body?.refreshToken;
+    readRefreshCookie(req) || req.body?.refreshToken;
   const result = await authServices.refreshToken(refreshToken);
   // The old token is dead now, so the cookies must carry the new one. A grace
   // answer (second tab, no rotation) has no refreshToken and leaves them alone.
@@ -186,7 +190,7 @@ const logout = catchAsync(async (req: Request, res: Response) => {
   const userId = String(req.user?.userId || '');
   await authServices.logout(
     userId,
-    req.cookies?.refreshToken || req.body?.refreshToken,
+    readRefreshCookie(req) || req.body?.refreshToken,
   );
   disconnectUser(userId, 'logout');
   clearRefreshCookies(res);
