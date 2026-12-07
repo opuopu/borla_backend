@@ -2,9 +2,11 @@
 // (push, SMS, email); there is no discount, code, bonus or reward here.
 //
 // Chain: Growth prepares -> Operations (capacity) and CX Supervisor (wording)
-// -> Finance Analyst -> Finance Approver -> Founder or deputy activates through
-// the approvals module (type `growth.campaign`). Nobody signs for their own
-// campaign and nobody signs two steps of one campaign.
+// -> Founder or a designated deputy activates through the approvals module
+// (type `growth.campaign`). The Finance Analyst and Finance Approver steps
+// apply only to a campaign that carries spend (`spendOnly`); a message-only
+// campaign has none, so it skips them. Nobody signs for their own campaign
+// and nobody signs two steps of one campaign.
 
 export const CAMPAIGN_STATUS = {
   DRAFT: 'draft',
@@ -41,17 +43,30 @@ export const DELIVERY_STATUS = {
 } as const;
 
 export type ReviewStepKey = 'operations' | 'cx_wording' | 'finance_analyst' | 'finance_approver';
-export type ReviewStep = { key: ReviewStepKey; label: string; permission: string; after?: ReviewStepKey };
+export type ReviewStep = {
+  key: ReviewStepKey;
+  label: string;
+  permission: string;
+  after?: ReviewStepKey;
+  /** Needed only when the campaign carries spend. */
+  spendOnly?: boolean;
+};
 
 export const REVIEW_STEPS: ReviewStep[] = [
   { key: 'operations', label: 'Operations: rider supply and zone capacity', permission: 'growth.campaignCapacity:do' },
   { key: 'cx_wording', label: 'CX Supervisor: customer wording', permission: 'growth.campaignWording:do' },
-  { key: 'finance_analyst', label: 'Finance Analyst: contribution and funding', permission: 'growth.campaignFinance:prepare' },
+  {
+    key: 'finance_analyst',
+    label: 'Finance Analyst: contribution and funding',
+    permission: 'growth.campaignFinance:prepare',
+    spendOnly: true,
+  },
   {
     key: 'finance_approver',
     label: 'Finance Approver: financial rules',
     permission: 'growth.campaignFinance:approve',
     after: 'finance_analyst',
+    spendOnly: true,
   },
 ];
 
@@ -73,7 +88,17 @@ export type CampaignLike = {
   approvedById: string | null;
   approvedAt: Date | null;
   endAt: Date | null;
+  /** Campaign spend in pesewas. Absent or 0 = message-only (every release 1 campaign). */
+  budgetPesewas?: number | null;
 };
+
+type SpendLike = Pick<CampaignLike, 'budgetPesewas'>;
+
+export const hasSpend = (campaign: SpendLike) => (campaign.budgetPesewas ?? 0) > 0;
+
+/** The review steps this campaign needs: the finance steps only when it carries spend. */
+export const requiredSteps = (campaign: SpendLike): ReviewStep[] =>
+  hasSpend(campaign) ? REVIEW_STEPS : REVIEW_STEPS.filter(s => !s.spendOnly);
 
 export const reviewsOf = (campaign: Pick<CampaignLike, 'reviews'>): ReviewEntry[] =>
   (campaign.reviews ?? []) as ReviewEntry[];
@@ -81,9 +106,9 @@ export const reviewsOf = (campaign: Pick<CampaignLike, 'reviews'>): ReviewEntry[
 const signedSteps = (campaign: Pick<CampaignLike, 'reviews'>) =>
   new Set(reviewsOf(campaign).filter(r => r.decision === 'approve').map(r => r.step));
 
-export const allStepsSigned = (campaign: Pick<CampaignLike, 'reviews'>) => {
+export const allStepsSigned = (campaign: Pick<CampaignLike, 'reviews' | 'budgetPesewas'>) => {
   const signed = signedSteps(campaign);
-  return REVIEW_STEPS.every(s => signed.has(s.key));
+  return requiredSteps(campaign).every(s => signed.has(s.key));
 };
 
 /** Why this person cannot sign this step now, or null when they can. */
@@ -94,6 +119,7 @@ export const signBlockReason = (
 ): string | null => {
   const step = REVIEW_STEPS.find(s => s.key === stepKey);
   if (!step) return 'Unknown review step';
+  if (step.spendOnly && !hasSpend(campaign)) return 'This step applies only to a campaign that carries spend';
   if (campaign.status !== CAMPAIGN_STATUS.REVIEW) return 'The campaign is not in review';
   if (campaign.approvalRequestId) return 'Activation was already requested for this campaign';
   if (!actor.permissions.has(step.permission)) return 'You cannot sign this review step';
@@ -119,7 +145,7 @@ export type ApprovalLike = {
   checkerId: string | null;
 };
 
-/** Why the Founder's approval may not activate the campaign, or null when it may. */
+/** Why the approval (Founder or designated deputy) may not activate the campaign, or null when it may. */
 export const activationBlockReason = (campaign: CampaignLike, requestId: string, approverId: string): string | null => {
   if (campaign.status !== CAMPAIGN_STATUS.REVIEW) return 'The campaign is not in review';
   if (campaign.approvalRequestId !== requestId) return 'This approval request is not the current one for the campaign';

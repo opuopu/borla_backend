@@ -18,7 +18,7 @@ import {
   CampaignAction,
   CampaignChannel,
   CampaignLike,
-  REVIEW_STEPS,
+  requiredSteps,
   ReviewEntry,
   reviewsOf,
   signBlockReason,
@@ -238,11 +238,11 @@ const review = async (
   return get(id, actor, access);
 };
 
-/** After every step is signed, Growth asks the Founder or a deputy to activate (approvals module). */
+/** After every required step is signed, Growth asks the Founder or a deputy to activate (approvals module). */
 const requestActivation = async (id: string, reason: string, actor: Actor, access: Access) => {
   const campaign = await findOrThrow(id, access);
   if (campaign.status !== CAMPAIGN_STATUS.REVIEW) throw new AppError(httpStatus.CONFLICT, 'The campaign is not in review');
-  if (!allStepsSigned(campaign)) throw new AppError(httpStatus.CONFLICT, 'Every review step must be signed first');
+  if (!allStepsSigned(campaign)) throw new AppError(httpStatus.CONFLICT, 'Every required review step must be signed first');
   let previous: string | null = null;
   if (campaign.approvalRequestId) {
     const old = await prisma.approvalRequest.findUnique({ where: { id: campaign.approvalRequestId } });
@@ -411,7 +411,7 @@ const get = async (id: string, actor: Actor, access: Access) => {
     segment,
     preparedByName: preparer?.name ?? null,
     approval,
-    steps: REVIEW_STEPS.map(s => {
+    steps: requiredSteps(campaign as CampaignLike).map(s => {
       const signed = reviews.find(r => r.step === s.key && r.decision === 'approve') ?? null;
       const blocked = signBlockReason(campaign as CampaignLike, s.key, me);
       return { key: s.key, label: s.label, signed, canSign: !blocked, blockedReason: signed ? null : blocked };

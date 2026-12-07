@@ -11,6 +11,7 @@ import {
   ApprovalType,
   ApprovalTypeDef,
   EXECUTION_CLAIM_STALE_MS,
+  holdsCheckerOf,
   isApprovalType,
 } from './approval.types';
 
@@ -100,7 +101,7 @@ export const assertCanApprove = (
     storedFounderRequired ??
     (def.founderAlways ||
       (def.thresholdApplies && (request.amountPesewas ?? 0) > thresholdPesewas));
-  const holdsChecker = access.permissions.has(def.checkerPermission);
+  const holdsChecker = holdsCheckerOf(def, access);
   if (founderRequired) {
     if (!access.isFounder && !access.isFounderDeputy) {
       throw new AppError(
@@ -213,7 +214,7 @@ const visibleTypes = (access: Access): string[] =>
     const resource = d.checkerPermission.split(':')[0];
     return (
       access.permissions.has(d.makerPermission) ||
-      access.permissions.has(d.checkerPermission) ||
+      holdsCheckerOf(d, access) ||
       access.permissions.has(`${resource}:view`)
     );
   });
@@ -273,7 +274,7 @@ const decide = async (
     if (request.makerId === access.userId) {
       throw new AppError(httpStatus.FORBIDDEN, 'Use cancel for your own request');
     }
-    if (!access.permissions.has(def.checkerPermission)) {
+    if (!holdsCheckerOf(def, access)) {
       throw new AppError(httpStatus.FORBIDDEN, 'You cannot decide this type');
     }
     assertNotOriginalDecider(request, access);
@@ -405,7 +406,7 @@ const executeRequest = async (id: string, actor: Actor, access: Access) => {
 
 const retryExecution = async (id: string, actor: Actor, access: Access) => {
   const request = await findOrThrow(id);
-  if (!access.permissions.has(typeDef(request.type).checkerPermission)) {
+  if (!holdsCheckerOf(typeDef(request.type), access)) {
     throw new AppError(httpStatus.FORBIDDEN, 'You cannot execute this type');
   }
   // Same eligibility as an approver: not the maker, Founder-required amounts,
@@ -419,7 +420,7 @@ const listTypes = (access: Access) =>
     key,
     ...APPROVAL_TYPES[key],
     canPrepare: access.permissions.has(APPROVAL_TYPES[key].makerPermission),
-    canApprove: access.permissions.has(APPROVAL_TYPES[key].checkerPermission),
+    canApprove: holdsCheckerOf(APPROVAL_TYPES[key], access),
   }));
 
 export const approvalServices = {

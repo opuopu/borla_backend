@@ -12,10 +12,13 @@ import {
   activationBlockReason,
   ApprovalLike,
   CampaignLike,
+  allStepsSigned,
+  requiredSteps,
   REVIEW_STEPS,
   sendBlockReason,
   signBlockReason,
 } from '../src/app/modules/growth/campaign.rules';
+import { APPROVAL_TYPES, holdsCheckerOf } from '../src/app/modules/approvals/approval.types';
 import { decideDelivery } from '../src/app/modules/growth/campaign.send';
 
 jest.mock('@app/shared/prisma', () => ({ __esModule: true, default: {} }));
@@ -105,7 +108,10 @@ describe('segment rules', () => {
 
 const signed = (step: string, byId: string) => ({ step, decision: 'approve', byId, at: NOW.toISOString() });
 const fullReviews = [signed('operations', 'ops'), signed('cx_wording', 'cx'), signed('finance_analyst', 'fan'), signed('finance_approver', 'fap')];
+const messageReviews = fullReviews.slice(0, 2);
+// The existing chain tests use a spend campaign (all four steps); message-only is tested apart.
 const campaign = (over: Partial<CampaignLike> = {}): CampaignLike => ({
+  budgetPesewas: 50_000,
   id: 'c1',
   status: 'review',
   preparedById: 'growth',
@@ -168,6 +174,62 @@ describe('campaign review chain: no self-approval', () => {
     expect(activationBlockReason(campaign({ status: 'draft', reviews: fullReviews, approvalRequestId: 'a1' }), 'a1', 'founder')).toBe(
       'The campaign is not in review',
     );
+  });
+});
+
+describe('message-only campaign (no spend): finance steps do not apply', () => {
+  const noSpend = (over: Partial<CampaignLike> = {}) => campaign({ budgetPesewas: undefined, ...over });
+
+  it('marks only the finance steps as spend-only', () => {
+    expect(REVIEW_STEPS.filter(s => s.spendOnly).map(s => s.key)).toEqual(['finance_analyst', 'finance_approver']);
+    expect(requiredSteps(noSpend()).map(s => s.key)).toEqual(['operations', 'cx_wording']);
+    expect(requiredSteps(noSpend({ budgetPesewas: 0 })).map(s => s.key)).toEqual(['operations', 'cx_wording']);
+    expect(requiredSteps(campaign()).map(s => s.key)).toEqual(REVIEW_STEPS.map(s => s.key));
+  });
+
+  it('activates and sends with Operations and CX signed, without the finance steps', () => {
+    for (const budgetPesewas of [undefined, null, 0]) {
+      const ready = noSpend({ budgetPesewas, reviews: messageReviews, approvalRequestId: 'a1' });
+      expect(allStepsSigned(ready)).toBe(true);
+      expect(activationBlockReason(ready, 'a1', 'founder')).toBeNull();
+      const live = { ...ready, status: 'live', approvedById: 'founder', approvedAt: NOW };
+      expect(sendBlockReason(live, approval(), NOW)).toBeNull();
+    }
+  });
+
+  it('still needs both Operations and CX, and keeps no self-approval', () => {
+    const half = noSpend({ reviews: messageReviews.slice(0, 1), approvalRequestId: 'a1' });
+    expect(activationBlockReason(half, 'a1', 'founder')).toBe('Not every review step is signed');
+    const ready = noSpend({ reviews: messageReviews, approvalRequestId: 'a1' });
+    expect(activationBlockReason(ready, 'a1', 'growth')).toBe('You cannot activate a campaign you prepared');
+    expect(activationBlockReason(ready, 'a1', 'ops')).toBe('You cannot activate a campaign you reviewed');
+    expect(signBlockReason(noSpend(), 'operations', { userId: 'growth', permissions: everything })).toBe(
+      'You cannot review a campaign you prepared',
+    );
+  });
+
+  it('refuses a finance sign-off on a campaign without spend', () => {
+    expect(signBlockReason(noSpend(), 'finance_analyst', { userId: 'fan', permissions: everything })).toMatch(/carries spend/);
+  });
+
+  it('a spend campaign still needs the finance steps to activate and to send', () => {
+    const spend = campaign({ budgetPesewas: 1, reviews: messageReviews, approvalRequestId: 'a1' });
+    expect(allStepsSigned(spend)).toBe(false);
+    expect(activationBlockReason(spend, 'a1', 'founder')).toBe('Not every review step is signed');
+    const live = { ...spend, status: 'live', approvedById: 'founder', approvedAt: NOW };
+    expect(sendBlockReason(live, approval(), NOW)).toBe('reviews_incomplete');
+    expect(activationBlockReason({ ...spend, reviews: fullReviews }, 'a1', 'founder')).toBeNull();
+  });
+
+  it('activation checker: the approve permission or a designated deputy, nobody else', () => {
+    const def = APPROVAL_TYPES['growth.campaign'];
+    const none = new Set<string>();
+    expect(holdsCheckerOf(def, { permissions: new Set(['growth.campaigns:approve']), isFounderDeputy: false })).toBe(true);
+    expect(holdsCheckerOf(def, { permissions: none, isFounderDeputy: true })).toBe(true);
+    expect(holdsCheckerOf(def, { permissions: new Set(['growth.campaigns:prepare']), isFounderDeputy: false })).toBe(false);
+    // The deputy route is per type: other types still need their checker permission.
+    expect(holdsCheckerOf(APPROVAL_TYPES['growth.reward_budget'], { permissions: none, isFounderDeputy: true })).toBe(false);
+    expect(holdsCheckerOf(APPROVAL_TYPES['refund.manual'], { permissions: none, isFounderDeputy: true })).toBe(false);
   });
 });
 
