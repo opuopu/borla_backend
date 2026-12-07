@@ -1536,8 +1536,6 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     // AP-15f (CD-124): department SLA minutes are operational targets, no money effect.
     key.startsWith('sla.department.') ||
     key.startsWith('app.') ||
-    // BO-2: campaign frequency limit, no money effect (campaigns are message-only).
-    key.startsWith('growth.') ||
     // P1-MON-HUB: log-only callback source list, no money effect.
     key.startsWith('hubtel.') ||
     key.startsWith('hazard.')
