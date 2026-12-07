@@ -42,6 +42,7 @@ import { supportCaseRoutes } from '@app/modules/supportCases/supportCase.route';
 import { supportInboxRoutes } from '@app/modules/supportCases/support.route';
 import { knowledgeBaseRoutes } from '@app/modules/knowledgeBase/knowledgeBase.route';
 import { growthRoutes } from '@app/modules/growth/growth.route';
+import { growthCampaignRoutes, growthSegmentRoutes } from '@app/modules/growth/segmentCampaign.route';
 import { consentRoutes } from '@app/modules/consents/consent.route';
 import { riskRoutes } from '@app/modules/risk/risk.route';
 import { deviceRoutes } from '@app/modules/devices/device.route';
@@ -78,6 +79,9 @@ const moduleRoutes = [
   { path: '/support', route: supportInboxRoutes },
   { path: '/knowledge-base', route: knowledgeBaseRoutes },
   // BO-3: retention analytics and the Business Development register.
+  // BO-2: segments and campaigns (mounted before /growth so their paths win).
+  { path: '/growth/segments', route: growthSegmentRoutes },
+  { path: '/growth/campaigns', route: growthCampaignRoutes },
   { path: '/growth', route: growthRoutes },
   { path: '/consents', route: consentRoutes },
   { path: '/risk', route: riskRoutes },
