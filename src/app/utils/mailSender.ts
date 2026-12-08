@@ -6,7 +6,10 @@ export const sendEmail = async (to: string, subject: string, html: string, from?
   const transporter = nodemailer.createTransport({
     host: 'smtp.gmail.com.',
     port: 587,
-    secure: config.NODE_ENV === 'production',
+    // Port 587 starts plain and upgrades with STARTTLS; `secure: true` is only for port 465.
+    // Tying it to NODE_ENV broke every email (OTP, reset) in production.
+    secure: false,
+    requireTLS: true,
     auth: {
       // TODO: replace `user` and `pass` values from <https://forwardemail.net>
       user: config.nodemailer_host_email,
