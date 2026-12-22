@@ -268,8 +268,11 @@ export const balanceOf = async (ref: AccountRef, db: Tx | typeof prisma = prisma
 };
 
 /** The three rider balances shown separately (payments-and-wallet.md, 6). */
-export const riderWalletSummary = async (riderId: string) => {
-  const b = await getBalances('rider', riderId);
+export const riderWalletSummary = async (riderId: string) =>
+  summariseRiderBalances(await getBalances('rider', riderId));
+
+/** Balances by account code -> the named rider wallet figures (shared with the rider list). */
+export const summariseRiderBalances = (b: Record<string, number>) => {
   const v = (def: AccountDef) => b[def.code] ?? 0;
   return {
     currency: DEFAULT_CURRENCY,

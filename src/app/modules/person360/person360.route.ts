@@ -5,6 +5,7 @@ import sendResponse from '../../utils/sendResponse';
 import { getAccess, requirePermission } from '../access/access.middleware';
 import { person360Services } from './person360.service';
 import { REVEAL_KEYS, VIEW_KEYS } from './person360.masking';
+import { COACHING_KEY, coachingNoteZodSchema } from './person360.coaching';
 import validateRequest from '../../middleware/validateRequest';
 import { z } from 'zod';
 
@@ -53,6 +54,17 @@ riderRouter.get(
 );
 
 riderRouter.post('/:id/reveal-phone', ...revealRoute(true));
+
+// AP-16b: coaching notes (read through the Rider 360; no edit or delete).
+riderRouter.post(
+  '/:id/coaching-notes',
+  requirePermission(COACHING_KEY),
+  validateRequest(coachingNoteZodSchema),
+  catchAsync(async (req, res) => {
+    const data = await person360Services.addCoachingNote(String(req.params.id), req.body, ctxOf(req, res));
+    sendResponse(res, { statusCode: httpStatus.CREATED, success: true, message: 'Coaching note added', data });
+  }),
+);
 
 // P2-CX-2 (CD-85): reveal handlers mounted on the users, rider verification and
 // bookings routers (POST /:id/reveal-phone). Same reason rule, limit and audit.

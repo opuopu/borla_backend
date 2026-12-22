@@ -17,6 +17,7 @@ import { PAYOUT_CHANNELS, payoutServices } from '../wallets/payout.service';
 import { settingsServices } from '../settings/settings.service';
 import { getAccess } from '../access/access.middleware';
 import { executeLegacyApproval, legacyBalanceServices } from './legacy.service';
+import { listRiderWallets } from './ledger.riders';
 
 // P1-MON-2 / CD-15 / CD-55: approval executors. Corrections are reversals
 // (a replacement posting, if needed, is a separate request); write-offs need
@@ -162,6 +163,37 @@ router.get(
       runs: await payoutServices.listRuns(),
     }),
   ),
+);
+
+/** AP-17b: every rider with their wallet balances (read-only, zone-scoped). */
+router.get(
+  '/riders',
+  VIEW,
+  validateRequest(
+    z.object({
+      query: z
+        .object({
+          search: z.string().max(100).optional(),
+          zoneId: objectId.optional(),
+          page: z.coerce.number().int().min(1).max(10_000).optional(),
+          limit: z.coerce.number().int().min(1).max(100).optional(),
+        })
+        .passthrough(),
+    }),
+  ),
+  catchAsync(async (req: Request, res: Response) => {
+    const q = req.query as Record<string, string | undefined>;
+    const r = await listRiderWallets(
+      {
+        search: q.search,
+        zoneId: q.zoneId,
+        page: Number(q.page ?? 1),
+        limit: Number(q.limit ?? 20),
+      },
+      res.locals.access,
+    );
+    ok(res, 'Rider wallets retrieved successfully', r.items, r.meta);
+  }),
 );
 
 router.get(

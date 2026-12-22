@@ -10,6 +10,8 @@ import { getRiderState } from '../dispatch/dispatch.service';
 import { canSeeContact, canSeeMoney, contactOf, moneyOf } from './person360.masking';
 import { revealPhone } from './person360.reveal';
 import { consentServices } from '../consents/consent.service';
+import { riderShiftSummary } from '../riders/rider.shift';
+import { coachingNotes, TCoachingInput } from './person360.coaching';
 
 // P2-CX-1: read-only Customer 360 and Rider 360. Every query is bounded (last
 // 20 jobs, counts through groupBy/count, 30-day earnings window).
@@ -267,7 +269,7 @@ const getRider360 = async (id: string, ctx: Ctx) => {
   };
 
   const [state, statusGroups, jobs, docs, earnings, wallet, offerGroups, dispatchCounts,
-    trips, tripGroups, ratings, cases, risk, devices] = await Promise.all([
+    trips, tripGroups, ratings, cases, risk, devices, shifts, coaching] = await Promise.all([
     getRiderState(id),
     prisma.booking.groupBy({ by: ['status'], where: { riderId: id }, _count: { _all: true } }),
     recentJobs(access, { riderId: id }),
@@ -294,6 +296,8 @@ const getRider360 = async (id: string, ctx: Ctx) => {
     casesSection(access, id),
     riskSection(access, 'rider', id),
     prisma.deviceHistory.count({ where: { userId: id } }),
+    riderShiftSummary(id),
+    coachingNotes(id),
   ]);
 
   const offers = countBy(offerGroups, 'status');
@@ -336,7 +340,45 @@ const getRider360 = async (id: string, ctx: Ctx) => {
     cases,
     risk,
     devices: { count: devices },
+    shifts,
+    coaching,
   };
+};
+
+// AP-16b: append-only coaching note; the audit row carries no note text.
+const addCoachingNote = async (riderId: string, input: TCoachingInput, ctx: Ctx) => {
+  const user = await prisma.user.findFirst({
+    where: { id: riderId, isDeleted: false, role: 'rider' },
+    select: { id: true, zoneId: true },
+  });
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
+  await assertInScope(ctx.access, user, true);
+  const followUpAt = input.followUpAt ? new Date(input.followUpAt) : null;
+  return prisma.$transaction(async tx => {
+    const row = await tx.riderCoachingNote.create({
+      data: {
+        riderId: user.id,
+        staffId: ctx.access.userId,
+        category: input.category,
+        note: input.note.trim(),
+        followUpAt,
+      },
+    });
+    await audit.record(
+      {
+        actorId: ctx.access.userId,
+        actorRole: ctx.access.role,
+        actorProfiles: ctx.access.profiles,
+        action: 'rider.coaching_note_added',
+        entityType: 'user',
+        entityId: user.id,
+        after: { noteId: row.id, category: row.category, followUpAt },
+        ip: ctx.ip ?? null,
+      },
+      tx,
+    );
+    return row;
+  });
 };
 
 // P2-SUP-8 (CD-85): one number, with a reason, for staff who may open this person.
@@ -407,6 +449,7 @@ const revealBookingPhone = async (
 export const person360Services = {
   getCustomer360,
   getRider360,
+  addCoachingNote,
   revealPersonPhone,
   revealUserPhone,
   revealBookingPhone,
