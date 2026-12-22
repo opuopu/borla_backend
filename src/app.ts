@@ -6,6 +6,7 @@ import globalErrorHandler from './app/middleware/globalErrorhandler';
 import notFound from './app/middleware/notfound';
 import maskStaffPhones from './app/middleware/maskStaffPhones';
 import { paymentPagesRoutes } from '@app/modules/payments/payment.pages.route';
+import { referralLandingRoutes } from '@app/modules/referrals/referral.landing';
 import config from './app/config';
 import { protectUploads } from './app/utils/signedFiles';
 import { uploadHeaders } from './app/utils/uploadHeaders';
@@ -65,6 +66,8 @@ app.get('/', (req: Request, res: Response) => {
 });
 
 app.use('/', paymentPagesRoutes);
+// MA-REF-LINK: public invite page `/r/:code`.
+app.use('/', referralLandingRoutes);
 
 app.use(globalErrorHandler);
 
