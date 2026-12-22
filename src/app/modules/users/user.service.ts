@@ -18,6 +18,7 @@ import {
 import { getS3KeyFromUrl, generatePresignedUrl } from '../../utils/s3';
 import { disconnectUser } from '../../utils/socket';
 import { getRiderVehicleLimits } from '../dispatch/dispatch.service';
+import { closeRiderShift, openRiderShift } from '../riders/rider.shift';
 import { softDeleteIfClear } from './user.deletion';
 import { deviceService } from '../devices/device.service';
 import { SAFE_USER_OMIT, SAFE_VERIFICATION_OMIT } from '../../utils/safeUser';
@@ -443,6 +444,12 @@ const toggleUserStatus = async (userId: string) => {
       onlineStatus: true,
     },
   });
+
+  if (user.role === 'rider') {
+    // AP-16b: shift record (never throws).
+    if (newStatus === 'online') await openRiderShift(userId);
+    else await closeRiderShift(userId, 'offline');
+  }
 
   return result;
 };

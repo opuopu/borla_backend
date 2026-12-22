@@ -667,6 +667,48 @@ export const SETTINGS = {
   // P1-DSP-5: capacity by weight and volume per vehicle type (CD-49). A rider
   // without a vehicle type uses dispatch.vehicleCapacityBags and the default
   // weight/volume below. All values are provisional until Operations confirms.
+  // AP-16a (BB-04): Rider and zone command figures. Display only; dispatch does
+  // not read them. All provisional until Operations confirms.
+  'operations.command.jobsPerRiderPerHour': {
+    description: 'Jobs one rider can serve in an hour, used for the recruitment target (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(20),
+    default: 2,
+    source: 'AP-16a (provisional)',
+  },
+  'operations.command.forecastHours': {
+    description: 'Hours ahead covered by predicted demand (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(12),
+    default: 3,
+    source: 'AP-16a (provisional)',
+  },
+  'operations.command.demandHistoryWeeks': {
+    description: 'Past weeks averaged for predicted demand, same weekday and hour (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(12),
+    default: 4,
+    source: 'AP-16a (provisional)',
+  },
+  'operations.command.activeRiderDays': {
+    description: 'A rider who accepted a job within this many days counts as active for recruitment (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(31),
+    default: 7,
+    source: 'AP-16a (provisional)',
+  },
+  'operations.command.heatmapDays': {
+    description: 'Default days of pickups shown on the demand and response heatmaps (provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(31),
+    default: 7,
+    source: 'AP-16a (provisional)',
+  },
   'dispatch.bagVolumeLitres': {
     description: 'Planning volume of one standard bag; nominal planning figure (provisional)',
     unit: 'count',
@@ -1517,6 +1559,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
   }
   if (
     key.startsWith('dispatch.') ||
+    // AP-16a: command screen display figures, no money effect.
+    key.startsWith('operations.') ||
     // MA-5e2: scheduled pickup windows (no money effect).
     key.startsWith('booking.schedule.') ||
     key.startsWith('cancellation.') ||

@@ -17,6 +17,7 @@ import {
   sweepOfflineRiders,
   touchRiderPresence,
 } from './presence';
+import { closeRiderShift, resumeRiderShift } from '../modules/riders/rider.shift';
 import {
   LOCATION_LIMITS,
   RiderLocationTracker,
@@ -208,6 +209,7 @@ export const markRiderOffline = async (userId: string) => {
       },
       select: { id: true },
     });
+    await closeRiderShift(userId, 'disconnected'); // AP-16b (never throws)
     if (io) {
       emitToTargets(io, REALTIME_MONITOR_ADMINS_ROOM, 'realtime:rider:offline', {
         id: userId,
@@ -518,6 +520,7 @@ export const initializeSocket = (
       if (socketRole === 'rider') {
         cancelRiderOffline(userId); // K27 (in-memory fallback)
         touchPresence(userId);
+        void resumeRiderShift(userId); // AP-16b
         // Keeps the rider online while this socket is open (idle riders too).
         const touch = setInterval(() => touchPresence(userId), PRESENCE.TOUCH_EVERY_MS);
         touch.unref?.();

@@ -1,5 +1,6 @@
 import httpStatus from 'http-status';
 import { OFFER_WITHDRAWN_REASON, withdrawOffersOfBlockedRider } from './dispatch.withdraw';
+import { closeRiderShift, openRiderShift } from '../riders/rider.shift';
 import { moneyPostings, bookingPricePesewas } from '../ledger/ledger.postings';
 import { percentOf } from '../../utils/money';
 import prisma from '../../shared/prisma';
@@ -765,6 +766,26 @@ export const getRiderVehicleLimits = async (vehicleType: string | null | undefin
 };
 
 /** State view of one rider (rider app, Operations). */
+/**
+ * AP-16a (BB-04): read-only fleet snapshot for the Rider and zone command
+ * screen. Same rider row and context as dispatch, so states cannot differ.
+ */
+export const getFleetSnapshot = async (take: number) => {
+  const riders = await prisma.user.findMany({
+    where: { role: 'rider', isDeleted: false },
+    select: riderSelect,
+    orderBy: { id: 'desc' },
+    take,
+  });
+  const ids = riders.map(r => r.id);
+  const [ctx, live] = await Promise.all([loadContext(ids), loadFreshLocations(ids)]);
+  return riders.map(rider => ({
+    rider,
+    derived: deriveRiderState(rider, ctx),
+    point: live?.get(rider.id) ?? coordinatesOf(rider.location),
+  }));
+};
+
 export const getRiderState = async (riderId: string) => {
   const rider = await prisma.user.findFirst({
     where: { id: riderId, role: 'rider' },
@@ -842,6 +863,9 @@ export const setRiderAvailability = async (
   if (updated.count !== 1) {
     throw new AppError(httpStatus.NOT_FOUND, 'Rider not found');
   }
+  // AP-16b: shift record (never throws).
+  if (availability === 'offline') await closeRiderShift(riderId, 'offline');
+  else await openRiderShift(riderId);
   // E2E-89: pausing ends a live offer at once (cancelled, not a decline) and the job is searched again.
   if (availability === 'paused') {
     await withdrawOffersOfBlockedRider(riderId, OFFER_WITHDRAWN_REASON.paused);

@@ -2394,3 +2394,35 @@ model BdOpportunity {
   @@index([ownerId, stage])
   @@map("bd_opportunities")
 }
+
+// AP-16b (BB-04): rider shifts (provisional: online and available or paused,
+// ends offline). `openKey` = riderId while open (one open shift per rider),
+// `ended:<id>` afterwards.
+model RiderShift {
+  id        String    @id @default(auto()) @map("_id") @db.ObjectId
+  openKey   String    @unique
+  riderId   String    @db.ObjectId
+  startedAt DateTime
+  endedAt   DateTime?
+  endReason String? // offline, disconnected, risk_restricted, risk_frozen
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([riderId, startedAt])
+  @@index([riderId, endedAt])
+  @@map("rider_shifts")
+}
+
+// AP-16b (BB-04): coaching notes on a rider, append-only.
+model RiderCoachingNote {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  riderId    String    @db.ObjectId
+  staffId    String    @db.ObjectId
+  category   String
+  note       String
+  followUpAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([riderId, createdAt])
+  @@map("rider_coaching_notes")
+}

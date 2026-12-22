@@ -3,6 +3,7 @@ import { operationsControllers } from './operations.controller';
 import validateRequest from 'app/middleware/validateRequest';
 import { operationsValidations } from './operations.validation';
 import auth from 'app/middleware/auth';
+import { commandRangeZodSchema, operationsCommandControllers } from './operations.command';
 
 const router = Router();
 
@@ -41,6 +42,27 @@ router.get(
   auth('admin', 'super_admin'),
   validateRequest(operationsValidations.dashboardQueryZodSchema),
   operationsControllers.getZoneHealth,
+);
+
+// AP-16a (BB-04): Rider and zone command, read only
+router.get(
+  '/command/riders',
+  auth('admin', 'super_admin'),
+  operationsCommandControllers.getRiders,
+);
+
+router.get(
+  '/command/zones',
+  auth('admin', 'super_admin'),
+  validateRequest(commandRangeZodSchema),
+  operationsCommandControllers.getZones,
+);
+
+router.get(
+  '/command/heatmap',
+  auth('admin', 'super_admin'),
+  validateRequest(commandRangeZodSchema),
+  operationsCommandControllers.getHeatmap,
 );
 
 // Pickup success rate by zone
