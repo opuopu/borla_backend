@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <% if (redirectTo) { %><meta http-equiv="refresh" content="<%= redirectSeconds %>;url=<%= redirectTo %>" /><% } %>
+    <title>Invitation | Borla Borla</title>
+    <style>
+      :root { --ink: #14201a; --muted: #5e665f; --line: #e2dfd5; --bg: #fff8e8; --card: #ffffff; --accent: #f2b705; --soft: #fcefc4; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; line-height: 1.5; }
+      main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 24px; padding: 32px 24px; text-align: center; }
+      h1 { margin: 0 0 8px; font-size: 22px; }
+      p { margin: 0 0 12px; color: var(--muted); font-size: 15px; }
+      .code { margin: 16px 0; padding: 14px; border-radius: 16px; background: var(--soft); color: var(--ink); font-size: 24px; font-weight: 700; letter-spacing: 2px; word-break: break-all; }
+      a.button { display: block; margin-top: 12px; padding: 14px 16px; border-radius: 14px; background: var(--accent); color: var(--ink); font-weight: 600; text-decoration: none; }
+      a.secondary { background: var(--card); border: 1px solid var(--line); }
+      .hint { margin-top: 14px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <% if (code) { %>
+        <h1>You are invited to Borla Borla</h1>
+        <p>Use this referral code when you sign up.</p>
+        <div class="code"><%= code %></div>
+        <% if (playLink) { %><a class="button" href="<%= playLink %>">Get it on Google Play</a><% } %>
+        <% if (appStoreLink) { %><a class="button" href="<%= appStoreLink %>">Download on the App Store</a><% } %>
+        <% if (!playLink && !appStoreLink) { %><p>The iPhone app is not in the App Store yet. Keep this code for when you sign up.</p><% } %>
+        <a class="button secondary" href="<%= appLink %>">Open in app</a>
+        <p class="hint">Already installed it? Tap "Open in app" and the code is filled in for you.</p>
+      <% } else { %>
+        <h1>This invitation link is not valid</h1>
+        <p>Ask your friend to share their link again.</p>
+      <% } %>
+    </main>
+  </body>
+</html>

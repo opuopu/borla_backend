@@ -26,6 +26,8 @@ export default {
   // E2E-7 (optional): URL scheme of the mobile app for the "Return to the app"
   // link on the payment return pages. Default `borlaborla`.
   app_deep_link_scheme: process.env.APP_DEEP_LINK_SCHEME,
+  // MA-REF-LINK (optional): https App Store page of the iOS app, used by `/r/:code`.
+  app_store_url: process.env.APP_STORE_URL,
   // P0-SEC-4 hardening (all optional; defaults in middleware/security.ts)
   cors_origins: process.env.CORS_ORIGINS,
   json_body_limit: process.env.JSON_BODY_LIMIT,
