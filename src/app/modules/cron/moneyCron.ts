@@ -20,6 +20,7 @@ import { reportServices } from '../reports/reports.service';
 import { runNightlySegmentRefresh } from '../growth/segment.service';
 import { runCampaignSweep } from '../growth/campaign.send';
 import { reconciliationServices } from '../reconciliation/reconciliation.service';
+import { purgeExpiredKyc } from '../users/kycPurge';
 
 // P1-MON-3/6: each minute the MoMo retry-window sweep (CD-52) and the refund
 // provider queue (no-op while refund.providerCallsEnabled is off); nightly at
@@ -245,6 +246,21 @@ export const startMoneyJobs = () => {
           await reconciliationServices.recordNightlyDrift(r);
         } catch (error) {
           console.error('Ledger drift check failed:', describeError(error));
+        }
+      },
+      { timezone: 'UTC' },
+    ),
+    // STORE-2b: nightly removal of deleted riders' identity documents after
+    // their retention date (repeatable, safe on every pod).
+    cron.schedule(
+      '30 3 * * *',
+      async () => {
+        try {
+          await runWithContext('cron', async () => {
+            await purgeExpiredKyc();
+          });
+        } catch (error) {
+          console.error('KYC purge run failed:', describeError(error));
         }
       },
       { timezone: 'UTC' },

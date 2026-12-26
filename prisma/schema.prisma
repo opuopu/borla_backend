@@ -134,7 +134,7 @@ model User {
   isDeleted           Boolean            @default(false)
 
   // STORE-2b (provisional): date after which the KYC documents of a deleted
-  // rider may be purged (no purge job yet).
+  // rider are purged (nightly, users/kycPurge.ts).
   kycRetentionUntil DateTime?
 
   location     Json? // 👈 GeoJSON Point
