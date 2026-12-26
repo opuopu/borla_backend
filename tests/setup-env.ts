@@ -43,6 +43,10 @@ const blanked = [
   'GOOGLE_IOS_CLIENT_ID',
   'APPLE_BUNDLE_ID',
   'APPLE_SERVICE_ID',
+  'APNS_KEY_P8',
+  'APNS_KEY_ID',
+  'APNS_TEAM_ID',
+  'APNS_BUNDLE_ID',
 ];
 for (const key of blanked) process.env[key] = '';
 
