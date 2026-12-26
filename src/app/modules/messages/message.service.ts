@@ -14,6 +14,7 @@ import {
   FINAL_BOOKING_STATUSES_FOR_CHAT,
 } from './message.constants';
 import { bookingMessageScope } from './message.scope';
+import { hasBlocked, visibleTo } from './message.blocks';
 import {
   markFirstResponse,
   notifyRequesterOfReply,
@@ -342,6 +343,14 @@ const sendMessage = async (
   const riderId = booking.riderId as string;
   const receiverId = authUserId === userId ? riderId : userId;
 
+  // STORE-1: a user who blocked the other party cannot message them until they unblock.
+  if (await hasBlocked(authUserId, receiverId)) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'You blocked this user. Unblock them to send messages.',
+    );
+  }
+
   const chat = await findOrCreateChatForBookingParticipants(userId, riderId);
   const messageWithImages = await createMessageWithImages({
     chatId: chat.id,
@@ -405,7 +414,8 @@ const getBookingMessages = async (
 
   // MA-1z: one chat is shared by the customer/rider pair across bookings, so
   // only return (and mark seen) the messages of this booking.
-  const scope = bookingMessageScope(chat.id, booking);
+  const visible = await visibleTo(authUserId);
+  const scope = visible(bookingMessageScope(chat.id, booking));
   const [messages, total] = await Promise.all([
     prisma.messages.findMany({
       where: scope,
@@ -466,13 +476,14 @@ const getBookingUnreadCount = async (authUserId: string, bookingId: string) => {
   const booking = await getBookingAndValidateParticipant(bookingId, authUserId);
   const chat = await findBookingChat(booking.userId, booking.riderId as string);
   if (!chat) return { bookingId: booking.id, unread: 0 };
+  const visible = await visibleTo(authUserId);
   const unread = await prisma.messages.count({
-    where: {
+    where: visible({
       AND: [
         bookingMessageScope(chat.id, booking),
         { receiverId: authUserId, seen: false },
       ],
-    },
+    }),
   });
   return { bookingId: booking.id, unread };
 };
@@ -612,13 +623,14 @@ const getMyChats = async (authUserId: string, query: IGetChatsQuery) => {
     }
   }
 
+  const visible = await visibleTo(authUserId);
   const lastMessages = chatIds.length
     ? await prisma.messages.findMany({
-        where: {
+        where: visible({
           chatId: {
             in: chatIds,
           },
-        },
+        }),
         include: {
           images: true,
         },

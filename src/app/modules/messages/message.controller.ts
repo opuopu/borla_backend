@@ -7,6 +7,7 @@ import { IGetChatsQuery, IGetMessagesQuery } from './message.interface';
 import { ADMIN_SUPPORT_ROOM, emitToRooms } from '../../utils/socket';
 import { toPublicUploadPath } from '@app/utils/filePathSanitizer';
 import { removeUploadedFiles } from './message.cleanup';
+import { hasBlocked } from './message.blocks';
 import {
   getMyThreads as getMyThreadsService,
   IThreadQuery,
@@ -30,12 +31,16 @@ const sendMessage = catchAsync(async (req: Request, res: Response) => {
     throw error;
   }
 
-  // K25: one delivery per socket (chat room and the receiver's user room).
-  emitToRooms(
-    [`chat:${result.chatId}`, `user:${result.receiverId}`],
-    'message:new',
-    result as Record<string, unknown>,
-  );
+  // STORE-1: nothing is delivered to a receiver who blocked the sender (the
+  // chat room is skipped too: the receiver may have joined it). Stored as usual.
+  if (!(await hasBlocked(result.receiverId, result.senderId))) {
+    // K25: one delivery per socket (chat room and the receiver's user room).
+    emitToRooms(
+      [`chat:${result.chatId}`, `user:${result.receiverId}`],
+      'message:new',
+      result as Record<string, unknown>,
+    );
+  }
 
   sendResponse(res, {
     statusCode: httpStatus.CREATED,

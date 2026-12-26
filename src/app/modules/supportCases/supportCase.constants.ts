@@ -50,6 +50,7 @@ export const CASE_CATEGORIES = [
   'safety',
   'disposal', // MA-6d0: rider disposal appeals
   'account',
+  'account_deletion', // STORE-2: web request page `/delete-account`
   'other',
 ] as const;
 

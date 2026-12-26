@@ -543,6 +543,16 @@ export const SETTINGS = {
   },
   // P1-MON-HUB6 (CD-118, owner 2026-12-01): Hubtel's fee page is the source of
   // truth for the Send Money fee. Borla bears it either way.
+  // STORE-2b (provisional): KYC documents of a deleted rider.
+  'privacy.kycRetentionDays': {
+    description:
+      'Days the KYC documents of a deleted rider account are kept (the retention date is stored at deletion; provisional)',
+    unit: 'count',
+    zoneOverridable: false,
+    schema: z.number().int().min(1).max(3650),
+    default: 90,
+    source: 'STORE-2b (provisional)',
+  },
   'payout.feeMode': {
     description:
       'How Hubtel takes the Send Money fee of a withdrawal, bonus or Send Money refund. from_principal = Hubtel takes the fee out of the amount sent (Hubtel fee page, https://explore.hubtel.com/legal/service-fees/): the request amount is raised by the fee estimate so the rider or customer still receives the full payout. on_top = Hubtel adds the fee to the amount (sandbox behaviour): the request amount is the payout itself. The hold, the refund amount and the ledger payout stay the payout; the fee posted is the one Hubtel reports',
@@ -1580,6 +1590,8 @@ const classOfKey = (key: SettingKey): GovernanceClass => {
     // AP-15f (CD-124): department SLA minutes are operational targets, no money effect.
     key.startsWith('sla.department.') ||
     key.startsWith('app.') ||
+    // STORE-2b: data retention period, no money effect.
+    key.startsWith('privacy.') ||
     // P1-MON-HUB: log-only callback source list, no money effect.
     key.startsWith('hubtel.') ||
     key.startsWith('hazard.')

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Delete your account | Borla Borla</title>
+    <style>
+      :root { --ink: #14201a; --muted: #5e665f; --line: #e2dfd5; --bg: #fff8e8; --card: #ffffff; --accent: #f2b705; --soft: #fcefc4; --danger: #b3261e; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: flex-start; padding: 24px 16px; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; line-height: 1.5; }
+      main { width: 100%; max-width: 560px; background: var(--card); border: 1px solid var(--line); border-radius: 24px; padding: 32px 24px; }
+      h1 { margin: 0 0 12px; font-size: 24px; }
+      h2 { margin: 24px 0 8px; font-size: 17px; }
+      p, li { color: var(--muted); font-size: 15px; }
+      p { margin: 0 0 12px; }
+      ul, ol { padding-left: 20px; margin: 0 0 12px; }
+      label { display: block; margin: 12px 0 6px; font-weight: 600; font-size: 14px; }
+      input, textarea { width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: 12px; font: inherit; color: var(--ink); }
+      button { width: 100%; margin-top: 16px; padding: 14px 16px; border: 0; border-radius: 14px; background: var(--accent); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+      .error { color: var(--danger); font-weight: 600; }
+      .note { padding: 14px; border-radius: 16px; background: var(--soft); color: var(--ink); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <% if (sent) { %>
+        <h1>Thank you</h1>
+        <p>We received your account deletion request. Our team will contact you to confirm that the account is yours before it is closed.</p>
+      <% } else { %>
+        <h1>Delete your Borla Borla account</h1>
+        <p>This page is for customers and riders of the Borla Borla app.</p>
+
+        <h2>Delete it in the app</h2>
+        <ol>
+          <li>Open the Borla Borla app and sign in.</li>
+          <li>Go to <strong>Profile</strong>, then <strong>Edit profile</strong>.</li>
+          <li>Tap <strong>Delete account</strong> and confirm.</li>
+        </ol>
+        <p>The account can be closed only when nothing is open: no active pickup or job, no pending payment, refund or withdrawal, and no wallet balance or commission owed. The app tells you what to do for each.</p>
+
+        <h2>What is deleted</h2>
+        <p>Your account is closed. You are signed out, you cannot sign in again, and your profile is no longer used for pickups or jobs. Your name, phone number, email, password, profile photo, saved places and device registrations are removed.</p>
+
+        <h2>What is kept</h2>
+        <p>Payment, wallet and ledger records, and the job records they belong to, are kept for legal and accounting reasons, for as long as required by law. Messages and support requests are also kept. For riders, the identity and permit documents sent for verification are kept after the account is deleted.</p>
+
+        <h2>Ask us to delete it</h2>
+        <p class="note">Cannot use the app? Send a request here.</p>
+        <% if (error) { %><p class="error" role="alert"><%= error %></p><% } %>
+        <form method="post" action="">
+          <label for="contact">Email or phone number of your account</label>
+          <input id="contact" name="contact" maxlength="120" required value="<%= contact %>" />
+          <label for="message">Message (optional)</label>
+          <textarea id="message" name="message" rows="4" maxlength="1000"><%= message %></textarea>
+          <button type="submit">Send request</button>
+        </form>
+      <% } %>
+    </main>
+  </body>
+</html>

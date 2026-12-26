@@ -17,7 +17,19 @@ jest.mock('@app/shared/prisma', () => ({
   },
 }));
 
+// Staff delete runs the open-items guard and the erasure (account-erasure.test.ts covers both).
+jest.mock('../src/app/modules/users/user.deletion', () => ({
+  ...jest.requireActual('../src/app/modules/users/user.deletion'),
+  softDeleteIfClear: jest.fn(),
+  eraseAccountData: jest.fn(),
+}));
+
 import prisma from '@app/shared/prisma';
+import {
+  eraseAccountData,
+  softDeleteIfClear,
+  STAFF_OPEN_ITEMS,
+} from '../src/app/modules/users/user.deletion';
 import type { Application } from 'express';
 
 const app: Application = require('../src/app').default;
@@ -164,6 +176,8 @@ describe('toggle-status and delete guards', () => {
     expect((await toggle(ids.subAdmin, ids.admin)).status).toBe(403);
     expect((await del(ids.subAdmin, ids.admin)).status).toBe(403);
     expect(userUpdate).not.toHaveBeenCalled();
+    expect(softDeleteIfClear).not.toHaveBeenCalled();
+    expect(eraseAccountData).not.toHaveBeenCalled();
   });
 
   it('nobody can block or delete themselves', async () => {
@@ -172,6 +186,8 @@ describe('toggle-status and delete guards', () => {
       expect((await del(id, id)).status).toBe(403);
     }
     expect(userUpdate).not.toHaveBeenCalled();
+    expect(softDeleteIfClear).not.toHaveBeenCalled();
+    expect(eraseAccountData).not.toHaveBeenCalled();
   });
 
   it('an admin cannot block or delete another admin or a super_admin', async () => {
@@ -191,7 +207,12 @@ describe('toggle-status and delete guards', () => {
     expect(userUpdate.mock.calls[0][0].data).toEqual({ status: 'blocked' });
     const d = await del(ids.subAdmin, ids.rider);
     expect(d.status).toBe(200);
-    expect(userUpdate.mock.calls[1][0].data).toEqual({ isDeleted: true });
+    expect(softDeleteIfClear).toHaveBeenCalledWith(
+      ids.rider,
+      'rider',
+      STAFF_OPEN_ITEMS,
+    );
+    expect(eraseAccountData).toHaveBeenCalledWith(ids.rider);
   });
 
   it('a super_admin can block an admin', async () => {

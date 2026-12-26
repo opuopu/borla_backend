@@ -1,9 +1,16 @@
+import fs from 'fs';
+import path from 'path';
 import httpStatus from 'http-status';
 import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
 import { getBalances } from '../ledger/ledger.service';
 import { ACCOUNT } from '../ledger/ledger.constants';
 import { legacyFloatToPesewas } from '../../utils/money';
+import { deleteFromS3, getS3KeyFromUrl } from '../../utils/s3';
+import { s3Active } from '../../utils/fileStore';
+import { describeError } from '../../utils/safeLog';
+import { getSetting } from '../settings/settings.service';
+import { deviceService } from '../devices/device.service';
 
 /**
  * MA-3u: self-delete guard (`DELETE /users/delete-my-account`). Read-only: it
@@ -119,10 +126,15 @@ export const selfDeletionBlockers = async (
   return reasons;
 };
 
-const openItemsError = (reasons: string[]) => {
+const SELF_OPEN_ITEMS =
+  'Your account has open items. Settle them or contact support before deleting it.';
+export const STAFF_OPEN_ITEMS =
+  'This account has open items. They must be settled before it can be deleted.';
+
+const openItemsError = (reasons: string[], message = SELF_OPEN_ITEMS) => {
   const err = new AppError(
     httpStatus.CONFLICT,
-    'Your account has open items. Settle them or contact support before deleting it.',
+    message,
     '',
     ACCOUNT_HAS_OPEN_ITEMS,
   );
@@ -136,9 +148,13 @@ const openItemsError = (reasons: string[]) => {
  * afterwards: a job accepted or money posted in between (before every other
  * path sees `isDeleted`) undoes the delete and answers 409.
  */
-export const softDeleteIfClear = async (userId: string, role: string) => {
+export const softDeleteIfClear = async (
+  userId: string,
+  role: string,
+  message?: string,
+) => {
   const before = await selfDeletionBlockers(userId, role);
-  if (before.length) throw openItemsError(before);
+  if (before.length) throw openItemsError(before, message);
   const flipped = await prisma.user.updateMany({
     where: { id: userId, isDeleted: false },
     data: { isDeleted: true },
@@ -152,12 +168,98 @@ export const softDeleteIfClear = async (userId: string, role: string) => {
       where: { id: userId, isDeleted: true },
       data: { isDeleted: false },
     });
-    throw openItemsError(after);
+    throw openItemsError(after, message);
   }
 };
 
 /** 409 ACCOUNT_HAS_OPEN_ITEMS with the `reasons` list when blocked. */
-export const assertCanSelfDelete = async (userId: string, role: string) => {
+export const assertCanSelfDelete = async (
+  userId: string,
+  role: string,
+  message?: string,
+) => {
   const reasons = await selfDeletionBlockers(userId, role);
-  if (reasons.length) throw openItemsError(reasons);
+  if (reasons.length) throw openItemsError(reasons, message);
+};
+
+export const DELETED_USER_NAME = 'Deleted user';
+
+/** Best effort: removes a profile photo we host (S3 or public/uploads). */
+const removePhoto = async (stored: string) => {
+  try {
+    if (/^https?:/i.test(stored)) {
+      // A social-login photo is hosted by the provider: nothing to delete.
+      if (stored.includes('.amazonaws.com/') && s3Active()) {
+        await deleteFromS3(getS3KeyFromUrl(stored));
+      }
+      return;
+    }
+    const root = path.resolve('public', 'uploads') + path.sep;
+    const full = path.resolve(stored);
+    if (full.startsWith(root)) await fs.promises.rm(full, { force: true });
+  } catch (error) {
+    console.error('Account erase: photo not removed', describeError(error));
+  }
+};
+
+/**
+ * STORE-2b (Apple 5.1.1(v)): clears the personal data of a soft-deleted
+ * account. Ledger, wallet, booking, chat and support records stay. KYC
+ * documents stay too, with a retention date (no purge job yet). Safe to run
+ * again; the user row is written last so a failed run can be repeated.
+ */
+export const eraseAccountData = async (userId: string) => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      profilePicture: true,
+      profilePictureS3: true,
+      kycRetentionUntil: true,
+    },
+  });
+  if (!user) return;
+
+  await prisma.savedPlace.deleteMany({ where: { userId } });
+  await deviceService.removeAllForUser(userId); // push/FCM tokens
+  await prisma.deviceHistory.deleteMany({ where: { userId } });
+  await prisma.verification.deleteMany({ where: { userId } });
+  const photos = [user.profilePicture, user.profilePictureS3];
+  for (const photo of new Set(photos)) {
+    if (photo) await removePhoto(photo);
+  }
+
+  // A repeat run keeps the first date.
+  let kycRetentionUntil = user.kycRetentionUntil ?? null;
+  if (!kycRetentionUntil && user.role === 'rider') {
+    const days = Number(await getSetting('privacy.kycRetentionDays'));
+    kycRetentionUntil = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  }
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      name: DELETED_USER_NAME,
+      // Null (not ''): the unique indexes on email and phone cover strings only.
+      email: null,
+      phoneNumber: null,
+      password: null,
+      refreshFamilies: [],
+      profilePicture: null,
+      profilePictureS3: null,
+      dateOfBirth: null,
+      location: null,
+      locationName: null,
+      onlineStatus: 'offline',
+      payoutChannel: null,
+      payoutVerifiedMsisdn: null,
+      payoutVerifiedChannel: null,
+      payoutVerifiedName: null,
+      payoutVerifiedAt: null,
+      payoutVerifyStatus: null,
+      payoutNameApprovedMsisdn: null,
+      payoutNameApprovedChannel: null,
+      kycRetentionUntil,
+    },
+  });
 };

@@ -19,8 +19,12 @@ import { getS3KeyFromUrl, generatePresignedUrl } from '../../utils/s3';
 import { disconnectUser } from '../../utils/socket';
 import { getRiderVehicleLimits } from '../dispatch/dispatch.service';
 import { closeRiderShift, openRiderShift } from '../riders/rider.shift';
-import { softDeleteIfClear } from './user.deletion';
-import { deviceService } from '../devices/device.service';
+import {
+  assertCanSelfDelete,
+  eraseAccountData,
+  softDeleteIfClear,
+  STAFF_OPEN_ITEMS,
+} from './user.deletion';
 import { SAFE_USER_OMIT, SAFE_VERIFICATION_OMIT } from '../../utils/safeUser';
 
 // Fields whose change ends the user's live sockets (K23).
@@ -373,23 +377,28 @@ const deleteMyAccount = async (id: string) => {
   });
   if (!user) throw new AppError(httpStatus.NOT_FOUND, 'User not found');
   await softDeleteIfClear(user.id, user.role as string);
-  // P0-RT-5: no push to a deleted account.
-  await deviceService.removeAllForUser(id).catch(() => undefined);
   disconnectUser(id, 'deleted');
+  await eraseAccountData(id);
   return { id, isDeleted: true };
 };
 
+/**
+ * Staff delete (`DELETE /users/:id`): same open-items guard and erasure as
+ * self-delete. An already deleted account is erased too (older soft deletes,
+ * or an erasure that failed part way).
+ */
 const deleteUser = async (id: string) => {
-  const result = await prisma.user.update({
-    where: {
-      id,
-    },
-    data: { isDeleted: true },
-    omit: SAFE_USER_OMIT,
+  const user = await prisma.user.findUnique({
+    where: { id },
+    select: { id: true, role: true, isDeleted: true },
   });
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, 'User not found');
+  const role = user.role as string;
+  if (user.isDeleted) await assertCanSelfDelete(id, role, STAFF_OPEN_ITEMS);
+  else await softDeleteIfClear(id, role, STAFF_OPEN_ITEMS);
   disconnectUser(id, 'deleted');
-
-  return result;
+  await eraseAccountData(id);
+  return { id, isDeleted: true };
 };
 
 const toggleUserStatus = async (userId: string) => {
