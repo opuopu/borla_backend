@@ -133,6 +133,10 @@ model User {
   expireAt          DateTime?          @default(now())
   isDeleted           Boolean            @default(false)
 
+  // STORE-2b (provisional): date after which the KYC documents of a deleted
+  // rider may be purged (no purge job yet).
+  kycRetentionUntil DateTime?
+
   location     Json? // 👈 GeoJSON Point
   locationName String?
 
@@ -487,6 +491,51 @@ model Messages {
   images Images[]
 
   @@index([chatId, bookingId, createdAt])
+}
+
+enum ChatReportReason {
+  abusive
+  harassment
+  spam
+  inappropriate_image
+  other
+}
+
+enum ChatReportStatus {
+  open
+  reviewed
+  actioned
+}
+
+// STORE-1: a chat participant reports the other party (Apple 1.2).
+model ChatReport {
+  id             String           @id @default(auto()) @map("_id") @db.ObjectId
+  reporterId     String           @db.ObjectId
+  reportedUserId String           @db.ObjectId
+  bookingId      String           @db.ObjectId
+  messageId      String?          @db.ObjectId
+  reason         ChatReportReason
+  note           String?
+  status         ChatReportStatus @default(open)
+  reviewNote     String?
+  reviewedBy     String?          @db.ObjectId
+  reviewedAt     DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([status, createdAt])
+  @@map("chat_reports")
+}
+
+// STORE-1: blocker no longer receives the blocked user's new chat messages.
+model UserBlock {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  blockerId String   @db.ObjectId
+  blockedId String   @db.ObjectId
+  createdAt DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+  @@map("user_blocks")
 }
 
 model Images {

@@ -14,6 +14,7 @@ import { stationRoutes } from '@app/modules/stations/station.route';
 import { operationsRoutes } from '@app/modules/operations/operations.route';
 import { dashboardRoutes } from '@app/modules/dashboard/dashboard.route';
 import { messageRoutes } from '@app/modules/messages/message.route';
+import { chatSafetyRoutes } from '@app/modules/chatSafety/chatSafety.route';
 import { realtimeMonitorRoutes } from '@app/modules/realtime monitor/realtimeMonitor.route';
 import { specialAccessRoutes } from '@app/modules/specialAccess/specialAccess.route';
 import { contentPagesRoutes } from '@app/modules/contentPages/contentPages.route';
@@ -157,6 +158,10 @@ const moduleRoutes = [
   {
     path: '/messages',
     route: messageRoutes,
+  },
+  {
+    path: '/chat',
+    route: chatSafetyRoutes,
   },
   {
     path: '/realtime-monitor',

@@ -466,6 +466,7 @@ describe('governance classes', () => {
       'app.storeUrl.ios',
       'hazard.customerGuidance',
       'hubtel.callbackAllowedIps',
+      'privacy.kycRetentionDays',
       'sla.department.compliance.acceptMinutes',
       'sla.department.compliance.headIds',
       'sla.department.compliance.resolveMinutes',

@@ -2,6 +2,7 @@
 jest.mock('@app/shared/prisma', () => ({
   __esModule: true,
   default: {
+    userBlock: { findMany: jest.fn().mockResolvedValue([]) },
     booking: { findMany: jest.fn() },
     messages: { groupBy: jest.fn(), findMany: jest.fn() },
     supportCase: { findMany: jest.fn() },

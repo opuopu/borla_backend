@@ -4,6 +4,7 @@
 // row on the page is read. Support: open cases of the caller with a staff
 // chat reply after the case opened.
 import prisma from 'app/shared/prisma';
+import { visibleTo } from './message.blocks';
 
 export const SUPPORT_THREAD_LIMIT = 5;
 const CASE_SCAN_LIMIT = 50;
@@ -80,13 +81,14 @@ const supportThreads = async (authUserId: string) => {
 export const getMyThreads = async (authUserId: string, query: IThreadQuery) => {
   const { page, limit, skip } = pageParams(query);
 
+  const visible = await visibleTo(authUserId);
   // One group per booking the caller sent or received a message on.
   const groups = await prisma.messages.groupBy({
     by: ['bookingId'],
-    where: {
+    where: visible({
       bookingId: { not: null },
       OR: [{ senderId: authUserId }, { receiverId: authUserId }],
-    },
+    }),
     _max: { createdAt: true },
   });
   const candidateIds = groups
@@ -129,13 +131,13 @@ export const getMyThreads = async (authUserId: string, query: IThreadQuery) => {
           },
         }),
         prisma.messages.findMany({
-          where: {
+          where: visible({
             OR: pageRows.map(r => ({
               bookingId: r.bookingId,
               createdAt: r.at,
               OR: [{ senderId: authUserId }, { receiverId: authUserId }],
             })),
-          },
+          }),
           select: {
             bookingId: true,
             senderId: true,
@@ -146,7 +148,7 @@ export const getMyThreads = async (authUserId: string, query: IThreadQuery) => {
         }),
         prisma.messages.groupBy({
           by: ['bookingId'],
-          where: { bookingId: { in: pageIds }, receiverId: authUserId, seen: false },
+          where: visible({ bookingId: { in: pageIds }, receiverId: authUserId, seen: false }),
           _count: { _all: true },
         }),
       ])

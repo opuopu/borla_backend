@@ -142,6 +142,16 @@ export const resetRequestIpLimiter = rateLimit({
   handler: rejectResetRequest,
 });
 
+/** STORE-2: the public account deletion request form, per client IP. */
+export const DELETION_REQUESTS_PER_IP_PER_HOUR = 5;
+export const deletionRequestLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: DELETION_REQUESTS_PER_IP_PER_HOUR,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: 'Too many requests. Please try again in an hour.',
+});
+
 /** Per email; runs after validation, which lower-cases `body.email`. */
 export const resetRequestEmailLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
