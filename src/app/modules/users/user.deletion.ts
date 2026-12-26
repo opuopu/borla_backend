@@ -205,7 +205,7 @@ const removePhoto = async (stored: string) => {
 /**
  * STORE-2b (Apple 5.1.1(v)): clears the personal data of a soft-deleted
  * account. Ledger, wallet, booking, chat and support records stay. KYC
- * documents stay too, with a retention date (no purge job yet). Safe to run
+ * documents stay too, until the retention date (kycPurge.ts). Safe to run
  * again; the user row is written last so a failed run can be repeated.
  */
 export const eraseAccountData = async (userId: string) => {
