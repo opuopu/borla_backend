@@ -41,6 +41,11 @@ export default {
   two_factor_enc_key: process.env.TWO_FACTOR_ENC_KEY,
   // P0-RT-5: Firebase service-account key (JSON string or base64) for push. Optional; push is off without it.
   firebase_service_account_json: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+  // IOS-PUSH-1: APNs token auth for iOS push (.p8 as PEM or base64). Optional; iOS push is off without the first three.
+  apns_key_p8: process.env.APNS_KEY_P8,
+  apns_key_id: process.env.APNS_KEY_ID,
+  apns_team_id: process.env.APNS_TEAM_ID,
+  apns_bundle_id: process.env.APNS_BUNDLE_ID || 'com.23itconsult.borlaborla',
   // MA-1x: Google Places key (optional; the places proxy answers 503 PLACES_NOT_CONFIGURED without it).
   google_places_api_key: process.env.GOOGLE_PLACES_API_KEY,
   // MA-3d: Google/Apple sign-in audiences (optional; each endpoint answers 503 SOCIAL_AUTH_NOT_CONFIGURED without them).

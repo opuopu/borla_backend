@@ -1,10 +1,11 @@
-// P0-RT-5 (K28): push through Firebase Cloud Messaging. Best effort and silent:
-// without `FIREBASE_SERVICE_ACCOUNT_JSON` (or with an invalid one) push is
-// disabled with one warning, and a failed send never throws or blocks the
-// caller. The payload carries ids and a deep link only (no PII, amounts or
+// P0-RT-5 (K28): push through Firebase Cloud Messaging; iOS devices go straight
+// to APNs (./apns, IOS-PUSH-1). Best effort and silent: a provider without its
+// settings (or with invalid ones) is disabled with one warning, the other still
+// works, and a failed send never throws or blocks the caller. The payload carries ids and a deep link only (no PII, amounts or
 // addresses); the app refetches on open and never trusts the push body.
 import config from '../config';
 import prisma from '../shared/prisma';
+import { ApnsClient, getApnsClient, resetApnsForTests, sendApns } from './apns';
 import { describeError } from './safeLog';
 
 export type PushChannel = 'offers' | 'job' | 'chat' | 'system';
@@ -39,7 +40,7 @@ const parseServiceAccount = (raw: string): Record<string, unknown> | null => {
   return null;
 };
 
-/** Lazy init; returns null (push disabled) when the key is missing or invalid. */
+/** Lazy init; returns null (FCM push disabled) when the key is missing or invalid. */
 const getMessaging = (): any => {
   if (messagingState === 'on') return messagingClient;
   if (messagingState === 'off') return null;
@@ -76,6 +77,7 @@ const getMessaging = (): any => {
 export const resetPushForTests = () => {
   messagingState = 'unset';
   messagingClient = null;
+  resetApnsForTests();
 };
 
 const toStringData = (type: string, data?: Record<string, unknown>) => {
@@ -89,19 +91,12 @@ const toStringData = (type: string, data?: Record<string, unknown>) => {
 const isInvalidToken = (code: unknown) =>
   typeof code === 'string' && INVALID_TOKEN_CODES.some(c => code.includes(c));
 
-const sendToUsers = async (userIds: string[], input: PushInput) => {
-  const ids = [...new Set(userIds.filter(Boolean))];
-  if (!ids.length) return;
-  const messaging = getMessaging();
-  if (!messaging) return;
-
-  const devices: { token: string }[] = await (prisma as any).device.findMany({
-    where: { userId: { in: ids } },
-    select: { token: true },
-  });
-  const tokens = devices.map(d => d.token);
+const deleteDevices = async (tokens: string[]) => {
   if (!tokens.length) return;
+  await (prisma as any).device.deleteMany({ where: { token: { in: tokens } } });
+};
 
+const sendFcm = async (messaging: any, tokens: string[], input: PushInput) => {
   const high = input.channel === 'offers';
   const message = {
     notification: { title: input.title, body: input.body },
@@ -110,23 +105,64 @@ const sendToUsers = async (userIds: string[], input: PushInput) => {
       priority: high ? 'high' : 'normal',
       notification: { channelId: input.channel },
     },
-    apns: {
-      headers: { 'apns-priority': high ? '10' : '5' },
-      // `dispatch_tone.mp3` is bundled in the iOS app (expo-notifications `sounds`).
-      payload: { aps: { sound: high ? 'dispatch_tone.mp3' : 'default' } },
-    },
   };
 
   // FCM caps one multicast at 500 tokens.
   for (let i = 0; i < tokens.length; i += 500) {
     const batch = tokens.slice(i, i + 500);
-    const res = await messaging.sendEachForMulticast({ ...message, tokens: batch });
+    const res = await messaging.sendEachForMulticast({
+      ...message,
+      tokens: batch,
+    });
     const dead: string[] = [];
     (res?.responses ?? []).forEach((r: any, idx: number) => {
       if (!r?.success && isInvalidToken(r?.error?.code)) dead.push(batch[idx]);
     });
-    if (dead.length) {
-      await (prisma as any).device.deleteMany({ where: { token: { in: dead } } });
+    await deleteDevices(dead);
+  }
+};
+
+const sendIos = async (
+  apns: ApnsClient,
+  tokens: string[],
+  input: PushInput,
+) => {
+  const high = input.channel === 'offers';
+  const dead = await sendApns(apns, tokens, {
+    title: input.title,
+    body: input.body,
+    // `dispatch_tone.mp3` is bundled in the iOS app (expo-notifications `sounds`).
+    sound: high ? 'dispatch_tone.mp3' : 'default',
+    priority: high ? '10' : '5',
+    data: toStringData(input.type, input.data),
+  });
+  await deleteDevices(dead);
+};
+
+const sendToUsers = async (userIds: string[], input: PushInput) => {
+  const ids = [...new Set(userIds.filter(Boolean))];
+  if (!ids.length) return;
+  const messaging = getMessaging();
+  const apns = getApnsClient();
+  if (!messaging && !apns) return;
+
+  const devices: { token: string; platform: string }[] = await (
+    prisma as any
+  ).device.findMany({
+    where: { userId: { in: ids } },
+    select: { token: true, platform: true },
+  });
+  const ios = devices.filter(d => d.platform === 'ios').map(d => d.token);
+  const others = devices.filter(d => d.platform !== 'ios').map(d => d.token);
+
+  // One provider failing must not stop the other.
+  const results = await Promise.allSettled([
+    messaging && others.length ? sendFcm(messaging, others, input) : null,
+    apns && ios.length ? sendIos(apns, ios, input) : null,
+  ]);
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      console.error('Push failed:', describeError(result.reason).name);
     }
   }
 };

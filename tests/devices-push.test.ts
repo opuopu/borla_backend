@@ -119,7 +119,8 @@ describe('sendPushToUser', () => {
     await flush();
     expect(db.device.findMany).not.toHaveBeenCalled();
     expect(sendEachForMulticast).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledTimes(1);
+    // one per provider (Firebase and APNs), not one per send
+    expect(warn).toHaveBeenCalledTimes(2);
     warn.mockRestore();
   });
 
@@ -153,8 +154,6 @@ describe('sendPushToUser', () => {
       priority: 'high',
       notification: { channelId: 'offers' },
     });
-    expect(msg.apns.headers['apns-priority']).toBe('10');
-    expect(msg.apns.payload.aps.sound).toBe('dispatch_tone.mp3');
     expect(msg.data).toEqual({
       type: 'offer.created',
       jobId: 'j1',
