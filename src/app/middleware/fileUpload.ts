@@ -5,6 +5,9 @@ import crypto from 'crypto';
 import multer, { StorageEngine } from 'multer';
 import AppError from '../error/AppError';
 import httpStatus from 'http-status';
+import { toPublicUploadPath } from '../utils/filePathSanitizer';
+import { uploadsGoToS3 } from '../utils/fileStore';
+import { putUploadObject, removeStoredUpload } from '../utils/uploadObjects';
 
 // SEC-FIX-3: the saved extension comes from the file's own bytes and a server
 // allow-list, never from the client filename or Content-Type.
@@ -58,8 +61,9 @@ const safeBase = (originalname: string, fieldname: string) => {
   return cleaned || fieldname.replace(/[^A-Za-z0-9_-]+/g, '_') || 'file';
 };
 
-// Disk storage that reads the first bytes before writing, checks them against
-// the claimed type and the field's allow-list, and names the file itself.
+// Storage that reads the first bytes before writing, checks them against the
+// claimed type and the field's allow-list, and names the file itself. The file
+// goes to S3 (the server disk is not used) or, in development, to the disk.
 const sniffingStorage = (
   resolveDir: (req: Request, file: Express.Multer.File) => string | null,
   documentFields: string[],
@@ -91,14 +95,34 @@ const sniffingStorage = (
       if (kind === 'pdf' && !documentFields.includes(file.fieldname)) {
         return cb(reject('PDF is only accepted for document fields'));
       }
+      const suffix = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      const filename = `${safeBase(file.originalname, file.fieldname)}-${suffix}${UPLOAD_EXTENSION[kind]}`;
+      const finalPath = path.join(dir, filename);
+      if (uploadsGoToS3()) {
+        const parts: Buffer[] = [head];
+        const finish = () => {
+          // Over the size limit: multer reports it, nothing is stored.
+          if ((stream as { truncated?: boolean }).truncated) {
+            return cb(new multer.MulterError('LIMIT_FILE_SIZE', file.fieldname));
+          }
+          const buffer = Buffer.concat(parts);
+          putUploadObject(finalPath, buffer).then(
+            () => cb(null, { destination: dir, filename, path: finalPath, size: buffer.length, buffer }),
+            cb,
+          );
+        };
+        if (ended) return finish();
+        stream.on('data', (chunk: Buffer) => parts.push(chunk));
+        stream.on('end', finish);
+        stream.on('error', cb);
+        stream.resume();
+        return;
+      }
       try {
         fs.mkdirSync(dir, { recursive: true });
       } catch (err) {
         return cb(err as Error);
       }
-      const suffix = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-      const filename = `${safeBase(file.originalname, file.fieldname)}-${suffix}${UPLOAD_EXTENSION[kind]}`;
-      const finalPath = path.join(dir, filename);
       const out = fs.createWriteStream(finalPath);
       out.on('error', cb);
       out.on('finish', () =>
@@ -125,9 +149,7 @@ const sniffingStorage = (
   },
   _removeFile(_req, file, cb) {
     if (!file.path) return cb(null);
-    fs.unlink(file.path, err =>
-      cb(err && (err as NodeJS.ErrnoException).code !== 'ENOENT' ? err : null),
-    );
+    removeStoredUpload(toPublicUploadPath(file.path)).then(() => cb(null), cb);
   },
 });
 

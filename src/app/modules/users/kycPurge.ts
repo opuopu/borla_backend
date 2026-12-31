@@ -1,8 +1,8 @@
-import fs from 'fs';
 import path from 'path';
 import config from '../../config';
 import prisma from '../../shared/prisma';
 import { describeError } from '../../utils/safeLog';
+import { removeStoredUpload } from '../../utils/uploadObjects';
 import { s3Active } from '../../utils/fileStore';
 import { deleteFromS3, getS3KeyFromUrl } from '../../utils/s3';
 
@@ -17,7 +17,7 @@ const removeKycFile = async (stored: string) => {
   const root = path.resolve('public', 'uploads') + path.sep;
   const full = path.resolve(stored);
   if (!full.startsWith(root)) throw new Error('KYC file outside the uploads folder');
-  await fs.promises.rm(full, { force: true });
+  await removeStoredUpload(full);
 };
 
 /**

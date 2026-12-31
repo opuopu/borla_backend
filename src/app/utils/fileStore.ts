@@ -41,6 +41,12 @@ export const fileStoreMode = (): TStoreMode => {
 /** True when files really go to S3 (so S3 deletes make sense). */
 export const s3Active = () => fileStoreMode() === 's3' && s3Configured();
 
+/**
+ * Multer uploads: S3 in production, and in development only after the startup
+ * bucket check succeeded. Otherwise they stay on the local disk.
+ */
+export const uploadsGoToS3 = () => !localFallbackAllowed() || probed === 's3';
+
 /** Test hook. */
 export const resetFileStore = (mode: TStoreMode | null = null) => {
   probed = mode;

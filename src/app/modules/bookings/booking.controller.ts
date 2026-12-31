@@ -1,4 +1,3 @@
-import fs from 'fs';
 import { getScheduleOptions as getScheduleOptionsData } from './booking.schedule';
 import catchAsync from '../../utils/catchAsync';
 import { Request, Response } from 'express';
@@ -12,6 +11,7 @@ import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
 import { IGetBookingsQuery } from './booking.interface';
 import { toPublicUploadPath } from '@app/utils/filePathSanitizer';
+import { removeStoredUploadQuietly } from '@app/utils/uploadObjects';
 import { pricingServices } from '../pricing/pricing.service';
 import { hazardServices } from './booking.hazard';
 import { paymentMethodServices } from './booking.paymentMethod';
@@ -211,9 +211,7 @@ const deleteBooking = catchAsync(async (req: Request, res: Response) => {
   }
 
   if (result.wasteImages) {
-    result.wasteImages.forEach((image: string) => {
-      fs.unlinkSync(image);
-    });
+    await Promise.all(result.wasteImages.map(removeStoredUploadQuietly));
   }
 
   sendResponse(res, {

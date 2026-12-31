@@ -10,6 +10,7 @@ import { referralLandingRoutes } from '@app/modules/referrals/referral.landing';
 import { accountDeletionPageRoutes } from '@app/modules/users/accountDeletion.page';
 import config from './app/config';
 import { protectUploads } from './app/utils/signedFiles';
+import { serveUploadObjects } from './app/utils/uploadObjects';
 import { uploadHeaders } from './app/utils/uploadHeaders';
 import { correlationMiddleware } from './app/utils/requestContext';
 import {
@@ -44,6 +45,8 @@ app.use(protectUploads);
 app.use(uploadHeaders);
 app.use(express.static('public'));
 app.use('/public', express.static('public'));
+// Uploads kept in S3 (older ones are still on the disk, served above).
+app.use(serveUploadObjects);
 app.set('view engine', 'ejs');
 app.set('views', 'public/ejs');
 

@@ -295,8 +295,10 @@ const getById = async (
   if (profile.ghanaCardIdS3 && Array.isArray(profile.ghanaCardIdS3)) {
     const ghanaCardPresignedUrls = await Promise.all(
       profile.ghanaCardIdS3.map((url: string) => {
+        // A stored path is signed with the response (signedFiles.ts); only
+        // older rows hold an S3 URL.
         const key = getS3KeyFromUrl(url);
-        return generatePresignedUrl(key);
+        return key ? generatePresignedUrl(key) : url;
       }),
     );
     profile.ghanaCardIdS3 = ghanaCardPresignedUrls;
