@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { NextFunction, Request, RequestHandler, Response } from 'express';
+import { removeStoredUploadQuietly } from '../../utils/uploadObjects';
 
 // MA-1z2: delete files uploaded by multer when the request is then refused
 // (403/409/validation), so rejected chat sends leave no orphan images.
@@ -10,8 +11,9 @@ export const removeUploadedFiles = (files: unknown): void => {
     try {
       fs.unlinkSync(file.path);
     } catch {
-      // already gone or unreadable: nothing more to clean
+      // not on the disk: the file is in S3
     }
+    void removeStoredUploadQuietly(file.path);
   }
 };
 

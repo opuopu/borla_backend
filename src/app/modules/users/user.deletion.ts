@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import httpStatus from 'http-status';
 import prisma from '../../shared/prisma';
 import AppError from '../../error/AppError';
@@ -8,6 +6,7 @@ import { ACCOUNT } from '../ledger/ledger.constants';
 import { legacyFloatToPesewas } from '../../utils/money';
 import { deleteFromS3, getS3KeyFromUrl } from '../../utils/s3';
 import { s3Active } from '../../utils/fileStore';
+import { removeStoredUpload } from '../../utils/uploadObjects';
 import { describeError } from '../../utils/safeLog';
 import { getSetting } from '../settings/settings.service';
 import { deviceService } from '../devices/device.service';
@@ -194,9 +193,7 @@ const removePhoto = async (stored: string) => {
       }
       return;
     }
-    const root = path.resolve('public', 'uploads') + path.sep;
-    const full = path.resolve(stored);
-    if (full.startsWith(root)) await fs.promises.rm(full, { force: true });
+    await removeStoredUpload(stored);
   } catch (error) {
     console.error('Account erase: photo not removed', describeError(error));
   }

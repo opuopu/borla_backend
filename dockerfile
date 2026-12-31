@@ -49,6 +49,9 @@ COPY --chown=node:node --from=builder /app/public ./public
 COPY --chown=node:node --from=builder /app/tsconfig.json ./tsconfig.json
 COPY --chown=node:node package*.json ./
 
+# A new uploads volume takes over this owner, so the app can write to it.
+RUN mkdir -p public/uploads && chown node:node public/uploads
+
 USER node
 
 EXPOSE 5000

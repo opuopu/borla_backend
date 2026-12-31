@@ -6,14 +6,14 @@ import {
   deleteFromS3,
   deleteManyFromS3,
 } from '../../utils/s3';
-import { s3Active, storeUpload } from '../../utils/fileStore';
+import { s3Active } from '../../utils/fileStore';
 import { userService } from './user.service';
 import sendResponse from '../../utils/sendResponse';
 import httpStatus from 'http-status';
-import fs from 'fs';
 import prisma from '../../shared/prisma';
 import { marketingOptIns } from '../growth/segment.facts';
 import { toPublicUploadPath } from '../../utils/filePathSanitizer';
+import { removeStoredUploadQuietly } from '../../utils/uploadObjects';
 
 const createUser = catchAsync(async (req: Request, res: Response) => {
   if (req?.file) {
@@ -100,8 +100,8 @@ const updateUser = catchAsync(async (req: Request, res: Response) => {
   // Handle profile picture upload
   if (files?.profilePicture && files.profilePicture[0]) {
     // Delete old profile picture if exists
-    if (user?.profilePicture && fs.existsSync(user.profilePicture)) {
-      fs.unlinkSync(user.profilePicture);
+    if (user?.profilePicture) {
+      await removeStoredUploadQuietly(user.profilePicture);
     }
 
     // Local storage - save file path
@@ -117,11 +117,7 @@ const updateUser = catchAsync(async (req: Request, res: Response) => {
   if (files?.ghanaCardId && files.ghanaCardId.length) {
     // Delete old Ghana card images if exists
     if (user?.ghanaCardId && Array.isArray(user.ghanaCardId)) {
-      user.ghanaCardId.forEach(cardPath => {
-        if (fs.existsSync(cardPath)) {
-          fs.unlinkSync(cardPath);
-        }
-      });
+      await Promise.all(user.ghanaCardId.map(removeStoredUploadQuietly));
     }
 
     // Save all Ghana card image paths
@@ -175,12 +171,11 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
   // Handle profile picture upload
   if (files?.profilePicture && files.profilePicture[0]) {
     const profileFile = files.profilePicture[0];
-    const fileBuffer = fs.readFileSync(profileFile.path); // Read the saved file
     // Delete old profile picture if exists
 
     try {
-      if (user?.profilePicture && fs.existsSync(user.profilePicture)) {
-        fs.unlinkSync(user.profilePicture);
+      if (user?.profilePicture) {
+        await removeStoredUploadQuietly(user.profilePicture);
       }
     } catch (err) {
       console.error('Failed to delete old profile picture:', err);
@@ -198,27 +193,15 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
     // Local storage - save reusable public path
     updateBody.profilePicture = toPublicUploadPath(profileFile.path);
 
-    const fileName = `images/user/profile/${Date.now()}-${profileFile.originalname}`;
-
-    // E2E-34: S3 copy; in local mode the disk path above is reused.
-    updateBody.profilePictureS3 = await storeUpload({
-      file: { ...profileFile, buffer: fileBuffer }, // Pass the buffer manually,
-      fileName,
-      contentType: profileFile.mimetype,
-      localCopy: updateBody.profilePicture,
-    });
-
+    // The upload is already in S3; the twin field holds the same stored path.
+    updateBody.profilePictureS3 = updateBody.profilePicture;
   }
 
   // Handle Ghana card uploads (multiple files)
   if (files?.ghanaCardId && files.ghanaCardId.length) {
     // Delete old Ghana card images if exists
     if (user?.ghanaCardId && Array.isArray(user.ghanaCardId)) {
-      user.ghanaCardId.forEach(cardPath => {
-        if (fs.existsSync(cardPath)) {
-          fs.unlinkSync(cardPath);
-        }
-      });
+      await Promise.all(user.ghanaCardId.map(removeStoredUploadQuietly));
     }
 
     // Delete old cards from S3
@@ -237,19 +220,7 @@ const updateMyProfile = catchAsync(async (req: Request, res: Response) => {
       toPublicUploadPath(file.path),
     );
 
-    // Uncomment below to use S3 upload
-    updateBody.ghanaCardIdS3 = await Promise.all(
-      files.ghanaCardId.map(file => {
-        const fileBuffer = fs.readFileSync(file.path); // Read each file!
-        return storeUpload({
-          file: { ...file, buffer: fileBuffer }, // Pass the buffer,
-          fileName: `images/user/ghana-cards/${Date.now()}-${file.originalname}`,
-          contentType: file.mimetype,
-          // Local mode: the protected (signed-link) disk copy, never a second one.
-          localCopy: toPublicUploadPath(file.path),
-        });
-      }),
-    );
+    updateBody.ghanaCardIdS3 = updateBody.ghanaCardId;
   }
 
   // Waste capacity is a rider vehicle attribute; other roles cannot set it.
