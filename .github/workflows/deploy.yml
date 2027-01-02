@@ -77,7 +77,7 @@ jobs:
           strip_components: 1
 
       - name: Roll out
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@v1.2.5
         env:
           IMAGE: ${{ needs.build.outputs.image }}
           IMAGE_TAG: ${{ github.sha }}
